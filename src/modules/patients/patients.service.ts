@@ -311,11 +311,18 @@ export class PatientsService {
   async deletePatient(id: string) {
     const client = await pool.connect();
     try {
+      await client.query('BEGIN');
+      await client.query('DELETE FROM patient_previous_visits WHERE patient_id = $1', [id]);
+      await client.query('DELETE FROM patient_medical_documents WHERE patient_id = $1', [id]);
       const { rowCount } = await client.query(
         'DELETE FROM patients WHERE id = $1',
         [id],
       );
+      await client.query('COMMIT');
       return rowCount !== null && rowCount > 0;
+    } catch (err) {
+      await client.query('ROLLBACK');
+      throw err;
     } finally {
       client.release();
     }

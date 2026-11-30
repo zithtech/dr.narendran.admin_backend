@@ -88,6 +88,16 @@ patientsRouter.delete(
   requirePermission('PATIENTS', 'delete'),
   PatientMedicalHistoryController.deleteDocument,
 );
+patientsRouter.get(
+  '/:patientId/medical-documents/:documentId/download',
+  requirePermission('PATIENTS', 'read', ['APPOINTMENTS', 'TODAYS_SCHEDULE', 'PRESCRIPTIONS']),
+  PatientMedicalHistoryController.downloadDocument,
+);
+patientsRouter.get(
+  '/medical-documents/:documentId/download',
+  requirePermission('PATIENTS', 'read', ['APPOINTMENTS', 'TODAYS_SCHEDULE', 'PRESCRIPTIONS']),
+  PatientMedicalHistoryController.downloadDocument,
+);
 
 // Existing Patients Endpoints (Registered before /:id to avoid shadowing)
 patientsRouter.get(
@@ -109,6 +119,11 @@ patientsRouter.put(
   '/existing/:id',
   requirePermission('PATIENTS', 'update', ['PRESCRIPTIONS']),
   ExistingPatientsController.update,
+);
+patientsRouter.delete(
+  '/existing/:id',
+  requirePermission('PATIENTS', 'delete'),
+  PatientsController.delete,
 );
 
 // Previous Visits Endpoints

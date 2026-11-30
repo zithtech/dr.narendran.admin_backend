@@ -73,7 +73,11 @@ export const DoctorAvailabilityController = {
         res.status(400).json({error: (err as any).issues[0].message});
         return;
       }
-      res.status(500).json({error: 'Failed to create availability'});
+      const msg = (err as any)?.message || 'Failed to create availability';
+      const isConflict =
+        msg.toLowerCase().includes('already exists') ||
+        msg.toLowerCase().includes('overlap');
+      res.status(isConflict ? 409 : 500).json({error: msg});
     }
   },
 
@@ -102,7 +106,11 @@ export const DoctorAvailabilityController = {
         res.status(400).json({error: (err as any).issues[0].message});
         return;
       }
-      res.status(500).json({error: 'Failed to update availability'});
+      const msg = (err as any)?.message || 'Failed to update availability';
+      const isConflict =
+        msg.toLowerCase().includes('already exists') ||
+        msg.toLowerCase().includes('overlap');
+      res.status(isConflict ? 409 : 500).json({error: msg});
     }
   },
 
@@ -219,7 +227,13 @@ export const DoctorAvailabilityController = {
         return;
       }
       console.error('Error creating blocked date:', err);
-      res.status(500).json({ error: (err as any)?.message || 'Failed to create blocked date' });
+      const msg = (err as any)?.message || 'Failed to create blocked date';
+      const isConflict =
+        msg.toLowerCase().includes('already blocked') ||
+        msg.toLowerCase().includes('duplicate') ||
+        msg.toLowerCase().includes('overlap') ||
+        msg.toLowerCase().includes('already exists');
+      res.status(isConflict ? 409 : 500).json({ error: msg });
     }
   },
 
@@ -268,7 +282,13 @@ export const DoctorAvailabilityController = {
           .json({ error: (err as any).issues[0]?.message || 'Validation error' });
         return;
       }
-      res.status(500).json({ error: 'Failed to update blocked date' });
+      const msg = (err as any)?.message || 'Failed to update blocked date';
+      const isConflict =
+        msg.toLowerCase().includes('already blocked') ||
+        msg.toLowerCase().includes('duplicate') ||
+        msg.toLowerCase().includes('overlap') ||
+        msg.toLowerCase().includes('already exists');
+      res.status(isConflict ? 409 : 500).json({ error: msg });
     }
   },
 

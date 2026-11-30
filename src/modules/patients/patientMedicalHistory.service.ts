@@ -124,6 +124,10 @@ export class PatientMedicalHistoryService {
     );
   }
 
+  async getDocumentById(documentId: string): Promise<PatientMedicalDocument | null> {
+    return patientMedicalHistoryRepository.getDocumentById(documentId);
+  }
+
   async deleteDocument(documentId: string): Promise<boolean> {
     const doc = await patientMedicalHistoryRepository.getDocumentById(documentId);
     if (!doc) {

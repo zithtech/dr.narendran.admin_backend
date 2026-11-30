@@ -5,7 +5,7 @@ function formatDateKey(date: Date): string {
   const day = String(date.getDate()).padStart(2, '0');
   return `${year}-${month}-${day}`;
 }
-import { ConflictError, NotFoundError } from '@/http/errors.js';
+import { BadRequestError, ConflictError, NotFoundError } from '@/http/errors.js';
 import { logger } from '@/lib/logger.js';
 import { notificationService } from '@/modules/notifications/notification.service.js';
 import { NotificationType } from '@/modules/notifications/notification.types.js';
@@ -176,6 +176,11 @@ export async function createAppointment(
 
   const finalDoctorId = slot.doctorId || targetDoctorId;
   const doctor = (finalDoctorId ? await repo.getDoctorById(finalDoctorId) : null) || (await getDoctorInfo());
+
+  const isDoctorActive = (!doctor.status || doctor.status.toUpperCase() === 'ACTIVE') && doctor.isActive !== false;
+  if (!isDoctorActive) {
+    throw new BadRequestError('Cannot schedule appointment: This doctor is inactive and cannot be assigned to new appointments.');
+  }
 
   if (slot.isBooked) {
     const datePart = slot.slotTime.split('T')[0]!;

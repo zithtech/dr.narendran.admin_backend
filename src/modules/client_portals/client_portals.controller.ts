@@ -1,5 +1,6 @@
 import type { Request, Response } from 'express';
 import { z } from 'zod';
+import { AppError } from '@/http/errors.js';
 import { clientPortalsService } from './client_portals.service.js';
 
 const schema = z.object({
@@ -27,32 +28,64 @@ export const clientPortalsController = {
   },
 
   async create(req: Request, res: Response) {
-    const data = schema.parse(req.body);
-    const user = await clientPortalsService.create({
-      username: data.username,
-      password: data.password,
-      role: data.role,
-      status: data.status,
-    });
-    res.status(201).json(user);
+    try {
+      const data = schema.parse(req.body);
+      const user = await clientPortalsService.create({
+        username: data.username,
+        password: data.password,
+        role: data.role,
+        status: data.status,
+      });
+      res.status(201).json(user);
+    } catch (err: unknown) {
+      if (err instanceof z.ZodError) {
+        res.status(400).json({ error: err.issues[0]?.message || 'Validation error' });
+        return;
+      }
+      if (err instanceof AppError) {
+        res.status(err.statusCode).json({ error: err.message, code: err.code });
+        return;
+      }
+      res.status(500).json({ error: 'Failed to create client portal account' });
+    }
   },
 
   async update(req: Request, res: Response) {
-    const data = schema.parse(req.body);
-    const id = getParam(req.params['id']);
-    const user = await clientPortalsService.update(id, {
-      username: data.username,
-      password: data.password,
-      role: data.role,
-      status: data.status,
-    });
-    res.json(user);
+    try {
+      const data = schema.parse(req.body);
+      const id = getParam(req.params['id']);
+      const user = await clientPortalsService.update(id, {
+        username: data.username,
+        password: data.password,
+        role: data.role,
+        status: data.status,
+      });
+      res.json(user);
+    } catch (err: unknown) {
+      if (err instanceof z.ZodError) {
+        res.status(400).json({ error: err.issues[0]?.message || 'Validation error' });
+        return;
+      }
+      if (err instanceof AppError) {
+        res.status(err.statusCode).json({ error: err.message, code: err.code });
+        return;
+      }
+      res.status(500).json({ error: 'Failed to update client portal account' });
+    }
   },
 
   async delete(req: Request, res: Response) {
-    const id = getParam(req.params['id']);
-    await clientPortalsService.delete(id);
-    res.status(204).send();
+    try {
+      const id = getParam(req.params['id']);
+      await clientPortalsService.delete(id);
+      res.status(204).send();
+    } catch (err: unknown) {
+      if (err instanceof AppError) {
+        res.status(err.statusCode).json({ error: err.message, code: err.code });
+        return;
+      }
+      res.status(500).json({ error: 'Failed to delete client portal account' });
+    }
   },
 
   async resendInvite(req: Request, res: Response) {

@@ -44,6 +44,8 @@ interface DBDoctorProfileRow {
   contactPhone: string | null;
   contactEmail: string | null;
   profileImageUrl: string | null;
+  status?: string | null;
+  isActive?: boolean | null;
 }
 
 interface DBAppointmentRow {
@@ -86,7 +88,9 @@ export async function getDoctorById(doctorId: string): Promise<DoctorProfile | n
       clinic_address AS "clinicAddress",
       phone AS "contactPhone",
       email AS "contactEmail",
-      profile_image_url AS "profileImageUrl"
+      profile_image_url AS "profileImageUrl",
+      status,
+      is_active AS "isActive"
     FROM doctors
     WHERE id = $1 OR user_account_id = $1
     LIMIT 1
@@ -104,6 +108,8 @@ export async function getDoctorById(doctorId: string): Promise<DoctorProfile | n
     contactPhone: r.contactPhone ?? undefined,
     contactEmail: r.contactEmail ?? undefined,
     profileImageUrl: r.profileImageUrl ?? undefined,
+    status: r.status ?? undefined,
+    isActive: r.isActive !== null && r.isActive !== undefined ? Boolean(r.isActive) : undefined,
   };
 }
 
@@ -118,8 +124,12 @@ export async function getDefaultDoctor(): Promise<DoctorProfile | null> {
       NULL::text AS "clinicAddress",
       phone AS "contactPhone",
       email AS "contactEmail",
-      NULL::text AS "profileImageUrl"
+      NULL::text AS "profileImageUrl",
+      status,
+      is_active AS "isActive"
     FROM doctors
+    WHERE UPPER(COALESCE(status, 'ACTIVE')) = 'ACTIVE' 
+      AND COALESCE(is_active, true) = true
     ORDER BY created_at ASC
     LIMIT 1
   `);
@@ -136,6 +146,8 @@ export async function getDefaultDoctor(): Promise<DoctorProfile | null> {
     contactPhone: r.contactPhone ?? undefined,
     contactEmail: r.contactEmail ?? undefined,
     profileImageUrl: r.profileImageUrl ?? undefined,
+    status: r.status ?? undefined,
+    isActive: r.isActive !== null && r.isActive !== undefined ? Boolean(r.isActive) : undefined,
   };
 }
 
@@ -399,6 +411,35 @@ export async function getSlotsForDoctor(
 
   const end = new Date(start);
   end.setDate(start.getDate() + daysCount);
+
+  // Check if doctor is active; if inactive, return empty slots with blockedReason
+  const docStatusRes = await pool.query<{ status: string | null; is_active: boolean | null }>(
+    `SELECT status, is_active FROM doctors WHERE id = $1 OR user_account_id = $1 LIMIT 1`,
+    [doctorId],
+  );
+  const docRow = docStatusRes.rows[0];
+  const isDocActive = docRow
+    ? (!docRow.status || String(docRow.status).toUpperCase() === 'ACTIVE') && docRow.is_active !== false
+    : true;
+  if (docRow && !isDocActive) {
+    const summaries: DateSlotSummary[] = [];
+    for (let d = 0; d < daysCount; d++) {
+      const curr = new Date(start);
+      curr.setDate(start.getDate() + d);
+      const dateStr = formatDateKey(curr);
+      const dayNameShort = DAY_NAMES_SHORT[curr.getDay()]!;
+      summaries.push({
+        date: dateStr,
+        dayName: dayNameShort,
+        dayNumber: curr.getDate(),
+        availableCount: 0,
+        isDoctorAvailable: false,
+        blockedReason: 'Doctor is inactive',
+        slots: [],
+      });
+    }
+    return summaries;
+  }
 
   const blockedRes = await pool.query<{
     blocked_date: string | Date;
@@ -825,6 +866,22 @@ export async function createAppointmentTx(params: {
       } else {
         patientName = 'Patient';
       }
+    }
+
+    // Verify doctor is active
+    const docCheck = await client.query<{ status: string | null; is_active: boolean | null }>(
+      `SELECT status, is_active FROM doctors WHERE id = $1 OR user_account_id = $1 LIMIT 1`,
+      [params.doctorId],
+    );
+    if (docCheck.rows.length === 0) {
+      await client.query('ROLLBACK');
+      throw new Error('Doctor not found.');
+    }
+    const docRow = docCheck.rows[0]!;
+    const isDocActive = (!docRow.status || String(docRow.status).toUpperCase() === 'ACTIVE') && docRow.is_active !== false;
+    if (!isDocActive) {
+      await client.query('ROLLBACK');
+      throw new Error('Cannot schedule appointment: This doctor is inactive and cannot be assigned to new appointments.');
     }
 
     // Check if appointment falls within doctor's blocked dates or blocked time range
@@ -1379,6 +1436,20 @@ export async function rescheduleAppointmentTx(params: {
     if (!newSlot) {
       await client.query('ROLLBACK');
       return null;
+    }
+
+    const targetDoctorId = newSlot.doctorId || currentAppt.doctor_id;
+    const docCheck = await client.query<{ status: string | null; is_active: boolean | null }>(
+      `SELECT status, is_active FROM doctors WHERE id = $1 OR user_account_id = $1 LIMIT 1`,
+      [targetDoctorId],
+    );
+    if (docCheck.rows.length > 0) {
+      const docRow = docCheck.rows[0]!;
+      const isDocActive = (!docRow.status || String(docRow.status).toUpperCase() === 'ACTIVE') && docRow.is_active !== false;
+      if (!isDocActive) {
+        await client.query('ROLLBACK');
+        throw new Error('Cannot reschedule appointment: This doctor is inactive and cannot be assigned to appointments.');
+      }
     }
 
     const newStart = new Date(`${newSlot.slotTime}+05:30`);

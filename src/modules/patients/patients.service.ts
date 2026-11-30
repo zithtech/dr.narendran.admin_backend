@@ -375,6 +375,20 @@ export class PatientsService {
             .filter(Boolean)
             .join(', ') || null;
 
+      if (data.referred_by === 'DOCTOR' && data.referral_doctor_id) {
+        const docCheck = await client.query<{ status: string | null; is_active: boolean | null }>(
+          `SELECT status, is_active FROM doctors WHERE id = $1 OR user_account_id = $1 LIMIT 1`,
+          [data.referral_doctor_id],
+        );
+        if (docCheck.rows.length > 0) {
+          const doc = docCheck.rows[0]!;
+          const isDocActive = (!doc.status || String(doc.status).toUpperCase() === 'ACTIVE') && doc.is_active !== false;
+          if (!isDocActive) {
+            throw new Error('Selected referring doctor is inactive and cannot be assigned.');
+          }
+        }
+      }
+
       const { rows } = await client.query(
         `INSERT INTO patients (
           user_account_id, hospital_id, branch_id, name, phone, email, date_of_birth, gender, occupation, 
@@ -461,6 +475,20 @@ export class PatientsService {
           : [data.address_line_1, data.address_line_2, data.city, data.state, data.pincode]
             .filter(Boolean)
             .join(', ') || null;
+
+      if (data.referred_by === 'DOCTOR' && data.referral_doctor_id) {
+        const docCheck = await client.query<{ status: string | null; is_active: boolean | null }>(
+          `SELECT status, is_active FROM doctors WHERE id = $1 OR user_account_id = $1 LIMIT 1`,
+          [data.referral_doctor_id],
+        );
+        if (docCheck.rows.length > 0) {
+          const doc = docCheck.rows[0]!;
+          const isDocActive = (!doc.status || String(doc.status).toUpperCase() === 'ACTIVE') && doc.is_active !== false;
+          if (!isDocActive) {
+            throw new Error('Selected referring doctor is inactive and cannot be assigned.');
+          }
+        }
+      }
 
       const { rows } = await client.query(
         `UPDATE patients 

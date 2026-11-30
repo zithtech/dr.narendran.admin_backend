@@ -5,7 +5,7 @@ import nodemailer from 'nodemailer';
 
 import { env } from '@/config/env.js';
 import { pool } from '@/db/pool.js';
-import { NotFoundError } from '@/http/errors.js';
+import { ConflictError, NotFoundError } from '@/http/errors.js';
 
 // Mail transporter configured with Zoho SMTP settings
 const transporter = nodemailer.createTransport({
@@ -154,21 +154,44 @@ export const clientPortalsService = {
   async create(data: ClientPortalInput) {
     const client = await pool.connect();
     try {
+      const cleanEmail = data.username.trim().toLowerCase();
+
+      // Check if user already exists
+      const existingUser = await client.query(
+        `SELECT id FROM admin_users WHERE LOWER(TRIM(username)) = $1 LIMIT 1`,
+        [cleanEmail]
+      );
+      if (existingUser.rows.length > 0) {
+        throw new ConflictError(
+          `An account with the email "${cleanEmail}" already exists. Please choose a different email address.`
+        );
+      }
+
       const portalToken = crypto.randomBytes(20).toString('hex');
       const passwordHash = data.password ? await argon2.hash(data.password) : '';
 
-      const { rows } = await client.query(
-        `INSERT INTO admin_users (username, password_hash, role, status, portal_token)
-         VALUES ($1, $2, $3, $4, $5)
-         RETURNING id, username as email, role, status, portal_token, created_at`,
-        [data.username, passwordHash, data.role, data.status, portalToken]
-      );
+      let createdUser;
+      try {
+        const { rows } = await client.query(
+          `INSERT INTO admin_users (username, password_hash, role, status, portal_token)
+           VALUES ($1, $2, $3, $4, $5)
+           RETURNING id, username as email, role, status, portal_token, created_at`,
+          [cleanEmail, passwordHash, data.role, data.status, portalToken]
+        );
+        createdUser = rows[0];
+      } catch (err: any) {
+        if (err?.code === '23505' || err?.constraint === 'admin_users_username_key') {
+          throw new ConflictError(
+            `An account with the email "${cleanEmail}" already exists. Please choose a different email address.`
+          );
+        }
+        throw err;
+      }
 
-      const createdUser = rows[0];
       const loginUrl = buildClientLoginUrl(portalToken);
 
       await sendPortalInvitationEmail({
-        toEmail: data.username,
+        toEmail: cleanEmail,
         role: data.role,
         password: data.password,
         portalToken,
@@ -187,22 +210,45 @@ export const clientPortalsService = {
   async update(id: string, data: ClientPortalInput) {
     const client = await pool.connect();
     try {
+      const cleanEmail = data.username.trim().toLowerCase();
+
+      // Check if another user already has this email
+      const existingUser = await client.query(
+        `SELECT id FROM admin_users WHERE LOWER(TRIM(username)) = $1 AND id != $2 LIMIT 1`,
+        [cleanEmail, id]
+      );
+      if (existingUser.rows.length > 0) {
+        throw new ConflictError(
+          `An account with the email "${cleanEmail}" already exists. Please choose a different email address.`
+        );
+      }
+
       let query: string;
       let params: unknown[];
 
       if (data.password) {
         const passwordHash = await argon2.hash(data.password);
         query = `UPDATE admin_users SET username = $1, password_hash = $2, role = $3, status = $4 WHERE id = $5 RETURNING id, username as email, role, status, portal_token`;
-        params = [data.username, passwordHash, data.role, data.status, id];
+        params = [cleanEmail, passwordHash, data.role, data.status, id];
       } else {
         query = `UPDATE admin_users SET username = $1, role = $2, status = $3 WHERE id = $4 RETURNING id, username as email, role, status, portal_token`;
-        params = [data.username, data.role, data.status, id];
+        params = [cleanEmail, data.role, data.status, id];
       }
 
-      const { rows } = await client.query(query, params);
-      if (rows.length === 0) throw new NotFoundError('User not found');
+      let user;
+      try {
+        const { rows } = await client.query(query, params);
+        if (rows.length === 0) throw new NotFoundError('User not found');
+        user = rows[0];
+      } catch (err: any) {
+        if (err?.code === '23505' || err?.constraint === 'admin_users_username_key') {
+          throw new ConflictError(
+            `An account with the email "${cleanEmail}" already exists. Please choose a different email address.`
+          );
+        }
+        throw err;
+      }
       
-      const user = rows[0];
       return {
         ...user,
         login_url: user.portal_token ? buildClientLoginUrl(user.portal_token) : null,

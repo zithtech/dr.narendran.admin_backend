@@ -18,6 +18,8 @@ export interface DoctorProfile {
   contactPhone?: string | undefined;
   contactEmail?: string | undefined;
   profileImageUrl?: string | undefined;
+  status?: string | undefined;
+  isActive?: boolean | undefined;
 }
 
 export interface LocationInfo {

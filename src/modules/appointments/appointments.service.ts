@@ -13,6 +13,7 @@ import { NotificationType } from '@/modules/notifications/notification.types.js'
 import { appointmentReminderService } from './appointmentReminder.service.js';
 import { formatAppointmentDateTime } from './appointments.formatter.js';
 import * as repo from './appointments.repository.js';
+import { findPatientByPhoneNumber } from '../patients/phoneValidation.utils.js';
 import type { UpdateAppointmentInput } from './appointments.schema.js';
 import type {
   AdminAppointmentFilter,
@@ -131,15 +132,16 @@ export async function createAppointment(
         const branchId = docRes.rows[0]?.branch_id;
 
         if (hospitalId) {
-          const existingPat = input.patientPhone
-            ? await pool.query<{ id: string }>(
-                `SELECT id FROM patients WHERE phone = $1 AND hospital_id = $2 LIMIT 1`,
-                [input.patientPhone, hospitalId],
-              )
-            : { rows: [] };
+          let existingPatId: string | null = null;
+          if (input.patientPhone) {
+            const match = await findPatientByPhoneNumber(pool, input.patientPhone);
+            if (match) {
+              existingPatId = match.id;
+            }
+          }
 
-          if (existingPat.rows.length > 0 && existingPat.rows[0]) {
-            effectivePatientId = existingPat.rows[0].id;
+          if (existingPatId) {
+            effectivePatientId = existingPatId;
           } else {
             const newPat = await pool.query<{ id: string }>(
               `INSERT INTO patients (name, phone, hospital_id, branch_id, status, created_at, updated_at)

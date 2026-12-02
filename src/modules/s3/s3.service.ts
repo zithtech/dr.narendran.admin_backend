@@ -145,9 +145,16 @@ export class S3Service {
       }
 
       const region = env.AWS_REGION || 'ap-south-2';
-      const fileUrl = this.isR2
-        ? `https://${this.bucketName}.r2.cloudflarestorage.com/${key}`
-        : `https://${this.bucketName}.s3.${region}.amazonaws.com/${key}`;
+      let fileUrl = '';
+      if (this.isR2) {
+        fileUrl = `https://${this.bucketName}.r2.cloudflarestorage.com/${key}`;
+      } else if (this.bucketName.includes('.')) {
+        // When bucket name contains dots, virtual-hosted style fails TLS wildcard cert (*.s3.region.amazonaws.com).
+        // Use standard AWS path-style URL.
+        fileUrl = `https://s3.${region}.amazonaws.com/${this.bucketName}/${key}`;
+      } else {
+        fileUrl = `https://${this.bucketName}.s3.${region}.amazonaws.com/${key}`;
+      }
 
       return { fileUrl, key };
     } catch (cloudErr: unknown) {
@@ -171,9 +178,14 @@ export class S3Service {
 
       const uploadUrl = await getSignedUrl(this.s3, command, { expiresIn });
       const region = env.AWS_REGION || 'ap-south-2';
-      const fileUrl = this.isR2
-        ? `https://${this.bucketName}.r2.cloudflarestorage.com/${key}`
-        : `https://${this.bucketName}.s3.${region}.amazonaws.com/${key}`;
+      let fileUrl = '';
+      if (this.isR2) {
+        fileUrl = `https://${this.bucketName}.r2.cloudflarestorage.com/${key}`;
+      } else if (this.bucketName.includes('.')) {
+        fileUrl = `https://s3.${region}.amazonaws.com/${this.bucketName}/${key}`;
+      } else {
+        fileUrl = `https://${this.bucketName}.s3.${region}.amazonaws.com/${key}`;
+      }
 
       return { uploadUrl, fileUrl, key };
     } catch {
@@ -188,7 +200,12 @@ export class S3Service {
   /**
    * Generate a pre-signed URL for reading a file (GET) or return local route
    */
-  async getReadUrl(key: string, expiresIn = 3600): Promise<string> {
+  async getReadUrl(rawKey: string, expiresIn = 3600): Promise<string> {
+    let key = rawKey.replace(/^\/+/, '');
+    if (this.bucketName && key.startsWith(`${this.bucketName}/`)) {
+      key = key.slice(this.bucketName.length + 1);
+    }
+
     if (this.hasLocalFile(key)) {
       return `/api/proxy/image?key=${encodeURIComponent(key)}`;
     }

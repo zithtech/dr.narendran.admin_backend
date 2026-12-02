@@ -89,6 +89,8 @@ export interface ChatConversation {
 
 export interface ChatMessage {
   id: string;
+  is_outgoing?: boolean | undefined;
+  isOutgoing?: boolean | undefined;
   conversation_id: string;
   conversationId?: string | undefined;
   sender_id: string;
@@ -124,6 +126,7 @@ export interface ChatMessage {
   attachmentSize?: number | null | undefined;
   storage_key?: string | null | undefined;
   storageKey?: string | null | undefined;
+  duration?: number | null | undefined;
   reply_to_message_id?: string | null | undefined;
   replyToMessageId?: string | null | undefined;
   reply_to?: QuotedMessagePreview | null | undefined;

@@ -362,7 +362,7 @@ export class ChatService {
         if (callerIdentity.doctorId) excludeUserIds.push(callerIdentity.doctorId);
         if (callerIdentity.userAccountId) excludeUserIds.push(callerIdentity.userAccountId);
         if (callerIdentity.doctorIds) excludeUserIds.push(...callerIdentity.doctorIds);
-      } catch {}
+      } catch { }
     }
     excludeUserIds = Array.from(new Set(excludeUserIds.filter(Boolean)));
 
@@ -432,7 +432,7 @@ export class ChatService {
         const callerIdentity = await this.resolveUserIdentity(callerId, callerRole);
         if (callerIdentity.patientId) excludeUserIds.push(callerIdentity.patientId);
         if (callerIdentity.userAccountId) excludeUserIds.push(callerIdentity.userAccountId);
-      } catch {}
+      } catch { }
     }
     excludeUserIds = Array.from(new Set(excludeUserIds.filter(Boolean)));
 
@@ -711,10 +711,13 @@ export class ChatService {
     const convs = await chatRepo.getAllConversationsForUser(callerIds);
 
     return Promise.all(
-      convs.map(async (c) => {
+      convs.map(async (c: any) => {
         const isCallerPatient = callerIds.includes(c.patient_id);
         const otherId = isCallerPatient ? c.doctor_id : c.patient_id;
         const otherName = isCallerPatient ? c.doctor_name : c.patient_name;
+        const otherRole = isCallerPatient
+          ? (c.doctor_role || (c.specialization && /admin|staff/i.test(c.specialization) ? c.specialization : 'DOCTOR'))
+          : (c.patient_role || 'PATIENT');
         const rawOtherAvatar = isCallerPatient
           ? c.doctor_avatar || c.profile_image_url
           : c.patient_avatar || c.patient_profile_image;
@@ -757,6 +760,8 @@ export class ChatService {
           recipient_name: otherName || 'User',
           other_participant_name: otherName || 'User',
           name: otherName || 'User',
+          role: otherRole,
+          recipient_role: otherRole,
           avatar_url: signedOtherAvatar || '',
           recipient_avatar: signedOtherAvatar || '',
           is_online: isOtherOnline,
@@ -822,6 +827,22 @@ export class ChatService {
     await this.authorizeConversation(conversationId, userId, role);
     const messages = await chatRepo.getMessagesByConversation(conversationId, limit, beforeId);
 
+    const identity = await this.resolveUserIdentity(userId, role);
+    const callerIds = Array.from(
+      new Set(
+        [
+          userId,
+          identity.userAccountId,
+          identity.doctorId,
+          identity.patientId,
+          ...(identity.doctorIds || []),
+          ...(identity.patientIds || []),
+        ]
+          .filter(Boolean)
+          .map((id) => String(id).toLowerCase()),
+      ),
+    );
+
     // Dynamically sign attachment URLs if storage_key is present
     return Promise.all(
       messages.map(async msg => {
@@ -833,8 +854,12 @@ export class ChatService {
             logger.warn({ err, messageId: msg.id }, '[Chat] Failed to sign attachment URL');
           }
         }
+        const sIdLower = String(msg.sender_id || '').toLowerCase();
+        const isOutgoing = callerIds.includes(sIdLower);
         return {
           ...msg,
+          is_outgoing: isOutgoing,
+          isOutgoing,
           conversation_id: msg.conversation_id,
           conversationId: msg.conversation_id,
           sender_id: msg.sender_id,
@@ -891,6 +916,22 @@ export class ChatService {
       offset,
     );
 
+    const identity = await this.resolveUserIdentity(userId, role);
+    const callerIds = Array.from(
+      new Set(
+        [
+          userId,
+          identity.userAccountId,
+          identity.doctorId,
+          identity.patientId,
+          ...(identity.doctorIds || []),
+          ...(identity.patientIds || []),
+        ]
+          .filter(Boolean)
+          .map((id) => String(id).toLowerCase()),
+      ),
+    );
+
     // Dynamically sign attachment URLs if storage_key is present
     return Promise.all(
       messages.map(async msg => {
@@ -902,8 +943,12 @@ export class ChatService {
             logger.warn({ err, messageId: msg.id }, '[Chat] Failed to sign attachment URL in search');
           }
         }
+        const sIdLower = String(msg.sender_id || '').toLowerCase();
+        const isOutgoing = callerIds.includes(sIdLower);
         return {
           ...msg,
+          is_outgoing: isOutgoing,
+          isOutgoing,
           conversation_id: msg.conversation_id,
           conversationId: msg.conversation_id,
           sender_id: msg.sender_id,
@@ -1196,6 +1241,8 @@ export class ChatService {
 
     return {
       ...savedMessage,
+      is_outgoing: true,
+      isOutgoing: true,
       attachment_url: signedUrl,
       attachmentUrl: signedUrl,
       attachment_name: file.fileName,

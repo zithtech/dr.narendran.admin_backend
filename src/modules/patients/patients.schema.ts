@@ -1,4 +1,8 @@
 import { z } from 'zod';
+import {
+  EMERGENCY_PHONE_SAME_AS_PATIENT_MESSAGE,
+  normalizePhoneNumber,
+} from './phoneValidation.utils.js';
 
 export const patientSchema = z.object({
   patient_id: z.string().trim().optional().nullable(),
@@ -136,6 +140,34 @@ export const patientSchema = z.object({
   referral_id: z.union([z.string().trim().max(100), z.literal(''), z.null()]).optional().nullable(),
   referral_doctor_id: z.union([z.string().trim().max(100), z.literal(''), z.null()]).optional().nullable(),
   alliance_doctor_id: z.union([z.string().trim().max(100), z.literal(''), z.null()]).optional().nullable(),
+}).superRefine((data, ctx) => {
+  if (data.phone && data.emergency_contacts) {
+    const normPatient = normalizePhoneNumber(data.phone);
+    if (normPatient) {
+      let contacts = data.emergency_contacts;
+      if (typeof contacts === 'string') {
+        try {
+          contacts = JSON.parse(contacts);
+        } catch {
+          return;
+        }
+      }
+      const list = Array.isArray(contacts) ? contacts : [contacts];
+      for (const c of list) {
+        if (c && typeof c === 'object' && c.phone) {
+          const normEmergency = normalizePhoneNumber(c.phone);
+          if (normEmergency && normEmergency === normPatient) {
+            ctx.addIssue({
+              code: z.ZodIssueCode.custom,
+              message: EMERGENCY_PHONE_SAME_AS_PATIENT_MESSAGE,
+              path: ['emergency_contacts'],
+            });
+            break;
+          }
+        }
+      }
+    }
+  }
 });
 
 export type PatientInput = z.infer<typeof patientSchema>;

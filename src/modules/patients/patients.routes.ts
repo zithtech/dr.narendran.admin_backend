@@ -102,6 +102,12 @@ patientsRouter.delete(
 );
 
 patientsRouter.get(
+  '/check-phone',
+  requirePermission('PATIENTS', 'read', ['APPOINTMENTS', 'TODAYS_SCHEDULE', 'PRESCRIPTIONS']),
+  PatientsController.checkPhone,
+);
+
+patientsRouter.get(
   '/:id',
   requirePermission('PATIENTS', 'read', ['APPOINTMENTS', 'TODAYS_SCHEDULE', 'PRESCRIPTIONS']),
   PatientsController.getById,

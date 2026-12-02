@@ -1,9 +1,10 @@
 import fs from 'node:fs';
 import path from 'node:path';
 
-import {NotFoundError} from '@/http/errors.js';
+import { NotFoundError, ValidationError } from '@/http/errors.js';
 
-import {s3Service} from '../s3/s3.service.js';
+import { s3Service } from '../s3/s3.service.js';
+import { validatePatientAndEmergencyPhones } from '../patients/phoneValidation.utils.js';
 import * as profileRepository from './profile.repository.js';
 import type {
   PatientMedicalInfo,
@@ -42,6 +43,15 @@ export async function updateProfile(
   userId: string,
   data: UpdateProfileData,
 ): Promise<PatientProfile> {
+  if (data.emergencyContacts && data.mobileNumber) {
+    validatePatientAndEmergencyPhones(data.mobileNumber, data.emergencyContacts);
+  } else if (data.emergencyContacts) {
+    const existing = await profileRepository.findByUserId(userId);
+    if (existing?.mobileNumber) {
+      validatePatientAndEmergencyPhones(existing.mobileNumber, data.emergencyContacts);
+    }
+  }
+
   const updated = await profileRepository.upsertProfile(userId, data);
   if (updated.profileImageUrl?.includes('amazonaws.com')) {
     try {

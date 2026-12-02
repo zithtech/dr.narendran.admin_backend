@@ -89,6 +89,8 @@ export interface ChatConversation {
 
 export interface ChatMessage {
   id: string;
+  is_outgoing?: boolean | undefined;
+  isOutgoing?: boolean | undefined;
   conversation_id: string;
   conversationId?: string | undefined;
   sender_id: string;

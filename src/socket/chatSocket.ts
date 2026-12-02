@@ -431,8 +431,15 @@ export function registerChatSocketHandlers(io: Server, socket: Socket): void {
           });
         }
 
-        // Acknowledge sending client
-        callback?.({ success: true, data: canonicalMessage });
+        // Acknowledge sending client (explicitly marked as outgoing for sender)
+        callback?.({
+          success: true,
+          data: {
+            ...canonicalMessage,
+            is_outgoing: true,
+            isOutgoing: true,
+          },
+        });
       } catch (err: any) {
         logger.error(
           { error: err instanceof Error ? err.message : String(err) },

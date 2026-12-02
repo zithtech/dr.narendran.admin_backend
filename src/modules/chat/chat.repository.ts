@@ -84,6 +84,8 @@ export async function findConversationById(
               COALESCE(p.profile_image_url, pp.profile_image_url, '') as patient_avatar,
               COALESCE(d.name, dp.full_name, au_d.username, mau_d.name, u_d.username, 'Doctor') as doctor_name,
               COALESCE(d.specialization, dp.specialty, au_d.role, mau_d.role, 'General Medicine') as specialization,
+              COALESCE(au_p.role, mau_p.role, 'PATIENT') as patient_role,
+              COALESCE(au_d.role, mau_d.role, 'DOCTOR') as doctor_role,
               COALESCE(d.profile_image_url, dp.profile_image_url, '') as doctor_profile_image,
               COALESCE(d.profile_image_url, dp.profile_image_url, '') as doctor_avatar
        FROM chat_conversations c
@@ -1010,6 +1012,8 @@ export async function getAllConversationsForUser(
               -- Doctor side details
               COALESCE(d.name, dp.full_name, au_d.username, mau_d.name, u_d.username, 'Doctor') as doctor_name,
               COALESCE(d.specialization, dp.specialty, au_d.role, mau_d.role, 'General Medicine') as specialization,
+              COALESCE(au_p.role, mau_p.role, 'PATIENT') as patient_role,
+              COALESCE(au_d.role, mau_d.role, 'DOCTOR') as doctor_role,
               COALESCE(d.profile_image_url, dp.profile_image_url, '') as doctor_avatar,
               COALESCE(d.profile_image_url, dp.profile_image_url, '') as doctor_profile_image,
               COALESCE(d.profile_image_url, dp.profile_image_url, '') as profile_image_url,

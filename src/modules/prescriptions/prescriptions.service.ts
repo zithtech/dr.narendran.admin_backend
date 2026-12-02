@@ -309,6 +309,7 @@ export class PrescriptionsService {
   async getPrescriptions(filters?: {
     user_id?: string | undefined;
     patient_id?: string | undefined;
+    patient_ids?: string[] | undefined;
     appointment_id?: string | undefined;
     doctor_id?: string | undefined;
     status?: string | undefined;
@@ -322,7 +323,11 @@ export class PrescriptionsService {
       const hasRxCol = await hasPrescriptionNumberColumn(client);
       const rxColSelect = hasRxCol ? 'p.prescription_number' : 'NULL::varchar as prescription_number';
 
-      const inputId = (filters?.patient_id || filters?.user_id)?.trim();
+      const explicitPatientIds = Array.isArray(filters?.patient_ids)
+        ? Array.from(new Set(filters.patient_ids.map((v) => String(v || '').trim()).filter(Boolean)))
+        : [];
+
+      const inputId = explicitPatientIds.length === 0 ? (filters?.patient_id || filters?.user_id)?.trim() : undefined;
       let targetPatientId = inputId;
       let targetUserId = inputId;
 
@@ -344,7 +349,13 @@ export class PrescriptionsService {
       const params: any[] = [];
       let paramIdx = 1;
 
-      if (targetPatientId || targetUserId) {
+      if (explicitPatientIds.length > 0) {
+        whereClauses.push(
+          `(p.patient_id::text = ANY($${paramIdx}::text[]) OR appt.patient_id::text = ANY($${paramIdx}::text[]) OR pat.user_account_id::text = ANY($${paramIdx}::text[]) OR pat.user_id::text = ANY($${paramIdx}::text[]))`
+        );
+        params.push(explicitPatientIds);
+        paramIdx += 1;
+      } else if (targetPatientId || targetUserId) {
         whereClauses.push(
           "(p.patient_id::text = $" + paramIdx + " OR p.patient_id::text = $" + (paramIdx + 1) + " OR pat.user_account_id::text = $" + paramIdx + " OR pat.user_id::text = $" + paramIdx + ")"
         );
@@ -1535,6 +1546,9 @@ export class PrescriptionsService {
       return true;
     }
     if (!prescription.patient_id) return false;
+    if (String(prescription.patient_id) === String(userId)) {
+      return true;
+    }
     const client = await pool.connect();
     try {
       const { rows } = await client.query(
@@ -1544,7 +1558,38 @@ export class PrescriptionsService {
           LIMIT 1`,
         [prescription.patient_id, userId],
       );
-      return rows.length > 0;
+      if (rows.length > 0) return true;
+
+      // Fallback: match unlinked patient profile created in Admin/Create Prescription by email or phone
+      const patMatch = await client.query(
+        `SELECT 1
+         FROM patients pat
+         WHERE pat.id::text = $1
+           AND pat.user_account_id IS NULL
+           AND (
+             EXISTS (
+               SELECT 1 FROM user_accounts ua
+               WHERE ua.id::text = $2
+                 AND (
+                   (pat.email IS NOT NULL AND TRIM(pat.email) <> '' AND LOWER(pat.email) = LOWER(ua.username))
+                   OR (pat.phone IS NOT NULL AND REGEXP_REPLACE(pat.phone, '\\D', '', 'g') <> ''
+                       AND REGEXP_REPLACE(pat.phone, '\\D', '', 'g') = REGEXP_REPLACE(ua.username, '\\D', '', 'g'))
+                 )
+             )
+             OR EXISTS (
+               SELECT 1 FROM users u
+               WHERE u.id::text = $2 AND u.deleted_at IS NULL
+                 AND (
+                   (pat.email IS NOT NULL AND u.email IS NOT NULL AND TRIM(pat.email) <> '' AND LOWER(pat.email) = LOWER(u.email))
+                   OR (pat.phone IS NOT NULL AND u.phone IS NOT NULL AND REGEXP_REPLACE(pat.phone, '\\D', '', 'g') <> ''
+                       AND REGEXP_REPLACE(pat.phone, '\\D', '', 'g') = REGEXP_REPLACE(u.phone, '\\D', '', 'g'))
+                 )
+             )
+           )
+         LIMIT 1`,
+        [prescription.patient_id, userId],
+      );
+      return patMatch.rows.length > 0;
     } finally {
       client.release();
     }

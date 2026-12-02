@@ -232,9 +232,12 @@ export class TenantAuthService {
         const { rows } = await client.query(
           `SELECT id, phone, email, password_hash, role
            FROM users
-           WHERE (email IS NOT NULL AND lower(email) = lower($1))
-              OR phone = $1
-              OR replace(replace(replace(phone, ' ', ''), '-', ''), '+', '') = replace(replace(replace($1, ' ', ''), '-', ''), '+', '')`,
+           WHERE deleted_at IS NULL
+             AND (
+               (email IS NOT NULL AND lower(email) = lower($1))
+               OR phone = $1
+               OR replace(replace(replace(phone, ' ', ''), '-', ''), '+', '') = replace(replace(replace($1, ' ', ''), '-', ''), '+', '')
+             )`,
           [cleanIdentifier],
         );
 
@@ -251,6 +254,78 @@ export class TenantAuthService {
         }
       } catch (_err) {
         // ignore
+      }
+
+      throw new Error('Invalid credentials');
+    } finally {
+      client.release();
+    }
+  }
+
+  /**
+   * Dedicated patient credential authentication across `user_accounts` (role = PATIENT)
+   * and `users` (mobile/patient app users). Rejects non-patient accounts cleanly.
+   */
+  async patientLogin(username: string, passwordPlain: string) {
+    const client = await pool.connect();
+    try {
+      const cleanIdentifier = (username || '').trim();
+
+      // 1. Check user_accounts with PATIENT role
+      const { rows: accountRows } = await client.query(
+        `SELECT id, username, password_hash, role, status
+         FROM user_accounts
+         WHERE lower(username) = lower($1)
+            OR lower(username) = lower(REGEXP_REPLACE($1, '\\s+', '', 'g'))`,
+        [cleanIdentifier],
+      );
+
+      if (accountRows.length > 0) {
+        const account = accountRows[0];
+        const isValid = await verifyPasswordSafe(account.password_hash, passwordPlain);
+        if (isValid) {
+          const roleUpper = (account.role || '').trim().toUpperCase();
+          if (roleUpper !== 'PATIENT' && !roleUpper.includes('PATIENT')) {
+            throw new Error('Only Patient accounts are permitted on Patient Login.');
+          }
+          if (account.status && account.status.toUpperCase() !== 'ACTIVE') {
+            throw new Error('Account is inactive');
+          }
+          return {
+            id: account.id,
+            username: account.username,
+            role: account.role,
+          };
+        }
+      }
+
+      // 2. Check users table (patient mobile/portal registrations)
+      const { rows: userRows } = await client.query(
+        `SELECT id, phone, email, password_hash, role
+         FROM users
+         WHERE deleted_at IS NULL
+           AND (
+             (email IS NOT NULL AND lower(email) = lower($1))
+             OR phone = $1
+             OR replace(replace(replace(phone, ' ', ''), '-', ''), '+', '') = replace(replace(replace($1, ' ', ''), '-', ''), '+', '')
+           )`,
+        [cleanIdentifier],
+      );
+
+      if (userRows.length > 0) {
+        const user = userRows[0];
+        const isValid = await verifyPasswordSafe(user.password_hash, passwordPlain);
+        if (isValid) {
+          const roleUpper = (user.role || 'patient').trim().toUpperCase();
+          if (roleUpper !== 'PATIENT' && !roleUpper.includes('PATIENT')) {
+            throw new Error('Only Patient accounts are permitted on Patient Login.');
+          }
+          return {
+            id: user.id,
+            username: user.email || user.phone,
+            role: 'PATIENT',
+          };
+        }
       }
 
       throw new Error('Invalid credentials');

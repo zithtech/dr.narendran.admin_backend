@@ -1,6 +1,10 @@
 import * as argon2 from 'argon2';
 
 import {pool} from '@/db/pool.js';
+import {
+  replaceInitialCredentialIfHeld,
+  storeInitialCredential,
+} from '@/modules/onboarding/onboardingCredential.js';
 
 export interface CreateUserAccountInput {
   username: string;
@@ -56,6 +60,10 @@ export class UserAccountsService {
          VALUES ($1, $2, $3, $4, NOW(), NOW()) RETURNING id, username, role, status, created_at, updated_at`,
         [data.username, passwordHash, data.role, data.status],
       );
+      if (rows[0]?.id && data.password) {
+        // Encrypted, for the onboarding email only; see onboardingCredential.ts.
+        await storeInitialCredential(String(rows[0].id), data.password);
+      }
       return rows[0];
     } finally {
       client.release();
@@ -73,6 +81,10 @@ export class UserAccountsService {
            WHERE id = $5 RETURNING id, username, role, status, created_at, updated_at`,
           [data.username, passwordHash, data.role, data.status, data.id],
         );
+        if (rows[0]) {
+          // Only while the onboarding email is still waiting to go out.
+          await replaceInitialCredentialIfHeld(String(data.id), data.password);
+        }
         return rows[0] || null;
       } else {
         const {rows} = await client.query(

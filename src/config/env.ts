@@ -92,6 +92,10 @@ const envSchema = z.object({
      contact; when empty, the email points users to their administrator. */
   HMS_PORTAL_URL: z.string().default(''),
   SUPPORT_EMAIL: z.string().default(''),
+  /* Key that encrypts an account's initial password between account creation
+     and its onboarding email (AES-256-GCM): 32 bytes as 64 hex chars or
+     base64. When empty, a key is derived from JWT_SECRET. */
+  ONBOARDING_CREDENTIAL_KEY: z.string().default(''),
   GEMINI_API_KEY: z.string().default(""),
 
   /* Internal Service-to-Service Communication (Patient/Doctor Backend) */

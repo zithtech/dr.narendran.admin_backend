@@ -1,10 +1,11 @@
 /**
- * One-time welcome email sent on a user's first successful login.
+ * One-time welcome (onboarding) email.
  *
  * Mirrors passwordResetEmail.ts (same header, card and footer) so every
- * system email reads as one brand. It deliberately carries NO secrets: no
- * password, token, OTP or reset link - only the sign-in identifier the user
- * already typed and the public portal address.
+ * system email reads as one brand. It carries the sign-in username, the
+ * public portal address and, for an account an administrator created with a
+ * password, that initial password (see onboardingCredential.ts). It never
+ * carries a token, OTP or reset link.
  */
 
 export type OnboardingRoleCategory = 'admin' | 'doctor' | 'patient' | 'staff';
@@ -15,9 +16,11 @@ export interface OnboardingEmailOptions {
   name?: string | null;
   /** Raw role as stored (e.g. SUPER_ADMIN, DOCTOR, Receptionist). */
   role?: string | null;
-  /** The email or username the user signs in with. Never a password. */
+  /** The email, username or mobile number the user signs in with. */
   loginIdentifier?: string | null;
   loginMethod?: OnboardingLoginMethod;
+  /** The initial password an administrator set, when it is still current. */
+  initialPassword?: string | null;
   portalUrl: string;
   supportEmail?: string | null;
   hospitalName?: string | null;
@@ -134,6 +137,11 @@ function resolved(options: OnboardingEmailOptions) {
     subtext: clean(options.hospitalSubtext) ?? DEFAULT_SUBTEXT,
     identifier: clean(options.loginIdentifier),
     method: options.loginMethod ?? 'password',
+    // Not trimmed: a password is used exactly as set.
+    password:
+      options.loginMethod !== 'otp' && typeof options.initialPassword === 'string' && options.initialPassword.length > 0
+        ? options.initialPassword
+        : null,
     portalUrl: options.portalUrl.trim(),
     supportEmail: clean(options.supportEmail),
     content: onboardingRoleContent(options.role),
@@ -144,12 +152,23 @@ export function onboardingEmailSubject(hospitalName?: string | null): string {
   return `Welcome to ${clean(hospitalName) ?? DEFAULT_HOSPITAL_NAME}`;
 }
 
-function signInSteps(method: OnboardingLoginMethod, identifier: string | null): string[] {
+export const CHANGE_PASSWORD_STEP =
+  'After you sign in, replace the initial password with one only you know: choose “Forgot password” on the sign-in page and follow the steps.';
+
+function signInSteps(method: OnboardingLoginMethod, identifier: string | null, hasPassword: boolean): string[] {
   if (method === 'otp') {
     return [
       'Open the app or sign-in page',
-      'Enter your registered mobile number',
+      identifier ? `Enter your registered mobile number: ${identifier}` : 'Enter your registered mobile number',
       'Enter the one-time code we send to that number',
+    ];
+  }
+  if (hasPassword) {
+    return [
+      'Open the sign-in page using the button below',
+      identifier ? `Enter your username: ${identifier}` : 'Enter your username shown above',
+      'Enter the initial password shown above',
+      CHANGE_PASSWORD_STEP,
     ];
   }
   return [
@@ -157,8 +176,15 @@ function signInSteps(method: OnboardingLoginMethod, identifier: string | null): 
     identifier
       ? `Sign in with your email or username: ${identifier}`
       : 'Sign in with your registered email or username',
-    'Enter the password set up for your account',
+    'Enter the password provided by your administrator. If you do not have it, choose “Forgot password” on the sign-in page.',
   ];
+}
+
+function introLine(hospitalName: string, hasPassword: boolean): string {
+  const platform = `${hospitalName} is our hospital management platform that brings appointments, clinical records, prescriptions and hospital operations together in one secure place.`;
+  return hasPassword
+    ? `An account has been created for you. ${platform} Your sign-in details are below.`
+    : `Your account is active and you have just signed in for the first time. ${platform}`;
 }
 
 export function generateOnboardingEmailHtml(options: OnboardingEmailOptions): string {
@@ -192,7 +218,7 @@ export function generateOnboardingEmailHtml(options: OnboardingEmailOptions): st
     )
     .join('');
 
-  const stepRows = signInSteps(r.method, r.identifier)
+  const stepRows = signInSteps(r.method, r.identifier, r.password !== null)
     .map(
       (step, index) => `<tr>
                   <td valign="top" style="width: 26px; padding: 4px 0;">
@@ -202,6 +228,47 @@ export function generateOnboardingEmailHtml(options: OnboardingEmailOptions): st
                 </tr>`,
     )
     .join('');
+
+  const credentialRow = (label: string, value: string, mono: boolean) => `<tr>
+                  <td valign="top" style="width: 130px; padding: 6px 0; font-size: 12.5px; font-weight: 600; color: #64748b;">${escapeHtml(label)}</td>
+                  <td style="padding: 6px 0; font-size: 13.5px; line-height: 1.4; color: #0f172a; word-break: break-all;${mono ? " font-family: 'SFMono-Regular', Menlo, Consolas, monospace; font-weight: 700;" : ''}">${value}</td>
+                </tr>`;
+  const credentialsHtml =
+    r.password !== null
+      ? `<!-- Sign-in details -->
+              <p style="margin: 0 0 8px 0; font-size: 14px; font-weight: 700; color: #0f172a;">
+                Your sign-in details
+              </p>
+              <table width="100%" cellpadding="0" cellspacing="0" border="0" style="background-color: #f8fafc; border: 1px solid #e2e8f0; border-radius: 12px; margin: 0 0 12px 0;">
+                <tr>
+                  <td style="padding: 12px 20px;">
+                    <table width="100%" cellpadding="0" cellspacing="0" border="0">
+                ${credentialRow('Login URL', `<a href="${safePortal}" style="color: #2563eb; text-decoration: underline;">${safePortal}</a>`, false)}
+                ${r.identifier ? credentialRow('Username', escapeHtml(r.identifier), true) : ''}
+                ${credentialRow('Initial password', escapeHtml(r.password), true)}
+                    </table>
+                  </td>
+                </tr>
+              </table>
+              <table width="100%" cellpadding="0" cellspacing="0" border="0" style="background-color: #fffbeb; border: 1px solid #fde68a; border-radius: 10px; margin: 0 0 24px 0;">
+                <tr>
+                  <td style="padding: 12px 16px; font-size: 12.5px; line-height: 1.5; color: #92400e;">
+                    <strong>Please change this password after your first sign-in.</strong> Choose “Forgot password” on the sign-in page to set a new one only you know. Do not share or forward this email.
+                  </td>
+                </tr>
+              </table>
+`
+      : '';
+
+  const securityNote =
+    r.password !== null
+      ? '<strong>Keep your account safe.</strong> This email contains your initial password: keep it private and change the password once you have signed in. We will never ask you for your password or one-time code by email or phone.'
+      : '<strong>Keep your account safe.</strong> We will never ask for your password or one-time code by email or phone. If you did not sign in yourself, reset your password from the sign-in page and contact support.';
+
+  const footerNote =
+    r.password !== null
+      ? 'This is an automated message sent once when your account was created.'
+      : 'This is an automated message sent once when your account is first used.';
 
   const supportLine = r.supportEmail
     ? `Need help getting started? Contact our support team at <a href="mailto:${escapeHtml(r.supportEmail)}" style="color: #2563eb; text-decoration: underline;">${escapeHtml(r.supportEmail)}</a> or speak to your hospital administrator.`
@@ -262,7 +329,7 @@ export function generateOnboardingEmailHtml(options: OnboardingEmailOptions): st
               </p>
 
               <p style="margin: 0 0 14px 0; font-size: 14px; line-height: 1.6; color: #475569;">
-                Your account is active and you have just signed in for the first time. ${escapeHtml(r.hospitalName)} is our hospital management platform that brings appointments, clinical records, prescriptions and hospital operations together in one secure place.
+                ${escapeHtml(introLine(r.hospitalName, r.password !== null))}
               </p>
 
               <!-- Role -->
@@ -282,7 +349,7 @@ export function generateOnboardingEmailHtml(options: OnboardingEmailOptions): st
                 </tr>
               </table>
 
-              <!-- Sign-in instructions -->
+              ${credentialsHtml}<!-- Sign-in instructions -->
               <p style="margin: 0 0 8px 0; font-size: 14px; font-weight: 700; color: #0f172a;">
                 How to sign in
               </p>
@@ -324,7 +391,7 @@ export function generateOnboardingEmailHtml(options: OnboardingEmailOptions): st
                   </td>
                   <td style="padding-left: 8px;">
                     <p style="margin: 0 0 10px 0; font-size: 12px; line-height: 1.5; color: #64748b;">
-                      <strong>Keep your account safe.</strong> We will never ask for your password or one-time code by email or phone. If you did not sign in yourself, reset your password from the sign-in page and contact support.
+                      ${securityNote}
                     </p>
                     <p style="margin: 0; font-size: 12px; line-height: 1.5; color: #64748b;">
                       ${supportLine}
@@ -345,7 +412,7 @@ export function generateOnboardingEmailHtml(options: OnboardingEmailOptions): st
                 Advanced Oncology, Cardiology & Multi-Specialty Clinical Platform
               </p>
               <p style="margin: 0; font-size: 10.5px; line-height: 1.4; color: #94a3b8;">
-                This is an automated message sent once when your account is first used. Please do not reply directly to this email.<br/>
+                ${footerNote} Please do not reply directly to this email.<br/>
                 &copy; ${String(currentYear)} ${escapeHtml(r.hospitalName)}. All rights reserved.
               </p>
             </td>
@@ -362,7 +429,8 @@ export function generateOnboardingEmailHtml(options: OnboardingEmailOptions): st
 /** Plain-text fallback for clients that do not render HTML. */
 export function generateOnboardingEmailText(options: OnboardingEmailOptions): string {
   const r = resolved(options);
-  const steps = signInSteps(r.method, r.identifier)
+  const hasPassword = r.password !== null;
+  const steps = signInSteps(r.method, r.identifier, hasPassword)
     .map((step, index) => `  ${String(index + 1)}. ${step}`)
     .join('\n');
   const features = r.content.features.map(feature => `  - ${feature}`).join('\n');
@@ -374,8 +442,18 @@ export function generateOnboardingEmailText(options: OnboardingEmailOptions): st
 
 Hello ${r.recipientName},
 
-Your account is active and you have just signed in for the first time. ${r.hospitalName} is our hospital management platform that brings appointments, clinical records, prescriptions and hospital operations together in one secure place.
+${introLine(r.hospitalName, hasPassword)}
+${
+  hasPassword
+    ? `
+Your sign-in details:
+  Login URL:        ${r.portalUrl}
+${r.identifier ? `  Username:         ${r.identifier}\n` : ''}  Initial password: ${r.password ?? ''}
 
+Please change this password after your first sign-in: choose "Forgot password" on the sign-in page to set a new one only you know. Do not share or forward this email.
+`
+    : ''
+}
 Your role: ${r.content.label}
 ${r.content.intro}
 ${features}
@@ -385,7 +463,11 @@ ${steps}
 
 Open ${r.hospitalName}: ${r.portalUrl}
 
-Keep your account safe: we will never ask for your password or one-time code by email or phone. If you did not sign in yourself, reset your password from the sign-in page and contact support.
+${
+  hasPassword
+    ? 'Keep your account safe: this email contains your initial password. Keep it private and change the password once you have signed in. We will never ask you for your password or one-time code by email or phone.'
+    : 'Keep your account safe: we will never ask for your password or one-time code by email or phone. If you did not sign in yourself, reset your password from the sign-in page and contact support.'
+}
 
 ${support}
 

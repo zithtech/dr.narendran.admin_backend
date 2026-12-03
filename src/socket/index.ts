@@ -3,6 +3,11 @@ import type { Server as HttpServer } from 'node:http';
 import { Server } from 'socket.io';
 
 import { env } from '@/config/env.js';
+import {
+  sendInitialUnreadCount,
+  startNotificationRealtime,
+} from '@/modules/notifications/notification.realtime.js';
+import { notificationService } from '@/modules/notifications/notification.service.js';
 
 import { registerChatSocketHandlers } from './chatSocket.js';
 import { presenceManager } from './presenceManager.js';
@@ -42,7 +47,19 @@ export function initSocket(httpServer: HttpServer): Server {
 
   io.on('connection', socket => {
     registerChatSocketHandlers(io, socket);
+
+    // Bring the bell up to date on every (re)connect.
+    const user = socket.data.user as { id?: string; role?: string } | undefined;
+    if (user?.id && user.role) {
+      void notificationService
+        .resolveUserIdsForContext({ id: user.id, role: user.role })
+        .then(ids => sendInitialUnreadCount(socket, ids))
+        .catch(() => undefined);
+    }
   });
+
+  // Live notification events (from this backend and the other one) to connected sockets.
+  startNotificationRealtime(io);
 
   ioInstance = io;
   return io;

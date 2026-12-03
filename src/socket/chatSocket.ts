@@ -398,6 +398,7 @@ export function registerChatSocketHandlers(io: Server, socket: Socket): void {
               entityType: 'CONVERSATION',
               entityId: conversationId,
               route: 'Chat',
+              idempotencyKey: `chat_msg:${savedMessage.id}`,
               data: {
                 type: 'CHAT_MESSAGE',
                 conversationId,
@@ -410,7 +411,7 @@ export function registerChatSocketHandlers(io: Server, socket: Socket): void {
                 patientId: conversation.patient_id,
               },
             },
-            { saveInApp: false, appType: recipientAppType },
+            { saveInApp: true, appType: recipientAppType },
           ).then((sendRes) => {
             if (sendRes.sentCount > 0) {
               logger.info(

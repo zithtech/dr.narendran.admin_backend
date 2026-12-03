@@ -17,11 +17,17 @@ notificationsRouter.post('/send', notificationController.sendNotification);
 notificationsRouter.post('/devices/register', notificationController.registerDevice);
 notificationsRouter.delete('/devices', notificationController.unregisterDevice);
 
+// Per-user category preferences (registered before the /:id routes)
+notificationsRouter.get('/preferences', notificationController.getPreferences);
+notificationsRouter.put('/preferences', notificationController.updatePreferences);
+
 // In-app notifications & unread counts
 notificationsRouter.get('/', notificationController.getNotifications);
+notificationsRouter.delete('/', notificationController.clearAll);
 notificationsRouter.get('/unread-count', notificationController.getUnreadCount);
-notificationsRouter.patch('/:id/read', notificationController.markAsRead);
 notificationsRouter.patch('/read-all', notificationController.markAllAsRead);
+notificationsRouter.patch('/:id/read', notificationController.markAsRead);
+notificationsRouter.delete('/:id', notificationController.deleteNotification);
 
 // Server-side authorization check for notification deep-link destination
 notificationsRouter.get('/:id/destination', notificationController.getNotificationDestination);

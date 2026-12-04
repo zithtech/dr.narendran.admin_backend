@@ -9,6 +9,9 @@ export const labPortalRouter: Router = Router();
 const upload = multer({
   storage: multer.memoryStorage(),
   limits: { fileSize: 15 * 1024 * 1024 }, // 15MB limit
+  // Browsers send the filename as raw UTF-8. Read it as UTF-8 so names such as
+  // macOS screenshots (narrow no-break space) are stored unchanged, not as mojibake.
+  defParamCharset: 'utf8',
 });
 
 // Public Authentication Endpoints

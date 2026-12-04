@@ -225,17 +225,13 @@ function normalizePermissionRow(
 ): PermissionInput & { role_name?: string } {
   const canManage = Boolean(p.can_manage);
   const canReadRaw = Boolean(p.can_read || canManage);
-  const canWriteLegacy = Boolean(p.can_write || canManage);
-  const canCreate = Boolean(
-    canManage ||
-      canWriteLegacy ||
-      (p.can_create !== undefined && p.can_create !== null ? p.can_create : false),
-  );
-  const canUpdate = Boolean(
-    canManage ||
-      canWriteLegacy ||
-      (p.can_update !== undefined && p.can_update !== null ? p.can_update : false),
-  );
+  // `can_write` is derived on save (create OR update), so it must not grant
+  // both back. It only stands for "create and update" on legacy rows saved
+  // before the separate create/update flags existed (neither flag set).
+  const hasGranularWrite = Boolean(p.can_create) || Boolean(p.can_update);
+  const canWriteLegacy = Boolean(p.can_write) && !hasGranularWrite;
+  const canCreate = Boolean(canManage || canWriteLegacy || p.can_create);
+  const canUpdate = Boolean(canManage || canWriteLegacy || p.can_update);
   const canDelete = Boolean(canManage || p.can_delete);
   const canManageResolved = Boolean(canManage || (canReadRaw && canCreate && canUpdate && canDelete));
   const canWrite = Boolean(canManageResolved || canCreate || canUpdate || canWriteLegacy);
@@ -259,10 +255,12 @@ function satisfiesPermissionAction(perm: PermissionInput, action: RbacAction): b
   switch (action) {
     case 'read':
       return Boolean(norm.can_read);
+    // can_write is derived from these two, so it is not consulted here:
+    // Create must not imply Update, nor the reverse.
     case 'create':
-      return Boolean(norm.can_create || norm.can_write || norm.can_manage);
+      return Boolean(norm.can_create || norm.can_manage);
     case 'update':
-      return Boolean(norm.can_update || norm.can_write || norm.can_manage);
+      return Boolean(norm.can_update || norm.can_manage);
     case 'delete':
       return Boolean(norm.can_delete);
     case 'manage':

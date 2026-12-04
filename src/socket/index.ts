@@ -4,6 +4,7 @@ import { Server } from 'socket.io';
 
 import { env } from '@/config/env.js';
 
+import { startChatRelay } from './chatRelay.js';
 import { registerChatSocketHandlers } from './chatSocket.js';
 import { presenceManager } from './presenceManager.js';
 import { socketAuthMiddleware } from './socketAuth.js';
@@ -26,6 +27,9 @@ export function initSocket(httpServer: HttpServer): Server {
     pingInterval: 25000,
     transports: ['websocket', 'polling'],
   });
+
+  // Chat events also reach users connected to the other backend (patient app <-> admin web).
+  startChatRelay(io);
 
   presenceManager.setIO(io);
 

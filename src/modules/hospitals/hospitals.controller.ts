@@ -10,14 +10,33 @@ import {
   sendSuccess,
 } from '@/shared/index.js';
 
-import { hospitalSchema } from './hospitals.schema.js';
+import { hospitalListQuerySchema, hospitalSchema } from './hospitals.schema.js';
 import { hospitalsService } from './hospitals.service.js';
 
 export const HospitalsController = {
   async getAll(req: Request, res: Response) {
     try {
-      const hospitals = await hospitalsService.getAllHospitals();
-      sendSuccess(res, hospitals);
+      // With no list parameter the response stays the full array that every
+      // hospital dropdown relies on. With any of them, the database returns one
+      // filtered, sorted page plus metadata.
+      if (Object.keys(hospitalListQuerySchema.shape).every(key => req.query[key] === undefined)) {
+        sendSuccess(res, await hospitalsService.getAllHospitals());
+        return;
+      }
+      const query = hospitalListQuerySchema.parse(req.query);
+      const { hospitals, total, overall, facets } = await hospitalsService.listHospitals(query);
+      sendSuccess(res, {
+        data: hospitals,
+        meta: {
+          total,
+          page: query.page,
+          limit: query.limit,
+          totalPages: Math.max(1, Math.ceil(total / query.limit)),
+          // All hospitals, and per filter option, before any filter is applied.
+          overall,
+          facets,
+        },
+      });
     } catch (err: unknown) {
       handleControllerError(res, err, 'Failed to fetch hospitals');
     }

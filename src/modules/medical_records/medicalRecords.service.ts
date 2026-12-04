@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import type { Readable } from 'node:stream';
 import { ConflictError, NotFoundError, ValidationError } from '@/http/errors.js';
+import { notifyLabReportUpdated } from '@/modules/notifications/labReportNotifications.js';
 import { s3Service } from '@/modules/s3/s3.service.js';
 import { escapeHtml, htmlToPdfBuffer } from '../patients/pdf/pdf.helpers.js';
 import { medicalRecordsRepository } from './medicalRecords.repository.js';
@@ -207,6 +208,11 @@ export class MedicalRecordsService {
     const updated = await medicalRecordsRepository.updateRecord(id, updates);
     if (!updated) {
       throw new NotFoundError('Medical record not found');
+    }
+
+    // Only a real edit (the repository skips the UPDATE when nothing changed) bumps updatedAt.
+    if (String(updated.updatedAt) !== String(existing.updatedAt)) {
+      notifyLabReportUpdated({ id: updated.id, patientId: updated.patientId, updatedAt: updated.updatedAt });
     }
 
     return signRecordUrl(updated);

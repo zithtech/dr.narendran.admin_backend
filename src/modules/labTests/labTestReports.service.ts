@@ -500,6 +500,8 @@ export async function uploadPrescribedLabReport(
           screen: 'LabTestDetails',
         },
       }).catch(() => { /* non-critical */ });
+      const { notifyDoctorOfLabReport } = await import('@/modules/notifications/labReportNotifications.js');
+      notifyDoctorOfLabReport({ id: inserted.id, patientId: inserted.patient_id, prescriptionLabTestId });
     } catch {
       // Notification failure must not affect the upload response
     }

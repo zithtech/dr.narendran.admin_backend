@@ -8,6 +8,7 @@ import {closePool, verifyDatabaseConnection} from '@/db/pool.js';
 import {buildApp} from '@/http/app.js';
 import {createShutdownHandler} from '@/http/shutdown.js';
 import {initSocket} from '@/socket/index.js';
+import {stopNotificationRealtime} from '@/modules/notifications/notification.realtime.js';
 import {followUpSchedulerService} from '@/modules/prescriptions/followUpScheduler.service.js';
 import {medicineDoseSchedulerService} from '@/modules/prescriptions/medicineDoseScheduler.service.js';
 import {appointmentReminderService} from '@/modules/appointments/appointmentReminder.service.js';
@@ -52,6 +53,7 @@ const shutdown = createShutdownHandler({
         appointmentReminderService.stopReminderWorker();
         medicineReminderService.stopWorker();
       }
+      void stopNotificationRealtime();
       server.close(error => {
         if (error) reject(error);
         else resolve();

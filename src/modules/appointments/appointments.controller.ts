@@ -12,6 +12,7 @@ import { s3Service } from '@/modules/s3/s3.service.js';
 import { notificationService } from '@/modules/notifications/notification.service.js';
 import { NotificationType } from '@/modules/notifications/notification.types.js';
 
+import { scopedDoctorId } from './appointmentAccess.js';
 import * as repo from './appointments.repository.js';
 import type {
   AddBlockedDateSchema,
@@ -563,7 +564,7 @@ export async function markComplete(req: Request, res: Response): Promise<void> {
           screen: 'AppointmentDetail',
           type: 'APPOINTMENT_COMPLETED',
         },
-      }).catch((notifErr: unknown) => {
+      }, { saveInApp: true, appType: 'PATIENT' }).catch((notifErr: unknown) => {
         console.warn('[FCM] Failed to dispatch consultation completed notification to patient:', notifErr);
       });
     }
@@ -1170,7 +1171,9 @@ export async function getAllAppointments(req: Request, res: Response): Promise<v
   if (!req.user) {
     throw new UnauthorizedError('Authentication required.');
   }
-  const { status, doctorId, patientId, date, search } = req.query as Record<string, string>;
+  const { status, doctorId: requestedDoctorId, patientId, date, search } = req.query as Record<string, string>;
+  // A doctor only ever gets their own appointments, whatever doctorId was sent.
+  const doctorId = await scopedDoctorId(req.user, requestedDoctorId);
   const appointments = await service.getAllAppointments({ status, doctorId, patientId, date, search });
   res.status(200).json({ status: 'success', data: appointments });
 }
@@ -1180,7 +1183,10 @@ export async function getDoctorDailySchedules(req: Request, res: Response): Prom
     throw new UnauthorizedError('Authentication required.');
   }
   const date = typeof req.query['date'] === 'string' ? req.query['date'] : undefined;
-  const doctorId = typeof req.query['doctorId'] === 'string' ? req.query['doctorId'] : undefined;
+  const doctorId = await scopedDoctorId(
+    req.user,
+    typeof req.query['doctorId'] === 'string' ? req.query['doctorId'] : undefined,
+  );
   const params: { date?: string; doctorId?: string } = {};
   if (date) params.date = date;
   if (doctorId) params.doctorId = doctorId;
@@ -1790,12 +1796,6 @@ export async function doctorBulkReschedule(
   try {
     await client.query('BEGIN');
 
-    const pendingNotifications: Array<{
-      targetUserId: string;
-      apptId: string;
-      newStart: Date;
-    }> = [];
-
     // Assign slots to appointments sequentially
     for (let i = 0; i < appointmentIds.length; i++) {
       const apptId = appointmentIds[i];
@@ -1823,16 +1823,6 @@ export async function doctorBulkReschedule(
         throw new Error(`Appointment ${apptId} is already cancelled`);
       }
 
-      // Resolve patient's user_account_id for notification
-      const userRes = await client.query<{ targetUserId: string }>(
-        `SELECT COALESCE(user_account_id, id) AS "targetUserId"
-         FROM patients
-         WHERE id::text = $1 OR user_account_id::text = $1
-         LIMIT 1`,
-        [appt.patient_id],
-      );
-      const targetUserId = userRes.rows[0]?.targetUserId || appt.patient_id;
-
       const newEnd = new Date(newStart.getTime() + 25 * 60 * 1000);
       await client.query(
         `UPDATE appointments 
@@ -1845,14 +1835,6 @@ export async function doctorBulkReschedule(
         `INSERT INTO appointment_status_history (appointment_id, status, changed_by, notes) VALUES ($1, 'rescheduled', $2, $3)`,
         [apptId, doctorId, reason ?? 'Rescheduled by doctor in bulk update']
       );
-
-      if (targetUserId) {
-        pendingNotifications.push({
-          targetUserId,
-          apptId: String(apptId),
-          newStart,
-        });
-      }
     }
 
     await client.query('COMMIT');
@@ -1901,39 +1883,6 @@ export async function doctorBulkReschedule(
     }
 
     res.status(200).json({ status: 'success', message: 'Appointments rescheduled successfully' });
-
-    // Dispatch push notifications immediately without delaying database connection or client response
-    for (const notif of pendingNotifications) {
-      const dateFormatted = notif.newStart.toLocaleDateString('en-IN', {
-        weekday: 'short',
-        year: 'numeric',
-        month: 'short',
-        day: 'numeric',
-        timeZone: 'Asia/Kolkata',
-      });
-      const timeFormatted = notif.newStart.toLocaleTimeString('en-IN', {
-        hour: '2-digit',
-        minute: '2-digit',
-        hour12: true,
-        timeZone: 'Asia/Kolkata',
-      });
-
-      void notificationService.sendToUser(notif.targetUserId, {
-        type: NotificationType.APPOINTMENT_RESCHEDULED,
-        title: '🗓️ Appointment Rescheduled',
-        body: `Your appointment with Dr. Narendran has been rescheduled to ${dateFormatted} at ${timeFormatted}.`,
-        entityType: 'APPOINTMENT',
-        entityId: notif.apptId,
-        route: 'AppointmentDetail',
-        data: {
-          appointmentId: notif.apptId,
-          date: dateFormatted,
-          time: timeFormatted,
-          status: 'rescheduled',
-          scheduledStart: notif.newStart.toISOString(),
-        },
-      }).catch(e => console.warn('Failed to send reschedule notification to patient:', e));
-    }
   } catch (err: any) {
     await client.query('ROLLBACK');
     res.status(500).json({ error: err.message || 'Failed to reschedule appointments' });

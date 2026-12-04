@@ -767,6 +767,7 @@ export async function savePrescription(req: Request, res: Response): Promise<voi
             phone: meta.patient_phone || '',
             gender: meta.patient_gender || '',
             date_of_birth: meta.patient_dob ? new Date(meta.patient_dob).toLocaleDateString('en-GB') : '',
+            dob: meta.patient_dob ?? null, // raw date, for the age
           },
           prescription: {
             prescription_date: new Date().toISOString(),
@@ -2072,10 +2073,12 @@ export async function downloadPrescriptionPdf(req: Request, res: Response): Prom
         phone: p.patient_phone || '',
         gender: p.patient_gender || '',
         date_of_birth: p.patient_dob ? new Date(p.patient_dob).toLocaleDateString() : '',
+        dob: p.patient_dob ?? null, // raw date, for the age
       },
       prescription: {
         prescription_id: p.id ? String(p.id).slice(0, 8).toUpperCase() : '',
         prescription_date: p.prescription_date,
+        appointment_id: p.appointment_id || '',
         diagnosis: p.additional_notes || '',
         additional_notes: p.additional_notes || '',
         medicines: medsRes.rows.map((m) => ({

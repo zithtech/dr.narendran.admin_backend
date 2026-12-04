@@ -11,6 +11,7 @@ import {
   UnauthorizedError,
   ValidationError,
 } from '@/http/errors.js';
+import { uploadDocumentToS3 } from '@/modules/medical_records/medicalRecords.service.js';
 import { s3Service } from '@/modules/s3/s3.service.js';
 
 import type { LabPortalAuthPayload, LabPortalUser } from './lab_portal.types.js';
@@ -1212,16 +1213,8 @@ export class LabPortalService {
       const folder = prescriptionLabTestId || 'external';
       const storageKey = `lab_reports/${actualPatientId}/${folder}/${Date.now()}_${sanitizedFileName}`;
 
-      let uploadResult: { fileUrl: string; key: string };
-      try {
-        uploadResult = await s3Service.uploadBuffer(storageKey, file.buffer, mimeType);
-      } catch (uploadErr) {
-        console.warn('[LabPortal] S3 direct upload fallback:', uploadErr);
-        uploadResult = {
-          fileUrl: `https://s3.local/${storageKey}`,
-          key: storageKey,
-        };
-      }
+      // S3 only: no local copy is kept, and a failed upload saves no record.
+      const uploadResult = await uploadDocumentToS3(storageKey, file.buffer, mimeType);
 
       const rDate = reportDate && reportDate.trim() ? reportDate.trim() : new Date().toISOString().split('T')[0];
 
@@ -1245,20 +1238,27 @@ export class LabPortalService {
         ) RETURNING *
       `;
 
-      const { rows } = await client.query(insertSql, [
-        prescriptionLabTestId || null,
-        actualPatientId,
-        file.originalname || 'report',
-        mimeType,
-        file.size,
-        rDate,
-        uploadResult.fileUrl,
-        uploadResult.key,
-        notes || null,
-        labUserId,
-        isExternal,
-        finalTestName,
-      ]);
+      let rows: any[];
+      try {
+        ({ rows } = await client.query(insertSql, [
+          prescriptionLabTestId || null,
+          actualPatientId,
+          file.originalname || 'report',
+          mimeType,
+          file.size,
+          rDate,
+          uploadResult.fileUrl,
+          uploadResult.key,
+          notes || null,
+          labUserId,
+          isExternal,
+          finalTestName,
+        ]));
+      } catch (dbErr) {
+        // The record was not saved: do not leave its file behind in S3.
+        await s3Service.deleteFile(uploadResult.key).catch(() => undefined);
+        throw dbErr;
+      }
 
       const inserted = rows[0];
       let signedUrl = inserted.document_url;

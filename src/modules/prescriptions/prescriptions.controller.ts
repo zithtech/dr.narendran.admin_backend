@@ -1,9 +1,22 @@
 import type { Request, Response } from "express";
 
-import { ForbiddenError } from "@/http/errors.js";
+import { ForbiddenError, ValidationError } from "@/http/errors.js";
 
 import { PrescriptionTemplatesService } from "../prescription_templates/prescription_templates.service.js";
 import { prescriptionsService } from "./prescriptions.service.js";
+
+/**
+ * Body of a failed create / update. A missing or invalid required field puts
+ * its message in `error`, which the admin app shows, and names the field;
+ * other failures keep the generic message. `details` is the message as before.
+ */
+function prescriptionErrorBody(fallback: string, err: any) {
+  if (err instanceof ValidationError) {
+    const field = (err.details as { field?: string } | undefined)?.field;
+    return { error: err.message, details: err.message, ...(field ? { field } : {}) };
+  }
+  return { error: fallback, details: err?.message };
+}
 
 export const PrescriptionsController = {
   async getAll(req: Request, res: Response) {
@@ -150,7 +163,7 @@ export const PrescriptionsController = {
       const created = await prescriptionsService.createPrescription(req.body, actorUserId);
       res.status(201).json({ status: "success", data: created });
     } catch (err: any) {
-      res.status(400).json({ error: "Failed to create prescription", details: err.message });
+      res.status(400).json(prescriptionErrorBody("Failed to create prescription", err));
     }
   },
 
@@ -164,7 +177,7 @@ export const PrescriptionsController = {
       const updated = await prescriptionsService.updatePrescription(id, req.body);
       res.json({ status: "success", data: updated });
     } catch (err: any) {
-      res.status(400).json({ error: "Failed to update prescription", details: err.message });
+      res.status(400).json(prescriptionErrorBody("Failed to update prescription", err));
     }
   },
 

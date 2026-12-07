@@ -1,12 +1,16 @@
 import type { Request, Response } from 'express';
 import { z } from 'zod';
+import { extractRequestOrigin } from '@/utils/portalUrl.js';
 import { clientPortalsService } from './client_portals.service.js';
 
 const schema = z.object({
-  username: z.string().email('Must be a valid email'),
+  lab_id: z.string().uuid().optional(),
+  username: z.string().min(3, 'Username must be at least 3 characters'),
+  email: z.string().email('Must be a valid email').optional(),
   password: z.string().optional(),
-  role: z.string().min(1),
+  role: z.string().optional(),
   status: z.enum(['ACTIVE', 'INACTIVE']).default('ACTIVE'),
+  portalBaseUrl: z.string().url().optional(),
 });
 
 const clientLoginSchema = z.object({
@@ -21,31 +25,55 @@ function getParam(param: string | string[] | undefined): string {
 }
 
 export const clientPortalsController = {
-  async getAll(_req: Request, res: Response) {
-    const users = await clientPortalsService.getAll();
+  async getAll(req: Request, res: Response) {
+    const users = await clientPortalsService.getAll({
+      requestOrigin: extractRequestOrigin(req),
+    });
     res.json(users);
+  },
+
+  async getAvailableLabs(_req: Request, res: Response) {
+    const labs = await clientPortalsService.getAvailableLabs();
+    res.json(labs);
   },
 
   async create(req: Request, res: Response) {
     const data = schema.parse(req.body);
-    const user = await clientPortalsService.create({
-      username: data.username,
-      password: data.password,
-      role: data.role,
-      status: data.status,
-    });
+    const user = await clientPortalsService.create(
+      {
+        lab_id: data.lab_id,
+        username: data.username,
+        email: data.email,
+        password: data.password,
+        role: data.role,
+        status: data.status,
+      },
+      {
+        requestOrigin: extractRequestOrigin(req),
+        portalBaseUrl: data.portalBaseUrl,
+      },
+    );
     res.status(201).json(user);
   },
 
   async update(req: Request, res: Response) {
     const data = schema.parse(req.body);
     const id = getParam(req.params['id']);
-    const user = await clientPortalsService.update(id, {
-      username: data.username,
-      password: data.password,
-      role: data.role,
-      status: data.status,
-    });
+    const user = await clientPortalsService.update(
+      id,
+      {
+        lab_id: data.lab_id,
+        username: data.username,
+        email: data.email,
+        password: data.password,
+        role: data.role,
+        status: data.status,
+      },
+      {
+        requestOrigin: extractRequestOrigin(req),
+        portalBaseUrl: data.portalBaseUrl,
+      },
+    );
     res.json(user);
   },
 
@@ -58,7 +86,14 @@ export const clientPortalsController = {
   async resendInvite(req: Request, res: Response) {
     try {
       const id = getParam(req.params['id']);
-      const result = await clientPortalsService.resendInvite(id);
+      const portalBaseUrl =
+        typeof (req.body as Record<string, unknown> | undefined)?.['portalBaseUrl'] === 'string'
+          ? ((req.body as Record<string, unknown>)['portalBaseUrl'] as string)
+          : undefined;
+      const result = await clientPortalsService.resendInvite(id, {
+        requestOrigin: extractRequestOrigin(req),
+        portalBaseUrl,
+      });
       res.json(result);
     } catch (err: any) {
       res.status(400).json({ error: err.message || 'Failed to resend invite' });

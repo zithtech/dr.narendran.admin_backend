@@ -75,6 +75,13 @@ export const AllianceSpecializationsController = {
       }
 
       const parsed = updateAllianceSpecializationSchema.parse(req.body);
+      if (parsed.name !== undefined) {
+        const sameName = await allianceSpecializationsRepository.getByName(parsed.name);
+        if (sameName && sameName.id !== id) {
+          res.status(409).json({ error: `Specialization "${parsed.name}" already exists` });
+          return;
+        }
+      }
       const updated = await allianceSpecializationsRepository.update(id, parsed as any);
       if (!updated) {
         res.status(404).json({ error: 'Alliance specialization not found' });

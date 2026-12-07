@@ -108,7 +108,7 @@ export const HospitalsController = {
         sendNotFound(res, 'Hospital');
         return;
       }
-      res.status(204).send();
+      sendSuccess(res, { status: 'success', message: 'Hospital deleted successfully', id });
     } catch (err: unknown) {
       handleControllerError(res, err, 'Failed to delete hospital');
     }

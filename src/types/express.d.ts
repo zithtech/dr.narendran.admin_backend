@@ -1,4 +1,4 @@
-import type {UserRole} from '@/modules/users/users.types.js';
+import type {AuthRole} from '@/modules/users/users.types.js';
 
 /**
  * Express request augmentation.
@@ -30,7 +30,7 @@ declare global {
       user?: {
         id: string;
         email: string;
-        role: UserRole;
+        role: AuthRole;
         rbacRole?: string | undefined;
       };
     }

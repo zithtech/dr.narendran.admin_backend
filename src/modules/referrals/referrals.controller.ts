@@ -68,7 +68,7 @@ export const referralsController = {
         res.status(404).json({ error: 'Referral not found' });
         return;
       }
-      res.status(204).send();
+      res.json({ status: 'success', message: 'Referral deleted successfully', id });
     } catch {
       res.status(500).json({ error: 'Failed to delete referral' });
     }

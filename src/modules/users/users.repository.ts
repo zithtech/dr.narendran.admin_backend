@@ -276,22 +276,41 @@ export async function findAuthContextById(
     };
   }
 
-  // 6. Try dedicated client_portals table
+  // Client-portal accounts are intentionally NOT resolved here: they only ever
+  // authenticate with a client-portal token, via findClientPortalAuthContextById,
+  // which keeps their restricted identity instead of mapping custom roles to admin.
+  return null;
+}
+
+/**
+ * Resolves a client-portal account (`client_portals`) for a client-portal token.
+ *
+ * The coarse role is always `client_portal`, never `admin`, whatever role name the
+ * account carries (e.g. "Lab Staff", "Lab Admin"). Access is granted only through
+ * explicit RBAC permissions on `rbacRole`.
+ */
+export async function findClientPortalAuthContextById(
+  id: string,
+): Promise<UserAuthContext | null> {
   try {
-    const fromClientPortals = await queryOne<{id: string; email: string; role: string}>(
+    const row = await queryOne<{id: string; email: string; role: string | null}>(
       `SELECT id, username AS "email", role
        FROM client_portals
        WHERE id = $1 AND status = 'ACTIVE'`,
       [id],
     );
-    if (fromClientPortals) {
-      return toUserAuthContext(fromClientPortals.id, fromClientPortals.email, fromClientPortals.role, 0);
-    }
+    if (!row) return null;
+    const rbacRole = (row.role || '').trim();
+    return {
+      id: row.id,
+      email: row.email,
+      role: 'client_portal',
+      ...(rbacRole ? {rbacRole} : {}),
+      tokenVersion: 0,
+    };
   } catch (_err) {
-    // ignore
+    return null;
   }
-
-  return null;
 }
 
 export function incrementTokenVersion(_id: string): Promise<boolean> {

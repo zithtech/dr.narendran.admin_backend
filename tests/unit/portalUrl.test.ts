@@ -35,13 +35,13 @@ describe('Environment-based Portal & App URL resolution', () => {
     );
   });
 
-  it('uses the live production origin when opened in production without manual config changes', async () => {
+  it('uses the live production origin when it is a configured (allowlisted) origin', async () => {
     const { buildClientPortalLoginUrl, extractRequestOrigin, resolveAppBaseUrl } =
       await loadPortalUrlWith({
         NODE_ENV: 'production',
         CLIENT_PORTAL_BASE_URL: 'http://localhost:5173',
         CLIENT_APP_URL: '',
-        CORS_ORIGINS: 'http://localhost:5173',
+        CORS_ORIGINS: 'http://localhost:5173,https://live.exampleclinic.in,https://hms.drnarendran.com',
       });
 
     const refererOrigin = extractRequestOrigin({
@@ -74,6 +74,45 @@ describe('Environment-based Portal & App URL resolution', () => {
     });
     expect(dev.buildClientPortalLoginUrl('tok_dev')).toBe(
       'http://localhost:5173/client/login?portal_token=tok_dev',
+    );
+  });
+
+  it('ignores a caller-supplied portalBaseUrl or request origin that is not allowlisted', async () => {
+    const { buildClientPortalLoginUrl, resolveAppBaseUrl } = await loadPortalUrlWith({
+      NODE_ENV: 'production',
+      CLIENT_PORTAL_BASE_URL: 'https://portal.drnarendran.com',
+      CLIENT_APP_URL: '',
+      CORS_ORIGINS: 'https://admin.drnarendran.com',
+    });
+
+    expect(resolveAppBaseUrl({ portalBaseUrl: 'https://attacker.example' })).toBe(
+      'https://portal.drnarendran.com',
+    );
+    expect(resolveAppBaseUrl({ requestOrigin: 'https://attacker.example' })).toBe(
+      'https://portal.drnarendran.com',
+    );
+    // Local origins are not trusted in production unless configured.
+    expect(resolveAppBaseUrl({ requestOrigin: 'http://localhost:9999' })).toBe(
+      'https://portal.drnarendran.com',
+    );
+    expect(
+      buildClientPortalLoginUrl('tok', {
+        portalBaseUrl: 'https://attacker.example',
+        requestOrigin: 'https://admin.drnarendran.com',
+      }),
+    ).toBe('https://admin.drnarendran.com/client/login?portal_token=tok');
+  });
+
+  it('still accepts any local origin outside production', async () => {
+    const { resolveAppBaseUrl } = await loadPortalUrlWith({
+      NODE_ENV: 'development',
+      CLIENT_PORTAL_BASE_URL: '',
+      CLIENT_APP_URL: '',
+      CORS_ORIGINS: '',
+    });
+    expect(resolveAppBaseUrl({ requestOrigin: 'http://localhost:5174' })).toBe('http://localhost:5174');
+    expect(resolveAppBaseUrl({ portalBaseUrl: 'https://attacker.example' })).not.toBe(
+      'https://attacker.example',
     );
   });
 });

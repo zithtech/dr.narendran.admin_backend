@@ -206,6 +206,7 @@ export const clientPortalsService = {
         username: data.username.trim(),
         email,
         password: data.password,
+        status: data.status,
         sendEmail: true,
         ...(urlContext?.portalBaseUrl ? { portalBaseUrl: urlContext.portalBaseUrl } : {}),
       },

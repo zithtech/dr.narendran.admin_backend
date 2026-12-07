@@ -496,15 +496,16 @@ export const MasterController = {
   },
 
   async forgotPassword(req: Request, res: Response) {
+    // The reset destination is never taken from the request body: the emailed link
+    // carries a live reset token, so it must point at a configured, allowlisted
+    // origin (enforced again in resolveAppBaseUrl for the request origin).
     const schema = z.object({
       email: z.string().email(),
-      portalBaseUrl: z.string().url().optional(),
     });
     try {
-      const { email, portalBaseUrl } = schema.parse(req.body);
+      const { email } = schema.parse(req.body);
       await masterService.generatePasswordResetToken(email, {
         requestOrigin: extractRequestOrigin(req),
-        portalBaseUrl,
       });
       res.json({ message: 'If the email exists, a reset link has been sent.' });
     } catch (err: any) {

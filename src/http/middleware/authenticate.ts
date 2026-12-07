@@ -5,7 +5,7 @@ import {env} from '@/config/env.js';
 import {ForbiddenError, UnauthorizedError} from '@/http/errors.js';
 import {verifyAccessToken} from '@/modules/auth/tokens.js';
 import * as usersRepository from '@/modules/users/users.repository.js';
-import type {UserRole} from '@/modules/users/users.types.js';
+import type {AuthRole, UserRole} from '@/modules/users/users.types.js';
 
 /**
  * Authentication and authorization guards.
@@ -103,7 +103,9 @@ export const requireAuth: RequestHandler = (req, _res, next) => {
             typeof decoded.id === 'string' &&
             typeof decoded.role === 'string'
           ) {
-            const current = await usersRepository.findAuthContextById(decoded.id);
+            // Portal tokens resolve ONLY against client_portals, as a restricted
+            // client_portal identity (never admin).
+            const current = await usersRepository.findClientPortalAuthContextById(decoded.id);
             if (!current) {
               throw new UnauthorizedError('Your session is no longer valid.');
             }
@@ -111,7 +113,7 @@ export const requireAuth: RequestHandler = (req, _res, next) => {
               id: current.id,
               email: current.email,
               role: current.role,
-              rbacRole: current.rbacRole || decoded.role,
+              ...(current.rbacRole ? {rbacRole: current.rbacRole} : {}),
             };
             next();
             return;
@@ -144,7 +146,7 @@ export function requireRole(...roles: readonly UserRole[]): RequestHandler {
       return;
     }
 
-    if (!roles.includes(req.user.role)) {
+    if (!(roles as readonly AuthRole[]).includes(req.user.role)) {
       next(new ForbiddenError());
       return;
     }
@@ -171,7 +173,7 @@ export function requireSelfOrRole(
       return;
     }
 
-    if (roles.includes(req.user.role)) {
+    if ((roles as readonly AuthRole[]).includes(req.user.role)) {
       next();
       return;
     }

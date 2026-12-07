@@ -133,10 +133,18 @@ export class LabPortalService {
 
   async createPortalAccount(
     labId: string,
-    input: { username: string; email: string; password: string; sendEmail?: boolean; portalBaseUrl?: string },
+    input: {
+      username: string;
+      email: string;
+      password: string;
+      sendEmail?: boolean;
+      portalBaseUrl?: string;
+      status?: 'ACTIVE' | 'INACTIVE';
+    },
     urlContext?: PortalUrlContext,
   ) {
     const { username, email, password, sendEmail = true, portalBaseUrl } = input;
+    const status: 'ACTIVE' | 'INACTIVE' = input.status === 'INACTIVE' ? 'INACTIVE' : 'ACTIVE';
     const effectiveUrlContext: PortalUrlContext = {
       ...urlContext,
       portalBaseUrl: portalBaseUrl || urlContext?.portalBaseUrl,
@@ -187,9 +195,9 @@ export class LabPortalService {
       const { rows: userRows } = await client.query(
         `INSERT INTO lab_portal_users 
           (lab_id, username, email, password_hash, status, must_change_password, created_at, updated_at)
-         VALUES ($1, $2, $3, $4, 'ACTIVE', true, NOW(), NOW())
+         VALUES ($1, $2, $3, $4, $5, true, NOW(), NOW())
          RETURNING id, lab_id, username, email, status, must_change_password, created_at`,
-        [labId, cleanUsername, email.trim().toLowerCase(), passwordHash],
+        [labId, cleanUsername, email.trim().toLowerCase(), passwordHash, status],
       );
       const account: LabPortalUser = userRows[0];
 

@@ -54,15 +54,36 @@ export function extractRequestOrigin(req: Pick<Request, 'headers'>): string | un
 }
 
 /**
+ * Origins that links (login, invitation, password-reset) may point to.
+ * Only server configuration decides this: CLIENT_PORTAL_BASE_URL, CLIENT_APP_URL
+ * and CORS_ORIGINS. Outside production, local origins (localhost etc.) are also
+ * accepted so dev servers on any port keep working.
+ */
+export function isAllowedLinkOrigin(origin: string): boolean {
+  const configured = [env.CLIENT_PORTAL_BASE_URL, env.CLIENT_APP_URL, ...env.CORS_ORIGIN_LIST]
+    .map((value) => normalizeHttpOrigin(value))
+    .filter((value): value is string => Boolean(value));
+  if (configured.includes(origin)) return true;
+  return !env.IS_PRODUCTION && isLocalOrigin(origin);
+}
+
+/**
  * Resolves the application base URL dynamically by environment:
- * - When opened locally (`localhost` / `127.0.0.1`), always uses the localhost origin.
- * - When opened in a live/deployed environment (`https://...`), uses the live origin.
- * - When called without browser headers/origin, uses NODE_ENV-aware env fallbacks.
+ * - A caller-supplied `portalBaseUrl` or the request's browser origin is used only
+ *   when it is on the configured allowlist (see `isAllowedLinkOrigin`). Anything
+ *   else is ignored, so a request cannot make emailed links (which carry reset or
+ *   portal tokens) point at a foreign website.
+ * - When opened locally (`localhost` / `127.0.0.1`), uses the localhost origin.
+ * - Otherwise uses NODE_ENV-aware env fallbacks.
  */
 export function resolveAppBaseUrl(context?: PortalUrlContext): string {
-  const explicitBaseUrl = normalizeHttpOrigin(context?.portalBaseUrl);
-  const requestOrigin = normalizeHttpOrigin(context?.requestOrigin);
-  const activeOrigin = explicitBaseUrl || requestOrigin;
+  const candidates = [
+    normalizeHttpOrigin(context?.portalBaseUrl),
+    normalizeHttpOrigin(context?.requestOrigin),
+  ];
+  const activeOrigin = candidates.find(
+    (origin): origin is string => Boolean(origin) && isAllowedLinkOrigin(origin as string),
+  );
 
   if (activeOrigin) {
     return activeOrigin;

@@ -133,12 +133,16 @@ export const patientPortalController = {
     );
     res.setHeader('Cache-Control', 'private, max-age=3600');
 
-    if (docData.buffer) {
-      res.send(docData.buffer);
-    } else if (docData.stream) {
-      docData.stream.pipe(res);
-    } else {
-      res.status(404).json({ error: 'File stream unavailable' });
-    }
+    // The service contract always returns a readable stream (see getMyMedicalRecordFile).
+    docData.stream.on('error', (err) => {
+      console.error('getMyMedicalRecordFile stream error:', err);
+      if (!res.headersSent) {
+        res.removeHeader('Content-Disposition');
+        res.status(404).json({ error: 'File stream unavailable' });
+      } else {
+        res.destroy(err);
+      }
+    });
+    docData.stream.pipe(res);
   },
 };

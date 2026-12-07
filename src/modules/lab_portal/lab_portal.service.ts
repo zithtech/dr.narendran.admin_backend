@@ -295,29 +295,26 @@ export class LabPortalService {
   }
 
   async resendPortalInvite(labId: string, urlContext?: PortalUrlContext) {
-    const client = await pool.connect();
-    try {
-      const { rows: labRows } = await client.query('SELECT id, name FROM labs WHERE id = $1', [labId]);
-      if (labRows.length === 0) throw new NotFoundError('Lab not found.');
+    // Single pooled queries: no connection is held while the (slow) SMTP send runs,
+    // and none is held by callers while they await this method.
+    const { rows: labRows } = await pool.query('SELECT id, name FROM labs WHERE id = $1', [labId]);
+    if (labRows.length === 0) throw new NotFoundError('Lab not found.');
 
-      const { rows: userRows } = await client.query(
-        'SELECT id, username, email FROM lab_portal_users WHERE lab_id = $1',
-        [labId],
-      );
-      if (userRows.length === 0) throw new NotFoundError('No portal account found for this lab.');
+    const { rows: userRows } = await pool.query(
+      'SELECT id, username, email FROM lab_portal_users WHERE lab_id = $1',
+      [labId],
+    );
+    if (userRows.length === 0) throw new NotFoundError('No portal account found for this lab.');
 
-      const user = userRows[0];
-      await sendLabCredentialsEmail({
-        toEmail: user.email,
-        labName: labRows[0].name,
-        username: user.username,
-        urlContext,
-      });
+    const user = userRows[0];
+    await sendLabCredentialsEmail({
+      toEmail: user.email,
+      labName: labRows[0].name,
+      username: user.username,
+      urlContext,
+    });
 
-      return { success: true, message: 'Invitation email resent successfully.' };
-    } finally {
-      client.release();
-    }
+    return { success: true, message: 'Invitation email resent successfully.' };
   }
 
   /* ── 2. Client Portal Authentication ────────────────────────── */

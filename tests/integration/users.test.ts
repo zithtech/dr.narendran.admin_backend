@@ -379,3 +379,34 @@ describe('Client-portal tokens keep a restricted identity', () => {
     expect(usersRepository.softDelete).not.toHaveBeenCalled();
   });
 });
+
+describe('Custom-role (staff) accounts do not get admin authorization', () => {
+  beforeEach(() => {
+    vi.mocked(usersRepository.findAuthContextById).mockResolvedValue({
+      id: ALICE_ID,
+      email: 'reception@example.com',
+      role: 'staff',
+      rbacRole: 'Receptionist',
+      tokenVersion: 0,
+    });
+  });
+
+  it('403s when a Receptionist edits another user', async () => {
+    const res = await request(app)
+      .patch(`/api/users/${BOB_ID}`)
+      .set(...bearer(tokenFor()))
+      .send({fullName: 'Hijacked'});
+
+    expect(res.status).toBe(403);
+    expect(usersRepository.update).not.toHaveBeenCalled();
+  });
+
+  it('403s when a Receptionist deletes another user', async () => {
+    const res = await request(app)
+      .delete(`/api/users/${BOB_ID}`)
+      .set(...bearer(tokenFor()));
+
+    expect(res.status).toBe(403);
+    expect(usersRepository.softDelete).not.toHaveBeenCalled();
+  });
+});

@@ -15,13 +15,14 @@ export const USER_ROLES = ['doctor', 'patient', 'admin'] as const;
 export type UserRole = (typeof USER_ROLES)[number];
 
 /**
- * Role carried on an authenticated request. `client_portal` marks a lab /
- * client-portal account: it is deliberately NOT one of USER_ROLES, so it never
- * satisfies requireRole("admin" | "doctor" | "patient") or the admin branch of
+ * Role carried on an authenticated request. `staff` marks an account with a custom
+ * RBAC role (e.g. "Receptionist"); `client_portal` marks a lab / client-portal
+ * account. Neither is one of USER_ROLES, deliberately, so they never
+ * satisfy requireRole("admin" | "doctor" | "patient") or the admin branch of
  * requireSelfOrRole. Such accounts get access only through explicit RBAC
  * permissions on their configured role (rbacRole).
  */
-export type AuthRole = UserRole | 'client_portal';
+export type AuthRole = UserRole | 'staff' | 'client_portal';
 
 /** The public shape - safe to serialise into an HTTP response. */
 export interface User {

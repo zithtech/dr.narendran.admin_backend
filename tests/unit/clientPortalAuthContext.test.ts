@@ -34,3 +34,34 @@ describe('client-portal auth context', () => {
     expect(sqls.some((sql) => sql.includes('client_portals'))).toBe(false);
   });
 });
+
+describe('custom user-account roles', () => {
+  const STAFF_ID = '66666666-6666-4666-8666-666666666666';
+
+  function mockRows(accountRole: string, isSystemRole: boolean) {
+    vi.mocked(queryOne).mockImplementation((async (sql: string) => {
+      if (sql.includes('FROM user_accounts')) return {id: STAFF_ID, email: 'r@example.com', role: accountRole};
+      if (sql.includes('FROM rbac_roles')) return {is_system_role: isSystemRole};
+      return null;
+    }) as never);
+  }
+
+  it('maps a custom role such as Receptionist to restricted staff, never admin', async () => {
+    mockRows('Receptionist', false);
+    const ctx = await usersRepository.findAuthContextById(STAFF_ID);
+    expect(ctx?.role).toBe('staff');
+    expect(ctx?.rbacRole).toBe('Receptionist');
+  });
+
+  it('keeps admin for real administrator role names', async () => {
+    for (const name of ['admin', 'SUPER_ADMIN', 'Super Admin', 'Administrator']) {
+      mockRows(name, false);
+      expect((await usersRepository.findAuthContextById(STAFF_ID))?.role).toBe('admin');
+    }
+  });
+
+  it('treats an RBAC role flagged as a system role as admin', async () => {
+    mockRows('Operations Head', true);
+    expect((await usersRepository.findAuthContextById(STAFF_ID))?.role).toBe('admin');
+  });
+});

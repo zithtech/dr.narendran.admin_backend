@@ -131,23 +131,93 @@ async function sendPortalInvitationEmail(params: {
   }
 }
 
-async function ensureClientPortalsTable() {
-  await pool.query(`
-    CREATE TABLE IF NOT EXISTS client_portals (
-      id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-      username TEXT NOT NULL UNIQUE,
-      password_hash TEXT NOT NULL DEFAULT '',
-      role TEXT NOT NULL,
-      status TEXT NOT NULL DEFAULT 'ACTIVE',
-      portal_token TEXT UNIQUE,
-      created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
-      updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
-    )
-  `);
+/**
+ * Copies client-portal accounts created before the switch away from `admin_users`
+ * (rows that carry a `portal_token`) into `client_portals`, keeping their id,
+ * password hash, status and portal token. Existing credentials, invitation links and
+ * already-issued portal sessions (whose JWT carries the id) therefore keep working.
+ * Administrator / system roles are never copied. Idempotent: rows already present
+ * (same id, username or token) are skipped.
+ */
+export const LEGACY_CLIENT_PORTAL_COPY_SQL = `
+  INSERT INTO client_portals (id, username, password_hash, role, status, portal_token, created_at, updated_at)
+  SELECT CASE
+           WHEN au.id::text ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+             THEN au.id::text::uuid
+           ELSE gen_random_uuid()
+         END,
+         au.username,
+         COALESCE(au.password_hash, ''),
+         COALESCE(NULLIF(TRIM(au.role), ''), 'Client'),
+         COALESCE(NULLIF(UPPER(TRIM(au.status::text)), ''), 'ACTIVE'),
+         au.portal_token,
+         now(),
+         now()
+  FROM admin_users au
+  LEFT JOIN rbac_roles r ON LOWER(r.name) = LOWER(au.role)
+  WHERE au.portal_token IS NOT NULL
+    AND au.username IS NOT NULL
+    AND UPPER(COALESCE(au.role, '')) NOT IN ('SUPER_ADMIN', 'SUPER ADMIN', 'SYSTEM ADMINISTRATOR')
+    AND COALESCE(r.is_system_role, false) = false
+  ON CONFLICT DO NOTHING
+`;
+
+let clientPortalsReady: Promise<void> | null = null;
+
+async function ensureClientPortalsTable(): Promise<void> {
+  if (!clientPortalsReady) {
+    clientPortalsReady = (async () => {
+      await pool.query(`
+        CREATE TABLE IF NOT EXISTS client_portals (
+          id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+          username TEXT NOT NULL UNIQUE,
+          password_hash TEXT NOT NULL DEFAULT '',
+          role TEXT NOT NULL,
+          status TEXT NOT NULL DEFAULT 'ACTIVE',
+          portal_token TEXT UNIQUE,
+          created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+          updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+        )
+      `);
+      try {
+        await pool.query(LEGACY_CLIENT_PORTAL_COPY_SQL);
+      } catch (err) {
+        // admin_users / portal_token may not exist on fresh installs: nothing to carry over.
+        console.warn('[client_portals] legacy account copy skipped:', (err as Error).message);
+      }
+    })().catch((err) => {
+      clientPortalsReady = null; // retry on the next call
+      throw err;
+    });
+  }
+  return clientPortalsReady;
+}
+
+async function updateLegacyAccount(
+  client: { query: (sql: string, params?: unknown[]) => Promise<{ rows: any[] }> },
+  id: string,
+  data: ClientPortalInput,
+  loginName: string,
+) {
+  const params: unknown[] = [loginName, data.status, id];
+  let setPassword = '';
+  if (data.password) {
+    params.push(await argon2.hash(data.password));
+    setPassword = ', password_hash = $4';
+  }
+  const { rows } = await client.query(
+    `UPDATE client_portals
+     SET username = $1, status = $2${setPassword}, updated_at = now()
+     WHERE id = $3
+     RETURNING id, username, role, status, created_at`,
+    params,
+  );
+  return rows[0] ?? null;
 }
 
 export const clientPortalsService = {
   async getAll(urlContext?: PortalUrlContext) {
+    await ensureClientPortalsTable();
     const client = await pool.connect();
     try {
       const { rows } = await client.query(`
@@ -165,8 +235,25 @@ export const clientPortalsService = {
         INNER JOIN labs l ON u.lab_id = l.id
         ORDER BY u.created_at DESC
       `);
+      // Legacy client-portal accounts (not linked to a lab) stay visible and manageable.
+      const { rows: legacyRows } = await client.query(`
+        SELECT cp.id,
+               NULL::uuid AS lab_id,
+               NULL::text AS lab_name,
+               cp.username,
+               cp.username AS email,
+               cp.role,
+               cp.status,
+               false AS must_change_password,
+               NULL::timestamptz AS last_login_at,
+               cp.created_at,
+               true AS legacy
+        FROM client_portals cp
+        WHERE NOT EXISTS (SELECT 1 FROM lab_portal_users u WHERE u.id = cp.id)
+        ORDER BY cp.created_at DESC
+      `);
       const loginUrl = buildClientPortalLoginUrl(undefined, urlContext);
-      return rows.map((r) => ({
+      return [...rows, ...legacyRows].map((r) => ({
         ...r,
         login_url: loginUrl,
       }));
@@ -221,6 +308,7 @@ export const clientPortalsService = {
   },
 
   async update(id: string, data: ClientPortalInput, urlContext?: PortalUrlContext) {
+    await ensureClientPortalsTable();
     const client = await pool.connect();
     try {
       const cleanUsername = data.username.trim().toLowerCase();
@@ -248,7 +336,18 @@ export const clientPortalsService = {
       }
 
       const { rows } = await client.query(query, params);
-      if (rows.length === 0) throw new NotFoundError('Client portal record not found');
+      if (rows.length === 0) {
+        const legacy = await updateLegacyAccount(client, id, data, cleanEmail);
+        if (!legacy) throw new NotFoundError('Client portal record not found');
+        return {
+          ...legacy,
+          lab_id: null,
+          lab_name: '',
+          email: legacy.username,
+          legacy: true,
+          login_url: buildClientPortalLoginUrl(undefined, urlContext),
+        };
+      }
 
       const { rows: labRows } = await client.query(`SELECT name FROM labs WHERE id = $1`, [rows[0].lab_id]);
       return {
@@ -263,9 +362,13 @@ export const clientPortalsService = {
   },
 
   async delete(id: string) {
+    await ensureClientPortalsTable();
     const client = await pool.connect();
     try {
-      const res = await client.query(`DELETE FROM lab_portal_users WHERE id = $1 RETURNING id`, [id]);
+      let res = await client.query(`DELETE FROM lab_portal_users WHERE id = $1 RETURNING id`, [id]);
+      if (res.rowCount === 0) {
+        res = await client.query(`DELETE FROM client_portals WHERE id = $1 RETURNING id`, [id]);
+      }
       if (res.rowCount === 0) {
         throw new NotFoundError('Client portal record not found');
       }
@@ -276,22 +379,19 @@ export const clientPortalsService = {
   },
 
   async resendInvite(id: string, urlContext?: PortalUrlContext) {
-    const client = await pool.connect();
-    try {
-      const { rows } = await client.query(
-        `SELECT u.id, u.lab_id, u.email, u.username
-         FROM lab_portal_users u
-         WHERE u.id = $1`,
-        [id],
-      );
+    // Single pooled queries only: no connection is held while awaiting
+    // labPortalService, which acquires its own (holding one here could exhaust the
+    // pool under concurrent resends).
+    const { rows } = await pool.query(
+      `SELECT u.id, u.lab_id, u.email, u.username
+       FROM lab_portal_users u
+       WHERE u.id = $1`,
+      [id],
+    );
 
-      if (rows.length === 0) {
-        throw new NotFoundError('Client portal record not found');
-      }
-
+    if (rows.length > 0) {
       const record = rows[0];
       await labPortalService.resendPortalInvite(record.lab_id, urlContext);
-
       return {
         success: true,
         email: record.email,
@@ -299,9 +399,35 @@ export const clientPortalsService = {
         role: 'Lab Admin',
         login_url: buildClientPortalLoginUrl(undefined, urlContext),
       };
-    } finally {
-      client.release();
     }
+
+    // Legacy (not lab-linked) client-portal account: re-send its own invitation link.
+    await ensureClientPortalsTable();
+    const { rows: legacyRows } = await pool.query(
+      `UPDATE client_portals
+       SET portal_token = COALESCE(portal_token, $2), updated_at = now()
+       WHERE id = $1
+       RETURNING id, username, role, portal_token`,
+      [id, crypto.randomBytes(24).toString('hex')],
+    );
+    if (legacyRows.length === 0) {
+      throw new NotFoundError('Client portal record not found');
+    }
+    const legacy = legacyRows[0];
+    await sendPortalInvitationEmail({
+      toEmail: legacy.username,
+      role: legacy.role,
+      portalToken: legacy.portal_token,
+      isResend: true,
+      urlContext,
+    });
+    return {
+      success: true,
+      email: legacy.username,
+      username: legacy.username,
+      role: legacy.role,
+      login_url: buildClientPortalLoginUrl(legacy.portal_token, urlContext),
+    };
   },
 
   async verifyPortalToken(token: string) {

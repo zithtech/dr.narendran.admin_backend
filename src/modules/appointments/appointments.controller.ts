@@ -6,7 +6,7 @@ import { pool } from '@/db/pool.js';
 import { UnauthorizedError } from '@/http/errors.js';
 import type { ValidatedData } from '@/http/middleware/validate.js';
 import { logger } from '@/lib/logger.js';
-import { PrescriptionTemplatesService } from '@/modules/prescription_templates/prescription_templates.service.js';
+import { configureSafePdfPage, PrescriptionTemplatesService } from '@/modules/prescription_templates/prescription_templates.service.js';
 import { medicineScheduleService } from '@/modules/prescriptions/medicineSchedule.service.js';
 import { s3Service } from '@/modules/s3/s3.service.js';
 import { notificationService } from '@/modules/notifications/notification.service.js';
@@ -2106,15 +2106,18 @@ export async function downloadPrescriptionPdf(req: Request, res: Response): Prom
 
   try {
     const browser = await puppeteer.launch({ headless: true, args: ['--no-sandbox', '--disable-setuid-sandbox'] });
-    const page = await browser.newPage();
-    await page.setContent(html, { waitUntil: 'load' });
-    const pdf = await page.pdf({ format: 'A4', printBackground: true });
-    await browser.close();
-
-    res.setHeader('Content-Type', 'application/pdf');
-    const pIdStr = typeof prescriptionId === 'string' ? prescriptionId : String(prescriptionId ?? '');
-    res.setHeader('Content-Disposition', `attachment; filename="prescription_${pIdStr}.pdf"`);
-    res.send(pdf);
+    try {
+      const page = await browser.newPage();
+      await configureSafePdfPage(page);
+      await page.setContent(html, { waitUntil: 'load' });
+      const pdf = await page.pdf({ format: 'A4', printBackground: true });
+      res.setHeader('Content-Type', 'application/pdf');
+      const pIdStr = typeof prescriptionId === 'string' ? prescriptionId : String(prescriptionId ?? '');
+      res.setHeader('Content-Disposition', `attachment; filename="prescription_${pIdStr}.pdf"`);
+      res.send(pdf);
+    } finally {
+      await browser.close();
+    }
   } catch (error) {
     logger.error({ err: error }, 'PDF Generation Error');
     res.status(500).send('Failed to generate PDF');
@@ -2603,15 +2606,18 @@ export async function downloadPatientHistoryPdf(req: Request, res: Response): Pr
   try {
 
     const browser = await puppeteer.launch({ headless: true, args: ['--no-sandbox', '--disable-setuid-sandbox'] });
-    const page = await browser.newPage();
-    await page.setContent(html, { waitUntil: 'load' });
-    const pdf = await page.pdf({ format: 'A4', printBackground: true, margin: { top: '20px', bottom: '20px' } });
-    await browser.close();
-
-    res.setHeader('Content-Type', 'application/pdf');
-    const safePatName = (pat.name || pat.user_username || 'patient').replace(/[^a-z0-9]/gi, '_').toLowerCase();
-    res.setHeader('Content-Disposition', `attachment; filename="${safePatName}_history.pdf"`);
-    res.send(pdf);
+    try {
+      const page = await browser.newPage();
+      await configureSafePdfPage(page);
+      await page.setContent(html, { waitUntil: 'load' });
+      const pdf = await page.pdf({ format: 'A4', printBackground: true, margin: { top: '20px', bottom: '20px' } });
+      res.setHeader('Content-Type', 'application/pdf');
+      const safePatName = (pat.name || pat.user_username || 'patient').replace(/[^a-z0-9]/gi, '_').toLowerCase();
+      res.setHeader('Content-Disposition', `attachment; filename="${safePatName}_history.pdf"`);
+      res.send(pdf);
+    } finally {
+      await browser.close();
+    }
   } catch (error) {
     console.error('Failed to generate history PDF:', error);
     res.status(500).json({ error: 'Failed to generate PDF' });

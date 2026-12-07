@@ -1,6 +1,8 @@
 import fs from 'node:fs';
 import puppeteer from 'puppeteer';
 
+import { configureSafePdfPage } from '@/modules/prescription_templates/prescription_templates.service.js';
+
 function resolvePuppeteerExecutablePath(): string | undefined {
   const envPath = process.env['PUPPETEER_EXECUTABLE_PATH'];
   if (envPath && fs.existsSync(envPath)) {
@@ -86,7 +88,8 @@ export async function htmlToPdfBuffer(html: string): Promise<Buffer> {
 
   try {
     const page = await browser.newPage();
-    await page.setContent(html, { waitUntil: 'domcontentloaded' });
+    await configureSafePdfPage(page);
+    await page.setContent(html, { waitUntil: 'load', timeout: 30000 });
     const pdf = await page.pdf({
       format: 'A4',
       printBackground: true,

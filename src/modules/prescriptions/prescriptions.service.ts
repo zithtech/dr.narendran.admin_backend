@@ -404,7 +404,7 @@ export class PrescriptionsService {
         SELECT 
           p.id,
           ${rxColSelect},
-          p.patient_id,
+          COALESCE(pat.id, pat_appt.id, p.patient_id) as patient_id,
           p.appointment_id,
           p.prescription_date,
           p.status,
@@ -651,7 +651,7 @@ export class PrescriptionsService {
         SELECT 
           p.id,
           ${rxColSelect},
-          p.patient_id,
+          COALESCE(pat.id, pat_appt.id, p.patient_id) as patient_id,
           p.appointment_id,
           p.prescription_date,
           p.status,
@@ -1542,7 +1542,8 @@ export class PrescriptionsService {
     role: string | undefined,
     prescription: FormattedPrescription,
   ): Promise<boolean> {
-    if (role && ["doctor", "admin", "superadmin"].includes(role.toLowerCase())) {
+    const normalizedRole = role ? role.trim().toLowerCase() : "";
+    if (normalizedRole && normalizedRole !== "patient" && normalizedRole !== "patients") {
       return true;
     }
     if (!prescription.patient_id) return false;
@@ -1581,8 +1582,12 @@ export class PrescriptionsService {
                WHERE u.id::text = $2 AND u.deleted_at IS NULL
                  AND (
                    (pat.email IS NOT NULL AND u.email IS NOT NULL AND TRIM(pat.email) <> '' AND LOWER(pat.email) = LOWER(u.email))
-                   OR (pat.phone IS NOT NULL AND u.phone IS NOT NULL AND REGEXP_REPLACE(pat.phone, '\\D', '', 'g') <> ''
-                       AND REGEXP_REPLACE(pat.phone, '\\D', '', 'g') = REGEXP_REPLACE(u.phone, '\\D', '', 'g'))
+                   OR (
+                     pat.phone IS NOT NULL
+                     AND COALESCE(to_jsonb(u) ->> 'phone', to_jsonb(u) ->> 'mobile_number') IS NOT NULL
+                     AND REGEXP_REPLACE(pat.phone, '\\D', '', 'g') <> ''
+                     AND REGEXP_REPLACE(pat.phone, '\\D', '', 'g') = REGEXP_REPLACE(COALESCE(to_jsonb(u) ->> 'phone', to_jsonb(u) ->> 'mobile_number'), '\\D', '', 'g')
+                   )
                  )
              )
            )

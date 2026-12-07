@@ -226,7 +226,9 @@ export class PatientsService {
          FROM patients p
          LEFT JOIN hospitals h ON p.hospital_id = h.id
          LEFT JOIN hospital_branches b ON p.branch_id = b.id
-         WHERE p.id = $1`,
+         WHERE (p.id::text = $1 OR p.user_account_id::text = $1 OR p.user_id::text = $1)
+         ORDER BY (p.id::text = $1) DESC
+         LIMIT 1`,
         [id],
       );
       if (rows[0]?.profile_image_url) {

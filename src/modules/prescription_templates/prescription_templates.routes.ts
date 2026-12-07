@@ -1,6 +1,7 @@
 import express, { Router } from "express";
 import multer from "multer";
 
+import { requireAuth } from "@/http/middleware/authenticate.js";
 import { requirePermission } from "@/http/middleware/rbac.middleware.js";
 
 import { PrescriptionTemplatesController } from "./prescription_templates.controller.js";
@@ -14,6 +15,7 @@ const upload = multer({
 
 export const prescriptionTemplatesRouter: Router = Router();
 
+prescriptionTemplatesRouter.use(requireAuth);
 prescriptionTemplatesRouter.use(express.json({ limit: "15mb" }));
 
 // Active template

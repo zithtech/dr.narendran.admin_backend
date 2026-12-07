@@ -11,6 +11,7 @@ import { notificationService } from '@/modules/notifications/notification.servic
 import { NotificationType } from '@/modules/notifications/notification.types.js';
 
 import { appointmentReminderService } from './appointmentReminder.service.js';
+import { notifyAppointmentUpdated } from './appointmentUpdateNotifications.js';
 import { formatAppointmentDateTime } from './appointments.formatter.js';
 import * as repo from './appointments.repository.js';
 import { findPatientByPhoneNumber } from '../patients/phoneValidation.utils.js';
@@ -237,7 +238,7 @@ export async function createAppointment(
 
   // Asynchronously trigger push notifications after transaction commit
   if (actorRole === 'doctor') {
-    void notificationService.sendToPatient(patientId, {
+    void notificationService.sendToPatient(effectivePatientId, {
       type: NotificationType.APPOINTMENT_BOOKED,
       title: 'New Appointment Booked',
       body: `Dr. Narendran has booked an appointment for you for ${localDate} at ${localTime}. Token: ${tokenDisplay}`,
@@ -253,7 +254,7 @@ export async function createAppointment(
       },
     }).catch(e => logger.warn({ error: e }, '[FCM] Failed to send doctor-booked appointment notification to patient'));
   } else {
-    void notificationService.sendToPatient(patientId, {
+    void notificationService.sendToPatient(effectivePatientId, {
       type: NotificationType.APPOINTMENT_BOOKED,
       title: 'Appointment Confirmed',
       body: `Your appointment with Dr. Narendran is confirmed for ${localDate} at ${localTime}. Token: ${tokenDisplay}`,
@@ -297,7 +298,7 @@ export async function createAppointment(
        WHERE (patient_id::text = $2 OR patient_id IN (SELECT id FROM patients WHERE user_account_id::text = $2))
          AND follow_up_status = 'pending'
        RETURNING id`,
-      [appt.id, patientId],
+      [appt.id, effectivePatientId],
     );
 
     if (updateRes.rowCount && updateRes.rowCount > 0) {
@@ -414,7 +415,9 @@ export async function rescheduleAppointment(
       void notificationService.sendToDoctor(updated.doctorId, {
         type: NotificationType.APPOINTMENT_RESCHEDULED,
         title: '🗓️ Appointment Rescheduled',
-        body: `A patient has rescheduled an appointment to ${reschedDate} at ${reschedTime}.`,
+        body: isAdmin
+          ? `An appointment has been rescheduled by the clinic to ${reschedDate} at ${reschedTime}.`
+          : `A patient has rescheduled an appointment to ${reschedDate} at ${reschedTime}.`,
         entityType: 'APPOINTMENT',
         entityId: updated.id,
         route: 'AppointmentDetail',
@@ -461,6 +464,9 @@ export async function updateAppointment(
   actorRole?: string,
 ): Promise<AdminAppointmentItem> {
   const isAdmin = actorRole === 'admin' || actorRole === 'super_admin';
+  // What the appointment looked like before, so only real changes are announced.
+  const before = await repo.getAppointmentById(appointmentId, userId, true).catch(() => null);
+
   const updated = await repo.updateAppointmentTx({
     appointmentId,
     userId,
@@ -480,6 +486,28 @@ export async function updateAppointment(
 
   if (!updated) {
     throw new NotFoundError('Appointment not found');
+  }
+
+  if (before) {
+    const actorDoctorId = await repo.getDoctorIdByUserId(userId).catch(() => null);
+    void notifyAppointmentUpdated(
+      {
+        id: before.id,
+        patientId: before.patientId,
+        doctorId: before.doctorId,
+        scheduledStart: before.scheduledStart,
+        status: before.status,
+      },
+      {
+        id: updated.id,
+        patientId: updated.patientId,
+        doctorId: updated.doctorId,
+        scheduledStart: updated.scheduledStart,
+        status: updated.status,
+        updatedAt: updated.updatedAt,
+      },
+      { actorUserId: userId, actorDoctorId, cancellationReason: input.cancellationReason ?? undefined },
+    );
   }
 
   return updated;
@@ -540,7 +568,9 @@ export async function cancelAppointment(
       void notificationService.sendToDoctor(cancelled.doctorId, {
         type: NotificationType.APPOINTMENT_CANCELLED,
         title: 'Appointment Cancelled',
-        body: `A patient has cancelled their appointment scheduled for ${cancelDate} at ${cancelTime}.${reasonText}`,
+        body: isAdmin
+          ? `An appointment scheduled for ${cancelDate} at ${cancelTime} has been cancelled by the clinic.${reasonText}`
+          : `A patient has cancelled their appointment scheduled for ${cancelDate} at ${cancelTime}.${reasonText}`,
         entityType: 'APPOINTMENT',
         entityId: cancelled.id,
         route: 'AppointmentDetail',

@@ -4,6 +4,7 @@ import type { Readable } from 'node:stream';
 import { env } from '@/config/env.js';
 import { logger } from '@/lib/logger.js';
 import { ConflictError, NotFoundError, ServiceUnavailableError, ValidationError } from '@/http/errors.js';
+import { notifyLabReportUpdated } from '@/modules/notifications/labReportNotifications.js';
 import { s3Service } from '@/modules/s3/s3.service.js';
 import { medicalRecordsRepository } from './medicalRecords.repository.js';
 import type {
@@ -261,7 +262,7 @@ export class MedicalRecordsService {
               screen: 'LabTestDetails',
             },
           })
-          .catch(() => {});
+          .catch(() => { });
       } catch {
         // Notification failure must not block the response
       }
@@ -291,6 +292,11 @@ export class MedicalRecordsService {
     const updated = await medicalRecordsRepository.updateRecord(id, updates);
     if (!updated) {
       throw new NotFoundError('Medical record not found');
+    }
+
+    // Only a real edit (the repository skips the UPDATE when nothing changed) bumps updatedAt.
+    if (String(updated.updatedAt) !== String(existing.updatedAt)) {
+      notifyLabReportUpdated({ id: updated.id, patientId: updated.patientId, updatedAt: updated.updatedAt });
     }
 
     return signRecordUrl(updated);

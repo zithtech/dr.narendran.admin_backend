@@ -8,6 +8,7 @@ import { closePool, verifyDatabaseConnection } from '@/db/pool.js';
 import { buildApp } from '@/http/app.js';
 import { createShutdownHandler } from '@/http/shutdown.js';
 import { initSocket } from '@/socket/index.js';
+import { stopNotificationRealtime } from '@/modules/notifications/notification.realtime.js';
 import { stopChatRelay } from '@/socket/chatRelay.js';
 import { followUpSchedulerService } from '@/modules/prescriptions/followUpScheduler.service.js';
 import { medicineDoseSchedulerService } from '@/modules/prescriptions/medicineDoseScheduler.service.js';
@@ -55,11 +56,13 @@ server.headersTimeout = 66_000;
 const shutdown = createShutdownHandler({
   closeServer: () =>
     new Promise<void>((resolve, reject) => {
+      void stopChatRelay();
       onboardingEmailWorker.stop();
       if (env.ENABLE_SCHEDULERS) {
         appointmentReminderService.stopReminderWorker();
         medicineReminderService.stopWorker();
       }
+      void stopNotificationRealtime();
       server.close(error => {
         if (error) reject(error);
         else resolve();

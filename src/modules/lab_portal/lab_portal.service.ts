@@ -12,6 +12,7 @@ import {
   ValidationError,
 } from '@/http/errors.js';
 import { uploadDocumentToS3 } from '@/modules/medical_records/medicalRecords.service.js';
+import { notifyLabReportUploaded } from '@/modules/notifications/labReportNotifications.js';
 import { s3Service } from '@/modules/s3/s3.service.js';
 
 import type { LabPortalAuthPayload, LabPortalUser } from './lab_portal.types.js';
@@ -1273,6 +1274,13 @@ export class LabPortalService {
       // Fetch uploader username
       const userRes = await client.query('SELECT username FROM lab_portal_users WHERE id::text = $1', [labUserId]);
       const uploaderName = userRes.rows[0]?.username || 'Lab Assistant';
+
+      notifyLabReportUploaded({
+        id: inserted.id,
+        patientId: inserted.patient_id,
+        prescriptionLabTestId: inserted.prescription_lab_test_id,
+        testName: inserted.test_name,
+      });
 
       return {
         id: inserted.id,

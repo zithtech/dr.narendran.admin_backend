@@ -78,6 +78,7 @@ apiRouter.use('/pharmacy', pharmacyRouter);
 apiRouter.use('/orders', ordersRouter);
 apiRouter.use('/pharmacy-orders', pharmacyOrdersRouter);
 apiRouter.use('/chat', chatRouter);
+apiRouter.use('/notifications', notificationsRouter);
 apiRouter.use('/medicines', medicinesRouter);
 apiRouter.use('/medicine-strengths', medicineStrengthsRouter);
 apiRouter.use('/inventory', inventoryRouter);

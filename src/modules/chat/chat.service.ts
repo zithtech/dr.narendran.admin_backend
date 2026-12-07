@@ -6,6 +6,7 @@ import {
 } from '@/http/errors.js';
 import { logger } from '@/lib/logger.js';
 import { notificationService } from '@/modules/notifications/notification.service.js';
+import { NotificationType } from '@/modules/notifications/notification.types.js';
 import { s3Service } from '@/modules/s3/s3.service.js';
 import { getIO } from '@/socket/index.js';
 import { presenceManager } from '@/socket/presenceManager.js';
@@ -680,6 +681,26 @@ export class ChatService {
       }
 
       conv = await chatRepo.createConversation(patientId, doctorId);
+      if (isTargetDoctor || isTargetPatient) {
+        const startedBy = identity.doctorId ? 'Your doctor' : isAdmin ? 'The clinic' : 'A patient';
+        const payload = {
+          type: NotificationType.CHAT_CONVERSATION_STARTED,
+          title: 'New conversation',
+          body: `${startedBy} started a conversation with you.`,
+          entityType: 'CONVERSATION',
+          entityId: conv.id,
+          route: 'Chat',
+          idempotencyKey: `chat_started:${conv.id}`,
+          data: { type: NotificationType.CHAT_CONVERSATION_STARTED, conversationId: conv.id, screen: 'Chat' },
+        };
+        void Promise.resolve(
+          isTargetDoctor
+            ? notificationService.sendToDoctor(canonicalTargetId, payload)
+            : notificationService.sendToPatient(canonicalTargetId, payload),
+        ).catch((err: unknown) => {
+          logger.warn({ err, conversationId: conv?.id }, '[Notification] Failed to announce new conversation');
+        });
+      }
       return {
         ...conv,
         id: conv.id,
@@ -1215,28 +1236,34 @@ export class ChatService {
           ? 'Sent an image.'
           : `Sent a PDF document: ${file.fileName}`;
 
-      void notificationService.sendToUser(
-        recipientUserId,
-        {
-          type: 'CHAT_MESSAGE',
-          title: notificationTitle,
-          body: notificationBody,
-          entityType: 'CONVERSATION',
-          entityId: conversationId,
-          route: 'Chat',
-          data: {
+      void Promise.resolve(
+        notificationService.sendToUser(
+          recipientUserId,
+          {
             type: 'CHAT_MESSAGE',
-            conversationId,
-            messageId: savedMessage.id,
-            senderId: userId,
-            senderType,
-            recipientId: recipientUserId,
-            screen: 'Chat',
-            doctorId: conversation.doctor_id,
-            patientId: conversation.patient_id,
+            title: notificationTitle,
+            body: notificationBody,
+            entityType: 'CONVERSATION',
+            entityId: conversationId,
+            route: 'Chat',
+            idempotencyKey: `chat_msg:${savedMessage.id}`,
+            data: {
+              type: 'CHAT_MESSAGE',
+              conversationId,
+              messageId: savedMessage.id,
+              senderId: userId,
+              senderType,
+              recipientId: recipientUserId,
+              screen: 'Chat',
+              doctorId: conversation.doctor_id,
+              patientId: conversation.patient_id,
+            },
           },
-        },
-      );
+          { saveInApp: true, appType: isDoctorSender ? 'PATIENT' : 'DOCTOR' },
+        ),
+      ).catch((err: unknown) => {
+        logger.warn({ err, conversationId }, '[FCM] Failed to send chat notification');
+      });
     }
 
     return {

@@ -156,7 +156,7 @@ export const AVAILABLE_MODULES: ModuleDefinition[] = [
     slug: 'REFERRALS',
     name: 'Referrals',
     category: 'Network',
-    description: 'Track incoming and outgoing patient referrals across doctors, hospitals, and labs',
+    description: 'Manage referral partners, specialists, and the medical referral directory',
   },
 
   // Administration & Security
@@ -237,15 +237,16 @@ function normalizePermissionRow(
 ): PermissionInput & { role_name?: string } {
   const canManage = Boolean(p.can_manage);
   const canReadRaw = Boolean(p.can_read || canManage);
-  const canWriteLegacy = Boolean(p.can_write || canManage);
-  const canCreate = Boolean(
-    canManage ||
-      (p.can_create !== undefined && p.can_create !== null ? p.can_create : canWriteLegacy),
-  );
-  const canUpdate = Boolean(
-    canManage ||
-      (p.can_update !== undefined && p.can_update !== null ? p.can_update : canWriteLegacy),
-  );
+  // `can_write` is a derived summary flag (create OR update). It may only stand in for the
+  // granular create/update flags on legacy rows that never recorded them: the columns are
+  // absent (null/undefined) or still hold their migration default (both false) while
+  // can_write is true. Once either granular flag is set, create and update are independent;
+  // otherwise a Create-only grant (which also sets can_write) silently granted Update, and
+  // with Read + Delete that then resolved to full Manage.
+  const hasGranularWrite = Boolean(p.can_create) || Boolean(p.can_update);
+  const isLegacyWriteRow = Boolean(p.can_write) && !hasGranularWrite;
+  const canCreate = Boolean(canManage || isLegacyWriteRow || p.can_create);
+  const canUpdate = Boolean(canManage || isLegacyWriteRow || p.can_update);
   const canDelete = Boolean(canManage || p.can_delete);
   const canManageResolved = Boolean(canManage || (canReadRaw && canCreate && canUpdate && canDelete));
   const canWrite = Boolean(canManageResolved || canCreate || canUpdate);
@@ -269,10 +270,12 @@ function satisfiesPermissionAction(perm: PermissionInput, action: RbacAction): b
   switch (action) {
     case 'read':
       return Boolean(norm.can_read);
+    // Create and update are independent: can_write (create OR update) never substitutes
+    // for either, so a Create-only role cannot edit, and an Update-only role cannot create.
     case 'create':
-      return Boolean(norm.can_create || norm.can_manage);
+      return Boolean(norm.can_create);
     case 'update':
-      return Boolean(norm.can_update || norm.can_manage);
+      return Boolean(norm.can_update);
     case 'delete':
       return Boolean(norm.can_delete);
     case 'manage':

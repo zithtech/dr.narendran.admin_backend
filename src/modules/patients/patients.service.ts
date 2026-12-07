@@ -1,5 +1,6 @@
 import { pool } from '@/db/pool.js';
 import { s3Service } from '@/modules/s3/s3.service.js';
+import { normalizeProfileImageReference } from './patientProfileImage.service.js';
 import { ConflictError, ValidationError } from '@/http/errors.js';
 import {
   findPatientByPhoneNumber,
@@ -494,18 +495,19 @@ export class PatientsService {
           data.blood_group || null,
           data.marital_status || null,
           data.emergency_contacts ? JSON.stringify(data.emergency_contacts) : null,
-          data.profile_image_url || null,
+          normalizeProfileImageReference(data.profile_image_url),
           data.is_active !== undefined ? data.is_active : true,
           data.blood_pressure || null,
           data.blood_sugar || null,
           data.body_temperature || null,
           data.custom_vitals ? JSON.stringify(data.custom_vitals) : '[]',
+          // $28 patient_id, $29 patient_code: same order as the column list above.
+          generatedCode,
+          generatedCode,
           data.referred_by || null,
           data.referral_id || null,
           data.referral_doctor_id || null,
           data.alliance_doctor_id || (data.referred_by === 'ALLIANCE' ? data.referral_doctor_id : null) || null,
-          generatedCode,
-          generatedCode,
         ],
       );
 
@@ -590,7 +592,7 @@ export class PatientsService {
           data.blood_group || null,
           data.marital_status || null,
           data.emergency_contacts ? JSON.stringify(data.emergency_contacts) : null,
-          data.profile_image_url || null,
+          normalizeProfileImageReference(data.profile_image_url),
           data.is_active !== undefined ? data.is_active : true,
           data.blood_pressure || null,
           data.blood_sugar || null,

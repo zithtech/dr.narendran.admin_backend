@@ -13,6 +13,7 @@ export const tenantRouter = Router();
 // Auth routes (Tenant Code passed in body)
 tenantRouter.post('/auth/login', TenantAuthController.login);
 tenantRouter.post('/auth/admin-login', TenantAuthController.adminLogin);
+tenantRouter.post('/auth/patient-login', TenantAuthController.patientLogin);
 tenantRouter.post('/auth/forgot-password', TenantAuthController.forgotPassword);
 tenantRouter.get('/auth/verify-reset-token', TenantAuthController.verifyResetToken);
 tenantRouter.post('/auth/verify-reset-token', TenantAuthController.verifyResetToken);

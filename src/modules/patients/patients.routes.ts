@@ -4,10 +4,14 @@ import multer from 'multer';
 import {requireAuth} from '@/http/middleware/authenticate.js';
 import {requirePermission} from '@/http/middleware/rbac.middleware.js';
 import {proxyImage} from '@/modules/proxy/proxy.controller.js';
-import {uploadImage} from '@/modules/upload/upload.controller.js';
 
 import {MedicalTimelineController} from './medicalTimeline.controller.js';
 import {PatientMedicalHistoryController} from './patientMedicalHistory.controller.js';
+import {
+  discardProfileImage,
+  parseProfileImage,
+  uploadProfileImage,
+} from './patientProfileImage.controller.js';
 import {PatientsController} from './patients.controller.js';
 
 const upload = multer({
@@ -17,8 +21,10 @@ const upload = multer({
 
 export const patientsRouter = Router();
 
-// Image upload and unauthenticated proxy for patient images
-patientsRouter.post('/upload-image', requireAuth, upload.single('file'), uploadImage);
+// Patient profile images are stored in S3 only (see patientProfileImage.service.ts).
+patientsRouter.post('/upload-image', requireAuth, parseProfileImage, uploadProfileImage);
+patientsRouter.delete('/upload-image', requireAuth, discardProfileImage);
+// Unauthenticated proxy for patient images
 patientsRouter.get('/proxy-image', proxyImage);
 
 // Authenticated Patient Medical History, Timeline & Summary (Must be defined before /:id)

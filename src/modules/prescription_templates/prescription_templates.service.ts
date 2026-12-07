@@ -4,6 +4,7 @@ import puppeteer from "puppeteer";
 import { pool } from "@/db/pool.js";
 import { s3Service } from "@/modules/s3/s3.service.js";
 import { logger } from "@/lib/logger.js";
+import { calculateAge } from "@/modules/patients/medicalSummary.service.js";
 
 export const DEFAULT_STATIC_HTML_TEMPLATE = `<!DOCTYPE html>
 <html lang="en">
@@ -930,15 +931,16 @@ export class PrescriptionTemplatesService {
     }
 
     // 2. Extract key from proxy URL, e.g. /api/proxy/image?key=... or ?url=...
-    let target = cleanSrc;
-    if (target.includes("/api/proxy/image")) {
+    // A proxy URL can wrap another proxy URL (absolute API origin); unwrap each level.
+    let target = cleanSrc.replace(/&amp;/g, "&");
+    for (let depth = 0; depth < 5 && target.includes("/api/proxy/image"); depth++) {
+      let inner: string | null = null;
       try {
         const parsed = new URL(target, "http://localhost");
-        const keyParam = parsed.searchParams.get("key");
-        const urlParam = parsed.searchParams.get("url");
-        if (keyParam) target = keyParam;
-        else if (urlParam) target = urlParam;
+        inner = parsed.searchParams.get("key") || parsed.searchParams.get("url");
       } catch {}
+      if (!inner || inner === target) break;
+      target = inner;
     }
 
     // 3. Extract key from S3 URL or localhost URL
@@ -949,6 +951,11 @@ export class PrescriptionTemplatesService {
           target = decodeURIComponent(parsed.pathname.replace(/^\/+/, ""));
         } else if (parsed.hostname.includes("amazonaws.com") || parsed.hostname.includes("cloudflarestorage.com")) {
           target = decodeURIComponent(parsed.pathname.replace(/^\/+/, ""));
+          // Path-style URLs (s3.<region>.amazonaws.com/<bucket>/<key>) carry the bucket first.
+          const bucket = s3Service?.getBucketName?.();
+          if (bucket && target.startsWith(`${bucket}/`)) {
+            target = target.slice(bucket.length + 1);
+          }
         }
       } catch {}
     }
@@ -1786,6 +1793,26 @@ export class PrescriptionTemplatesService {
     `.trim();
   }
 
+  /**
+   * The patient's age as shown on a prescription, worked out from the date of
+   * birth as of today ("45 Years"); "-" when it is missing, invalid or in the
+   * future. Patients have no stored age, and none is made up.
+   */
+  public static patientAgeText(dateOfBirth?: unknown): string {
+    const years = calculateAge(typeof dateOfBirth === "string" ? dateOfBirth : null);
+    if (years === null) return "-";
+    return years === 1 ? "1 Year" : `${years} Years`;
+  }
+
+  /**
+   * The appointment as shown on a prescription: its appointment_id as given,
+   * or "-" when the prescription has none. Never a made-up id.
+   */
+  public static formatAppointmentRef(id?: unknown): string {
+    const value = typeof id === "string" ? id.trim().replace(/^#/, "") : "";
+    return value || "-";
+  }
+
   public static resolveTemplate(templateHtml: string, context: any): string {
     if (!templateHtml) return "";
 
@@ -1914,7 +1941,7 @@ export class PrescriptionTemplatesService {
     }
 
     const cleanPrescriptionId = String(rx.prescription_id || rx.id || "PRS-2026-00123").replace(/^#/, "");
-    const cleanAppointmentId = String(rx.appointment_id || "APT-2026-0789").replace(/^#/, "");
+    const cleanAppointmentId = PrescriptionTemplatesService.formatAppointmentRef(rx.appointment_id);
 
     const vitalsHtml = this.renderVitalsHtml(pat);
 
@@ -1959,7 +1986,7 @@ export class PrescriptionTemplatesService {
 
       patient_name: pat.name || "BHARATHI M",
       patient_id: pat.patient_id || "HMS-2026-0456",
-      patient_age: pat.age || "28 Years",
+      patient_age: PrescriptionTemplatesService.patientAgeText(pat.dob ?? pat.date_of_birth),
       patient_gender: pat.gender || "Female",
       patient_date_of_birth: pat.date_of_birth || "",
       patient_phone: pat.phone || "",
@@ -1995,7 +2022,7 @@ export class PrescriptionTemplatesService {
       // Uppercase backwards-compatibility aliases
       PATIENT_NAME: pat.name || "BHARATHI M",
       PATIENT_ID: pat.patient_id || "HMS-2026-0456",
-      PATIENT_AGE: pat.age || "28 Years",
+      PATIENT_AGE: PrescriptionTemplatesService.patientAgeText(pat.dob ?? pat.date_of_birth),
       PATIENT_GENDER: pat.gender || "Female",
       PATIENT_DATE: rx.prescription_date ? formatDate(rx.prescription_date) : formatDate(new Date().toISOString()),
       DIAGNOSIS: rx.diagnosis || "",

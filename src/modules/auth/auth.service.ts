@@ -7,6 +7,7 @@ import { query, queryOne } from '@/db/query.js';
 import { NotFoundError, UnauthorizedError } from '@/http/errors.js';
 import { logger } from '@/lib/logger.js';
 import { doctorsService } from '@/modules/doctors/doctors.service.js';
+import { scheduleOnboardingEmail } from '@/modules/onboarding/onboardingEmail.service.js';
 import * as usersRepository from '@/modules/users/users.repository.js';
 import { verifyPassword } from '@/modules/users/users.service.js';
 import type { UserRole } from '@/modules/users/users.types.js';
@@ -102,6 +103,8 @@ export async function login(input: LoginInput): Promise<LoginResult> {
   }
 
   await createUserSession(user.id);
+  // First-login welcome email: async, once per account, never affects login.
+  scheduleOnboardingEmail({ userId: user.id, role: user.role, loginIdentifier: input.email });
   return {
     token: signAccessToken({
       sub: user.id,
@@ -344,6 +347,8 @@ export async function verifyOtp(
   });
 
   await createUserSession(userId);
+  // First-login welcome email: async, once per account, never affects login.
+  scheduleOnboardingEmail({ userId, role: userRole, loginMethod: 'otp' });
 
   const dobVal = patientRecord?.date_of_birth || patientRecord?.dob || user?.dob;
   const genderVal = patientRecord?.gender || user?.gender;

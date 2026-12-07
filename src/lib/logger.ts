@@ -27,6 +27,8 @@ export const logger = pino({
       '*.password_hash',
       'password',
       'passwordHash',
+      '*.initialPassword',
+      'initialPassword',
       'token',
       '*.privateKey',
       '*.private_key',

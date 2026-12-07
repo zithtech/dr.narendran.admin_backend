@@ -14,7 +14,12 @@ vi.mock('nodemailer', () => ({
   default: {createTransport: () => ({sendMail: vi.fn(async () => ({}))})},
 }));
 
-import {clientPortalsService} from '@/modules/client_portals/client_portals.service.js';
+import {
+  clientPortalsService,
+  LEGACY_CLIENT_PORTAL_COPY_SQL,
+} from '@/modules/client_portals/client_portals.service.js';
+
+const LEGACY_SQL = () => LEGACY_CLIENT_PORTAL_COPY_SQL;
 
 beforeEach(() => {
   poolQuery.mockReset();
@@ -71,5 +76,51 @@ describe('legacy client-portal accounts', () => {
     const sqls = poolQuery.mock.calls.map(([sql]) => String(sql));
     expect(sqls.some((sql) => sql.includes('INSERT INTO client_portals') && sql.includes('FROM admin_users'))).toBe(true);
     expect(result).toMatchObject({valid: true, email: 'old@client.com'});
+  });
+});
+
+describe('deleting a legacy client-portal account', () => {
+  function fakeClient(deletedRows: Array<{id: string; portal_token: string | null}>) {
+    const sqls: Array<[string, unknown[] | undefined]> = [];
+    const query = vi.fn(async (sql: string, params?: unknown[]) => {
+      sqls.push([sql, params]);
+      if (sql.includes('DELETE FROM lab_portal_users')) return {rows: [], rowCount: 0};
+      if (sql.includes('DELETE FROM client_portals')) return {rows: deletedRows, rowCount: deletedRows.length};
+      if (sql.includes('information_schema.columns')) return {rows: [{}], rowCount: 1};
+      return {rows: [], rowCount: 1};
+    });
+    return {client: {query, release: vi.fn()}, sqls};
+  }
+
+  it('retires the admin_users source in the same transaction so it cannot be copied back', async () => {
+    poolQuery.mockResolvedValue({rows: []});
+    const {client, sqls} = fakeClient([{id: 'legacy-1', portal_token: 'tok-1'}]);
+    poolConnect.mockResolvedValue(client);
+
+    await expect(clientPortalsService.delete('legacy-1')).resolves.toBe(true);
+
+    const order = sqls.map(([sql]) => sql.trim().split(/\s+/).slice(0, 3).join(' '));
+    const begin = order.indexOf('BEGIN');
+    const del = sqls.findIndex(([sql]) => sql.includes('DELETE FROM client_portals'));
+    const retire = sqls.findIndex(([sql]) => sql.includes('UPDATE admin_users SET portal_token = NULL'));
+    const commit = order.indexOf('COMMIT');
+    expect(begin).toBeGreaterThanOrEqual(0);
+    expect(begin).toBeLessThan(del);
+    expect(del).toBeLessThan(retire);
+    expect(retire).toBeLessThan(commit);
+    // Matched by the preserved id and by the preserved invitation token.
+    expect(sqls[retire]![1]).toEqual(['legacy-1', 'tok-1']);
+    // The copy only takes rows WITH a portal_token, so a retired source is never re-copied.
+    expect(LEGACY_SQL()).toContain('au.portal_token IS NOT NULL');
+  });
+
+  it('rolls back and 404s when the account does not exist', async () => {
+    poolQuery.mockResolvedValue({rows: []});
+    const {client, sqls} = fakeClient([]);
+    poolConnect.mockResolvedValue(client);
+
+    await expect(clientPortalsService.delete('missing')).rejects.toThrow(/not found/i);
+    expect(sqls.some(([sql]) => sql === 'ROLLBACK')).toBe(true);
+    expect(sqls.some(([sql]) => sql.includes('UPDATE admin_users'))).toBe(false);
   });
 });

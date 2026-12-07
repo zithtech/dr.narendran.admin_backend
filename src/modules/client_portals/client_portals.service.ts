@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import * as argon2 from 'argon2';
 import jwt from 'jsonwebtoken';
 import nodemailer from 'nodemailer';
+import type { PoolClient } from 'pg';
 
 import { env } from '@/config/env.js';
 import { pool } from '@/db/pool.js';
@@ -215,6 +216,38 @@ async function updateLegacyAccount(
   return rows[0] ?? null;
 }
 
+/**
+ * Permanently retires the `admin_users` row a legacy client-portal account was
+ * copied from (matched by the preserved id or portal token).
+ *
+ * Clearing `portal_token` removes it from the legacy copy for good: the copy only
+ * selects rows with a token, so a deleted account can never come back. The row is
+ * also set INACTIVE (inside a savepoint, so a schema without that status value
+ * cannot undo the token retirement). Runs inside the caller's transaction.
+ */
+async function retireLegacySourceAccount(
+  client: PoolClient,
+  copiedId: string,
+  portalToken: string | null,
+) {
+  const { rows: tableRows } = await client.query(
+    `SELECT 1 FROM information_schema.columns
+     WHERE table_schema = 'public' AND table_name = 'admin_users' AND column_name = 'portal_token'`,
+  );
+  if (tableRows.length === 0) return; // no legacy source on this install
+
+  const match = `(id::text = $1 OR ($2::text IS NOT NULL AND portal_token = $2::text))`;
+  await client.query(`UPDATE admin_users SET portal_token = NULL WHERE ${match}`, [copiedId, portalToken]);
+
+  await client.query('SAVEPOINT retire_legacy_status');
+  try {
+    await client.query(`UPDATE admin_users SET status = 'INACTIVE' WHERE ${match}`, [copiedId, portalToken]);
+    await client.query('RELEASE SAVEPOINT retire_legacy_status');
+  } catch {
+    await client.query('ROLLBACK TO SAVEPOINT retire_legacy_status');
+  }
+}
+
 export const clientPortalsService = {
   async getAll(urlContext?: PortalUrlContext) {
     await ensureClientPortalsTable();
@@ -365,14 +398,29 @@ export const clientPortalsService = {
     await ensureClientPortalsTable();
     const client = await pool.connect();
     try {
-      let res = await client.query(`DELETE FROM lab_portal_users WHERE id = $1 RETURNING id`, [id]);
-      if (res.rowCount === 0) {
-        res = await client.query(`DELETE FROM client_portals WHERE id = $1 RETURNING id`, [id]);
+      const labRes = await client.query(`DELETE FROM lab_portal_users WHERE id = $1 RETURNING id`, [id]);
+      if ((labRes.rowCount ?? 0) > 0) return true;
+
+      // Legacy account: delete the copy AND retire its admin_users source in one
+      // transaction. Otherwise LEGACY_CLIENT_PORTAL_COPY_SQL (which copies every
+      // admin_users row that still has a portal_token) would bring it back, with its
+      // old status, password and invitation link, on the next startup / first use.
+      await client.query('BEGIN');
+      try {
+        const res = await client.query(
+          `DELETE FROM client_portals WHERE id = $1 RETURNING id, portal_token`,
+          [id],
+        );
+        if (res.rowCount === 0) {
+          throw new NotFoundError('Client portal record not found');
+        }
+        await retireLegacySourceAccount(client, String(res.rows[0].id), res.rows[0].portal_token ?? null);
+        await client.query('COMMIT');
+        return true;
+      } catch (err) {
+        await client.query('ROLLBACK');
+        throw err;
       }
-      if (res.rowCount === 0) {
-        throw new NotFoundError('Client portal record not found');
-      }
-      return true;
     } finally {
       client.release();
     }

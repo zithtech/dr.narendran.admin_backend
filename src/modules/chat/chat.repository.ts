@@ -158,6 +158,9 @@ export async function findConversationByParticipants(
            ))
          )
        )
+       -- Same choice as chatContacts and the app backend: the conversation
+       -- with the latest message, so every app reuses the same one.
+       ORDER BY c.last_message_at DESC NULLS LAST, c.created_at ASC, c.id ASC
        LIMIT 1`,
       [idsA, idsB],
     );

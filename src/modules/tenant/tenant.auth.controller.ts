@@ -4,6 +4,7 @@ import type { Request, Response } from 'express';
 import { z } from 'zod';
 import { tenantAuthService } from './tenant.auth.service.js';
 import { signAccessToken } from '@/modules/auth/tokens.js';
+import { scheduleOnboardingEmail } from '@/modules/onboarding/onboardingEmail.service.js';
 import { settingsService } from '@/modules/settings/settings.service.js';
 import type { UserRole } from '@/modules/users/users.types.js';
 
@@ -131,6 +132,14 @@ export const TenantAuthController = {
         lastName: settings?.lastName || '',
         fullName: settings?.fullName || '',
         logoUrl: settings?.logoUrl || '',
+      });
+
+      // First-login welcome email: async, once per account, never affects login.
+      scheduleOnboardingEmail({
+        userId: String(user.id),
+        role: user.role,
+        loginIdentifier: user.username,
+        origin: req.get('origin'),
       });
     } catch (err: any) {
       if (

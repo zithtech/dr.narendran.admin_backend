@@ -275,6 +275,22 @@ export async function findAuthContextById(
       rbacRole: fromUsers.role,
     };
   }
+
+  // 6. Try dedicated client_portals table
+  try {
+    const fromClientPortals = await queryOne<{id: string; email: string; role: string}>(
+      `SELECT id, username AS "email", role
+       FROM client_portals
+       WHERE id = $1 AND status = 'ACTIVE'`,
+      [id],
+    );
+    if (fromClientPortals) {
+      return toUserAuthContext(fromClientPortals.id, fromClientPortals.email, fromClientPortals.role, 0);
+    }
+  } catch (_err) {
+    // ignore
+  }
+
   return null;
 }
 

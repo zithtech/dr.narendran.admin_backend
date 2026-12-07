@@ -24,6 +24,84 @@ function getTodayDateStr(): string {
   return `${year}-${month}-${day}`;
 }
 
+export function calculatePunchDurations(
+  punches: AttendancePunch[],
+  nowMs = Date.now()
+): {
+  completedBreakMs: number;
+  ongoingBreakMs: number;
+  completedWorkMs: number;
+  ongoingWorkMs: number;
+  completedBreakMinutes: number;
+  liveTotalBreakMinutes: number;
+  liveWorkingMinutes: number;
+} {
+  const sorted = [...punches].sort(
+    (a, b) => new Date(a.punched_at).getTime() - new Date(b.punched_at).getTime()
+  );
+
+  let completedBreakMs = 0;
+  let completedWorkMs = 0;
+  let workStartMs: number | null = null;
+  let breakStartMs: number | null = null;
+
+  for (const p of sorted) {
+    const ts = new Date(p.punched_at).getTime();
+    if (Number.isNaN(ts)) continue;
+
+    if (p.punch_type === 'IN') {
+      if (workStartMs === null) {
+        workStartMs = ts;
+      }
+    } else if (p.punch_type === 'BREAK_START') {
+      if (workStartMs !== null) {
+        completedWorkMs += Math.max(0, ts - workStartMs);
+        workStartMs = null;
+      }
+      if (breakStartMs === null) {
+        breakStartMs = ts;
+      }
+    } else if (p.punch_type === 'BREAK_END') {
+      if (breakStartMs !== null) {
+        completedBreakMs += Math.max(0, ts - breakStartMs);
+        breakStartMs = null;
+      }
+      if (workStartMs === null) {
+        workStartMs = ts;
+      }
+    } else if (p.punch_type === 'OUT') {
+      if (workStartMs !== null) {
+        completedWorkMs += Math.max(0, ts - workStartMs);
+        workStartMs = null;
+      }
+      if (breakStartMs !== null) {
+        completedBreakMs += Math.max(0, ts - breakStartMs);
+        breakStartMs = null;
+      }
+    }
+  }
+
+  const ongoingWorkMs = workStartMs !== null ? Math.max(0, nowMs - workStartMs) : 0;
+  const ongoingBreakMs = breakStartMs !== null ? Math.max(0, nowMs - breakStartMs) : 0;
+  const totalBreakMs = completedBreakMs + ongoingBreakMs;
+
+  const completedBreakMinutes =
+    completedBreakMs > 0 ? Math.max(1, Math.round(completedBreakMs / 60000)) : 0;
+  const liveTotalBreakMinutes =
+    totalBreakMs > 0 ? Math.max(1, Math.round(totalBreakMs / 60000)) : 0;
+  const liveWorkingMinutes = Math.max(0, Math.floor((completedWorkMs + ongoingWorkMs) / 60000));
+
+  return {
+    completedBreakMs,
+    ongoingBreakMs,
+    completedWorkMs,
+    ongoingWorkMs,
+    completedBreakMinutes,
+    liveTotalBreakMinutes,
+    liveWorkingMinutes,
+  };
+}
+
 export async function getTodayStatus(
   userId: string,
   userType: UserType = 'STAFF',
@@ -85,19 +163,32 @@ export async function getTodayStatus(
     }
   }
 
-  // Calculate live elapsed working minutes if currently checked in
+  const durations = calculatePunchDurations(punches);
+  const effectiveBreakMinutes = Math.max(
+    record.total_break_minutes || 0,
+    durations.liveTotalBreakMinutes
+  );
+
+  // Calculate live elapsed working minutes if currently checked in (frozen while on break)
   let elapsedWorkingMinutes = record.total_working_minutes;
-  if (isCheckedIn && !isOnBreak && record.check_in_time) {
-    const checkInTime = new Date(record.check_in_time).getTime();
-    const nowTime = Date.now();
-    const liveMinutes = Math.max(0, Math.floor((nowTime - checkInTime) / 60000));
-    elapsedWorkingMinutes = Math.max(0, liveMinutes - record.total_break_minutes);
+  if (isCheckedIn) {
+    if (punches.length > 0) {
+      elapsedWorkingMinutes = durations.liveWorkingMinutes;
+    } else if (record.check_in_time) {
+      const checkInTime = new Date(record.check_in_time).getTime();
+      const nowTime = Date.now();
+      const liveMinutes = Math.max(0, Math.floor((nowTime - checkInTime) / 60000));
+      elapsedWorkingMinutes = Math.max(0, liveMinutes - effectiveBreakMinutes);
+    }
   }
 
   return {
     isCheckedIn,
     isOnBreak,
-    record,
+    record: {
+      ...record,
+      total_break_minutes: effectiveBreakMinutes,
+    },
     activeShift,
     user: userProfile,
     punches,
@@ -196,10 +287,31 @@ export async function punch(data: {
       throw new BadRequestError('You have already checked out for today.');
     }
 
+    const existingPunches = await repository.getPunchesForRecord(record.id);
+    const punchRecord = await repository.insertPunch(
+      record.id,
+      'OUT',
+      location ?? null,
+      ip ?? null,
+      device ?? null,
+      'VERIFIED',
+      tenantId,
+      now.toISOString()
+    );
+    const allPunches = [...existingPunches, punchRecord];
+    const durations = calculatePunchDurations(allPunches, now.getTime());
+
     const checkInTime = new Date(record.check_in_time).getTime();
     const checkOutTime = now.getTime();
     const totalMinutes = Math.max(0, Math.floor((checkOutTime - checkInTime) / 60000));
-    const workingMinutes = Math.max(0, totalMinutes - (record.total_break_minutes || 0));
+    const totalBreakMinutes = Math.max(
+      record.total_break_minutes || 0,
+      durations.completedBreakMinutes
+    );
+    const workingMinutes =
+      existingPunches.length > 0
+        ? durations.liveWorkingMinutes
+        : Math.max(0, totalMinutes - totalBreakMinutes);
 
     // When turning off attendance (punching out), status must remain PRESENT (or retain LATE if arrived late), never ABSENT.
     const finalStatus: AttendanceStatus =
@@ -231,20 +343,11 @@ export async function punch(data: {
       date: todayStr,
       check_out_time: now.toISOString(),
       total_working_minutes: workingMinutes,
+      total_break_minutes: totalBreakMinutes,
       overtime_minutes: overtimeMinutes,
       status: finalStatus,
       check_out_location: location ?? null,
     });
-
-    const punchRecord = await repository.insertPunch(
-      record.id,
-      'OUT',
-      location ?? null,
-      ip ?? null,
-      device ?? null,
-      'VERIFIED',
-      tenantId
-    );
 
     return {
       punch: punchRecord,
@@ -269,7 +372,8 @@ export async function punch(data: {
       ip ?? null,
       device ?? null,
       'VERIFIED',
-      tenantId
+      tenantId,
+      now.toISOString()
     );
 
     return {
@@ -286,8 +390,26 @@ export async function punch(data: {
 
     const breakStartMs = new Date(lastPunch.punched_at).getTime();
     const breakEndMs = now.getTime();
-    const additionalBreakMinutes = Math.max(0, Math.floor((breakEndMs - breakStartMs) / 60000));
-    const newTotalBreakMinutes = (record.total_break_minutes || 0) + additionalBreakMinutes;
+    const additionalBreakMs = Math.max(0, breakEndMs - breakStartMs);
+    const additionalBreakMinutes =
+      additionalBreakMs > 0 ? Math.max(1, Math.round(additionalBreakMs / 60000)) : 0;
+
+    const punchRecord = await repository.insertPunch(
+      record.id,
+      'BREAK_END',
+      location ?? null,
+      ip ?? null,
+      device ?? null,
+      'VERIFIED',
+      tenantId,
+      now.toISOString()
+    );
+
+    const durations = calculatePunchDurations([...punches, punchRecord], breakEndMs);
+    const newTotalBreakMinutes = Math.max(
+      durations.completedBreakMinutes,
+      (record.total_break_minutes || 0) + additionalBreakMinutes
+    );
 
     record = await repository.upsertAttendanceRecord({
       tenant_id: tenantId,
@@ -297,20 +419,15 @@ export async function punch(data: {
       total_break_minutes: newTotalBreakMinutes,
     });
 
-    const punchRecord = await repository.insertPunch(
-      record.id,
-      'BREAK_END',
-      location ?? null,
-      ip ?? null,
-      device ?? null,
-      'VERIFIED',
-      tenantId
-    );
+    const breakLabel =
+      additionalBreakMs < 60000
+        ? `${Math.max(1, Math.round(additionalBreakMs / 1000))} secs`
+        : `${additionalBreakMinutes} mins`;
 
     return {
       punch: punchRecord,
       record,
-      message: `Break ended (${additionalBreakMinutes} mins). Working timer resumed.`,
+      message: `Break ended (${breakLabel}). Working timer resumed.`,
     };
   }
 

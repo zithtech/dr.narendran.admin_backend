@@ -222,7 +222,7 @@ export async function createShift(data: Partial<AttendanceShift>): Promise<Atten
       start_time, end_time, grace_period_minutes, half_day_threshold_hours,
       full_day_threshold_hours, color_code, is_active
     ) VALUES (
-      COALESCE($1, '${DEFAULT_TENANT_ID}'), COALESCE($2, 'default'), $3, $4, $5,
+      COALESCE($1::uuid, '${DEFAULT_TENANT_ID}'::uuid), COALESCE($2, 'default'), $3, $4, $5,
       COALESCE($6, 'REGULAR'), COALESCE($7, 'ALL'), $8, $9,
       COALESCE($10, 15), COALESCE($11, 4.0), COALESCE($12, 8.0),
       COALESCE($13, '#2563eb'), COALESCE($14, true)
@@ -598,7 +598,7 @@ export async function assignUserShift(data: {
       tenant_id, user_id, shift_id, user_type, day_of_week, specific_date,
       effective_from, effective_to, assigned_by
     ) VALUES (
-      COALESCE($1, '${DEFAULT_TENANT_ID}'), $2, $3, $4, $5, $6, $7, $8, $9
+      COALESCE($1::uuid, '${DEFAULT_TENANT_ID}'::uuid), $2::uuid, $3::uuid, $4, $5, $6, $7, $8, $9::uuid
     ) RETURNING *
   `;
   const values = [
@@ -662,7 +662,7 @@ export async function insertPunch(
     INSERT INTO attendance_punches (
       tenant_id, attendance_record_id, punch_type, punched_at,
       ip_address, device_info, location, verification_status
-    ) VALUES ($1, $2, $3, COALESCE($8::timestamptz, NOW()), $4, $5, $6, $7)
+    ) VALUES ($1::uuid, $2::uuid, $3, COALESCE($8::timestamptz, NOW()), $4, $5, $6, $7)
     RETURNING *
   `;
   const values = [
@@ -698,7 +698,7 @@ export async function upsertAttendanceRecord(
       check_in_location, check_out_location, is_manual_entry, manual_reason,
       approved_by, remarks
     ) VALUES (
-      COALESCE($1, '${DEFAULT_TENANT_ID}'), COALESCE($2, 'default'), $3, $4::uuid, COALESCE($5, 'STAFF'),
+      COALESCE($1::uuid, '${DEFAULT_TENANT_ID}'::uuid), COALESCE($2, 'default'), $3, $4::uuid, COALESCE($5, 'STAFF'),
       $6::date, $7::uuid, $8::timestamptz, $9::timestamptz, COALESCE($10, 0), COALESCE($11, 0), COALESCE($12, 0),
       COALESCE($13, 'PRESENT'), COALESCE($14, 'WEB_PORTAL'), $15, $16,
       $17::jsonb, $18::jsonb, COALESCE($19, false), $20, $21::uuid, $22
@@ -708,9 +708,9 @@ export async function upsertAttendanceRecord(
       shift_id = COALESCE(EXCLUDED.shift_id, attendance_records.shift_id),
       check_in_time = COALESCE(EXCLUDED.check_in_time, attendance_records.check_in_time),
       check_out_time = COALESCE(EXCLUDED.check_out_time, attendance_records.check_out_time),
-      total_working_minutes = COALESCE(EXCLUDED.total_working_minutes, attendance_records.total_working_minutes),
-      total_break_minutes = COALESCE(EXCLUDED.total_break_minutes, attendance_records.total_break_minutes),
-      overtime_minutes = COALESCE(EXCLUDED.overtime_minutes, attendance_records.overtime_minutes),
+      total_working_minutes = COALESCE($10::int, attendance_records.total_working_minutes),
+      total_break_minutes = COALESCE($11::int, attendance_records.total_break_minutes),
+      overtime_minutes = COALESCE($12::int, attendance_records.overtime_minutes),
       status = CASE 
         WHEN attendance_records.status = 'PRESENT' THEN 'PRESENT'
         WHEN EXCLUDED.status = 'ABSENT' AND (EXCLUDED.check_in_time IS NOT NULL OR attendance_records.check_in_time IS NOT NULL) 
@@ -737,9 +737,9 @@ export async function upsertAttendanceRecord(
     data.shift_id || null,
     data.check_in_time || null,
     data.check_out_time || null,
-    data.total_working_minutes ?? 0,
-    data.total_break_minutes ?? 0,
-    data.overtime_minutes ?? 0,
+    data.total_working_minutes !== undefined ? data.total_working_minutes : null,
+    data.total_break_minutes !== undefined ? data.total_break_minutes : null,
+    data.overtime_minutes !== undefined ? data.overtime_minutes : null,
     effectiveStatus,
     data.check_in_method || 'WEB_PORTAL',
     data.check_in_ip || null,
@@ -754,6 +754,43 @@ export async function upsertAttendanceRecord(
 
   const { rows } = await pool.query(query, values);
   return rows[0];
+}
+
+async function fetchPunchesGroupedByRecordIds(
+  recordIds: string[]
+): Promise<Record<string, AttendancePunch[]>> {
+  const punchesByRecordId: Record<string, AttendancePunch[]> = {};
+  if (recordIds.length === 0) return punchesByRecordId;
+
+  try {
+    const { rows: punchRows } = await pool.query(
+      `SELECT * FROM attendance_punches WHERE attendance_record_id = ANY($1::uuid[]) ORDER BY punched_at ASC`,
+      [recordIds]
+    );
+    for (const p of punchRows) {
+      const recId = p.attendance_record_id;
+      if (!punchesByRecordId[recId]) {
+        punchesByRecordId[recId] = [];
+      }
+      const arr = punchesByRecordId[recId];
+      if (arr) {
+        arr.push({
+          id: p.id,
+          tenant_id: p.tenant_id,
+          attendance_record_id: p.attendance_record_id,
+          punch_type: p.punch_type,
+          punched_at: p.punched_at instanceof Date ? p.punched_at.toISOString() : p.punched_at,
+          ip_address: p.ip_address,
+          device_info: p.device_info,
+          location: p.location,
+          verification_status: p.verification_status,
+          created_at: p.created_at,
+        });
+      }
+    }
+  } catch (_e) {}
+
+  return punchesByRecordId;
 }
 
 export async function getUserAttendanceHistory(
@@ -771,7 +808,13 @@ export async function getUserAttendanceHistory(
     ORDER BY r.date DESC
   `;
   const { rows } = await pool.query(query, [tenantId, userId, startDate, endDate]);
-  return rows;
+  const punchesByRecordId = await fetchPunchesGroupedByRecordIds(rows.map((r) => r.id));
+
+  return rows.map((r) => ({
+    ...r,
+    date: r.date instanceof Date ? r.date.toISOString().split('T')[0] : r.date,
+    punches: punchesByRecordId[r.id] || [],
+  }));
 }
 
 // ----------------------------------------------------
@@ -1079,37 +1122,7 @@ export async function getAdminAttendanceRecords(
 
   const { rows } = await pool.query(dataQuery, values);
 
-  const recordIds = rows.map((r) => r.id);
-  const punchesByRecordId: Record<string, AttendancePunch[]> = {};
-  if (recordIds.length > 0) {
-    try {
-      const { rows: punchRows } = await pool.query(
-        `SELECT * FROM attendance_punches WHERE attendance_record_id = ANY($1::uuid[]) ORDER BY punched_at ASC`,
-        [recordIds]
-      );
-      for (const p of punchRows) {
-        const recId = p.attendance_record_id;
-        if (!punchesByRecordId[recId]) {
-          punchesByRecordId[recId] = [];
-        }
-        const arr = punchesByRecordId[recId];
-        if (arr) {
-          arr.push({
-            id: p.id,
-            tenant_id: p.tenant_id,
-            attendance_record_id: p.attendance_record_id,
-            punch_type: p.punch_type,
-            punched_at: p.punched_at instanceof Date ? p.punched_at.toISOString() : p.punched_at,
-            ip_address: p.ip_address,
-            device_info: p.device_info,
-            location: p.location,
-            verification_status: p.verification_status,
-            created_at: p.created_at,
-          });
-        }
-      }
-    } catch (_e) {}
-  }
+  const punchesByRecordId = await fetchPunchesGroupedByRecordIds(rows.map((r) => r.id));
 
   const records: AttendanceRecord[] = rows.map((r) => ({
     id: r.id,
@@ -1183,7 +1196,7 @@ export async function createRegularizationRequest(data: {
       tenant_id, user_id, attendance_record_id, date, request_type,
       requested_check_in, requested_check_out, reason, status
     ) VALUES (
-      COALESCE($1, '${DEFAULT_TENANT_ID}'), $2, $3, $4, $5, $6, $7, $8, 'PENDING'
+      COALESCE($1::uuid, '${DEFAULT_TENANT_ID}'::uuid), $2::uuid, $3::uuid, $4, $5, $6, $7, $8, 'PENDING'
     ) RETURNING *
   `;
   const values = [

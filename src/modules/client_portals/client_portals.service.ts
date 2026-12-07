@@ -5,7 +5,9 @@ import nodemailer from 'nodemailer';
 
 import { env } from '@/config/env.js';
 import { pool } from '@/db/pool.js';
-import { NotFoundError } from '@/http/errors.js';
+import { NotFoundError, ValidationError } from '@/http/errors.js';
+import { labPortalService } from '@/modules/lab_portal/lab_portal.service.js';
+import { buildClientPortalLoginUrl, type PortalUrlContext } from '@/utils/portalUrl.js';
 
 // Mail transporter configured with Zoho SMTP settings
 const transporter = nodemailer.createTransport({
@@ -19,19 +21,16 @@ const transporter = nodemailer.createTransport({
 });
 
 export interface ClientPortalInput {
-  username: string; // Used as email
+  lab_id?: string | undefined;
+  username: string;
+  email?: string | undefined;
   password?: string | undefined;
-  role: string;
+  role?: string | undefined;
   status: 'ACTIVE' | 'INACTIVE';
 }
 
-function getPortalBaseUrl(): string {
-  return process.env['CLIENT_PORTAL_BASE_URL'] || 'http://localhost:5173';
-}
-
-function buildClientLoginUrl(portalToken: string): string {
-  const baseUrl = getPortalBaseUrl();
-  return `${baseUrl}/client/login?portal_token=${portalToken}`;
+function buildClientLoginUrl(portalToken: string, urlContext?: PortalUrlContext): string {
+  return buildClientPortalLoginUrl(portalToken, urlContext);
 }
 
 async function sendPortalInvitationEmail(params: {
@@ -40,8 +39,9 @@ async function sendPortalInvitationEmail(params: {
   password?: string | undefined;
   portalToken: string;
   isResend?: boolean | undefined;
+  urlContext?: PortalUrlContext | undefined;
 }) {
-  const { toEmail, role, password, portalToken, isResend } = params;
+  const { toEmail, role, password, portalToken, isResend, urlContext } = params;
   const sysEmail = process.env['SYSTEM_EMAIL'];
   const sysPass = process.env['SYSTEM_APP_PASSWORD'];
 
@@ -50,7 +50,7 @@ async function sendPortalInvitationEmail(params: {
     return;
   }
 
-  const loginUrl = buildClientLoginUrl(portalToken);
+  const loginUrl = buildClientLoginUrl(portalToken, urlContext);
   const subject = isResend
     ? 'Reminder: Your Client Portal Login Link & Credentials'
     : 'Your Unique Client Portal Login Link & Access Details';
@@ -131,81 +131,130 @@ async function sendPortalInvitationEmail(params: {
   }
 }
 
+async function ensureClientPortalsTable() {
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS client_portals (
+      id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+      username TEXT NOT NULL UNIQUE,
+      password_hash TEXT NOT NULL DEFAULT '',
+      role TEXT NOT NULL,
+      status TEXT NOT NULL DEFAULT 'ACTIVE',
+      portal_token TEXT UNIQUE,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+      updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+    )
+  `);
+}
+
 export const clientPortalsService = {
-  async getAll() {
+  async getAll(urlContext?: PortalUrlContext) {
     const client = await pool.connect();
     try {
       const { rows } = await client.query(`
-        SELECT a.id, a.username as email, a.role, a.status, a.portal_token, a.created_at
-        FROM admin_users a
-        JOIN rbac_roles r ON a.role = r.name
-        WHERE r.is_system_role = false
-        ORDER BY a.created_at DESC
+        SELECT u.id,
+               u.lab_id,
+               l.name AS lab_name,
+               u.username,
+               u.email,
+               'Lab Admin' AS role,
+               u.status,
+               u.must_change_password,
+               u.last_login_at,
+               u.created_at
+        FROM lab_portal_users u
+        INNER JOIN labs l ON u.lab_id = l.id
+        ORDER BY u.created_at DESC
       `);
+      const loginUrl = buildClientPortalLoginUrl(undefined, urlContext);
       return rows.map((r) => ({
         ...r,
-        login_url: r.portal_token ? buildClientLoginUrl(r.portal_token) : null,
+        login_url: loginUrl,
       }));
     } finally {
       client.release();
     }
   },
 
-  async create(data: ClientPortalInput) {
+  async getAvailableLabs() {
     const client = await pool.connect();
     try {
-      const portalToken = crypto.randomBytes(20).toString('hex');
-      const passwordHash = data.password ? await argon2.hash(data.password) : '';
-
-      const { rows } = await client.query(
-        `INSERT INTO admin_users (username, password_hash, role, status, portal_token)
-         VALUES ($1, $2, $3, $4, $5)
-         RETURNING id, username as email, role, status, portal_token, created_at`,
-        [data.username, passwordHash, data.role, data.status, portalToken]
-      );
-
-      const createdUser = rows[0];
-      const loginUrl = buildClientLoginUrl(portalToken);
-
-      await sendPortalInvitationEmail({
-        toEmail: data.username,
-        role: data.role,
-        password: data.password,
-        portalToken,
-        isResend: false,
-      });
-
-      return {
-        ...createdUser,
-        login_url: loginUrl,
-      };
+      const { rows } = await client.query(`
+        SELECT l.id, l.name, l.email, l.phone, l.status
+        FROM labs l
+        LEFT JOIN lab_portal_users u ON u.lab_id = l.id
+        WHERE u.id IS NULL
+        ORDER BY l.name ASC
+      `);
+      return rows;
     } finally {
       client.release();
     }
   },
 
-  async update(id: string, data: ClientPortalInput) {
+  async create(data: ClientPortalInput, urlContext?: PortalUrlContext) {
+    if (!data.lab_id) {
+      throw new ValidationError('Please select an existing Linked Lab for this Client Portal.');
+    }
+    if (!data.password) {
+      throw new ValidationError('Password is required when creating a Client Portal account.');
+    }
+
+    const email = (data.email || data.username).trim().toLowerCase();
+    const result = await labPortalService.createPortalAccount(
+      data.lab_id,
+      {
+        username: data.username.trim(),
+        email,
+        password: data.password,
+        sendEmail: true,
+        ...(urlContext?.portalBaseUrl ? { portalBaseUrl: urlContext.portalBaseUrl } : {}),
+      },
+      urlContext,
+    );
+
+    return {
+      ...result.account,
+      role: 'Lab Admin',
+      login_url: result.login_url,
+    };
+  },
+
+  async update(id: string, data: ClientPortalInput, urlContext?: PortalUrlContext) {
     const client = await pool.connect();
     try {
+      const cleanUsername = data.username.trim().toLowerCase();
+      const cleanEmail = (data.email || data.username).trim().toLowerCase();
       let query: string;
       let params: unknown[];
 
       if (data.password) {
         const passwordHash = await argon2.hash(data.password);
-        query = `UPDATE admin_users SET username = $1, password_hash = $2, role = $3, status = $4 WHERE id = $5 RETURNING id, username as email, role, status, portal_token`;
-        params = [data.username, passwordHash, data.role, data.status, id];
+        query = `
+          UPDATE lab_portal_users
+          SET username = $1, email = $2, password_hash = $3, status = $4, must_change_password = true, updated_at = now()
+          WHERE id = $5
+          RETURNING id, lab_id, username, email, status, must_change_password, created_at
+        `;
+        params = [cleanUsername, cleanEmail, passwordHash, data.status, id];
       } else {
-        query = `UPDATE admin_users SET username = $1, role = $2, status = $3 WHERE id = $4 RETURNING id, username as email, role, status, portal_token`;
-        params = [data.username, data.role, data.status, id];
+        query = `
+          UPDATE lab_portal_users
+          SET username = $1, email = $2, status = $3, updated_at = now()
+          WHERE id = $4
+          RETURNING id, lab_id, username, email, status, must_change_password, created_at
+        `;
+        params = [cleanUsername, cleanEmail, data.status, id];
       }
 
       const { rows } = await client.query(query, params);
-      if (rows.length === 0) throw new NotFoundError('User not found');
-      
-      const user = rows[0];
+      if (rows.length === 0) throw new NotFoundError('Client portal record not found');
+
+      const { rows: labRows } = await client.query(`SELECT name FROM labs WHERE id = $1`, [rows[0].lab_id]);
       return {
-        ...user,
-        login_url: user.portal_token ? buildClientLoginUrl(user.portal_token) : null,
+        ...rows[0],
+        lab_name: labRows[0]?.name || '',
+        role: 'Lab Admin',
+        login_url: buildClientPortalLoginUrl(undefined, urlContext),
       };
     } finally {
       client.release();
@@ -215,54 +264,39 @@ export const clientPortalsService = {
   async delete(id: string) {
     const client = await pool.connect();
     try {
-      await client.query(`DELETE FROM admin_users WHERE id = $1`, [id]);
+      const res = await client.query(`DELETE FROM lab_portal_users WHERE id = $1 RETURNING id`, [id]);
+      if (res.rowCount === 0) {
+        throw new NotFoundError('Client portal record not found');
+      }
       return true;
     } finally {
       client.release();
     }
   },
 
-  async resendInvite(id: string) {
+  async resendInvite(id: string, urlContext?: PortalUrlContext) {
     const client = await pool.connect();
     try {
       const { rows } = await client.query(
-        `SELECT a.id, a.username, a.role, a.status, a.portal_token, r.is_system_role
-         FROM admin_users a
-         LEFT JOIN rbac_roles r ON a.role = r.name
-         WHERE a.id = $1`,
-        [id]
+        `SELECT u.id, u.lab_id, u.email, u.username
+         FROM lab_portal_users u
+         WHERE u.id = $1`,
+        [id],
       );
 
       if (rows.length === 0) {
-        throw new NotFoundError('Client account not found');
+        throw new NotFoundError('Client portal record not found');
       }
 
-      const user = rows[0];
-      if (user.role === 'SUPER_ADMIN' || user.is_system_role === true) {
-        throw new Error('Cannot send client portal invite to an administrator account');
-      }
-
-      let portalToken = user.portal_token as string | null;
-      if (!portalToken) {
-        portalToken = crypto.randomBytes(20).toString('hex');
-        await client.query(`UPDATE admin_users SET portal_token = $1 WHERE id = $2`, [portalToken, id]);
-      }
-
-      const loginUrl = buildClientLoginUrl(portalToken);
-
-      await sendPortalInvitationEmail({
-        toEmail: user.username,
-        role: user.role,
-        portalToken,
-        isResend: true,
-      });
+      const record = rows[0];
+      await labPortalService.resendPortalInvite(record.lab_id, urlContext);
 
       return {
         success: true,
-        email: user.username,
-        role: user.role,
-        portal_token: portalToken,
-        login_url: loginUrl,
+        email: record.email,
+        username: record.username,
+        role: 'Lab Admin',
+        login_url: buildClientPortalLoginUrl(undefined, urlContext),
       };
     } finally {
       client.release();
@@ -270,13 +304,14 @@ export const clientPortalsService = {
   },
 
   async verifyPortalToken(token: string) {
+    await ensureClientPortalsTable();
     const client = await pool.connect();
     try {
       const { rows } = await client.query(
-        `SELECT a.id, a.username as email, a.role, a.status, r.is_system_role
-         FROM admin_users a
-         LEFT JOIN rbac_roles r ON a.role = r.name
-         WHERE a.portal_token = $1`,
+        `SELECT cp.id, cp.username as email, cp.role, cp.status, r.is_system_role
+         FROM client_portals cp
+         LEFT JOIN rbac_roles r ON cp.role = r.name
+         WHERE cp.portal_token = $1`,
         [token]
       );
 
@@ -304,6 +339,7 @@ export const clientPortalsService = {
   },
 
   async clientLogin(params: { username?: string | undefined; passwordPlain: string; portalToken?: string | undefined }) {
+    await ensureClientPortalsTable();
     const { username, passwordPlain, portalToken } = params;
     const client = await pool.connect();
     try {
@@ -312,18 +348,18 @@ export const clientPortalsService = {
 
       if (portalToken && (!username || username.trim() === '')) {
         query = `
-          SELECT a.id, a.username, a.password_hash, a.role, a.status, a.portal_token, r.is_system_role
-          FROM admin_users a
-          LEFT JOIN rbac_roles r ON a.role = r.name
-          WHERE a.portal_token = $1
+          SELECT cp.id, cp.username, cp.password_hash, cp.role, cp.status, cp.portal_token, r.is_system_role
+          FROM client_portals cp
+          LEFT JOIN rbac_roles r ON cp.role = r.name
+          WHERE cp.portal_token = $1
         `;
         queryParams = [portalToken];
       } else {
         query = `
-          SELECT a.id, a.username, a.password_hash, a.role, a.status, a.portal_token, r.is_system_role
-          FROM admin_users a
-          LEFT JOIN rbac_roles r ON a.role = r.name
-          WHERE lower(a.username) = lower($1)
+          SELECT cp.id, cp.username, cp.password_hash, cp.role, cp.status, cp.portal_token, r.is_system_role
+          FROM client_portals cp
+          LEFT JOIN rbac_roles r ON cp.role = r.name
+          WHERE lower(cp.username) = lower($1)
         `;
         queryParams = [username];
       }

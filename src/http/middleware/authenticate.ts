@@ -1,5 +1,7 @@
 import type {Request, RequestHandler} from 'express';
+import jwt from 'jsonwebtoken';
 
+import {env} from '@/config/env.js';
 import {ForbiddenError, UnauthorizedError} from '@/http/errors.js';
 import {verifyAccessToken} from '@/modules/auth/tokens.js';
 import * as usersRepository from '@/modules/users/users.repository.js';
@@ -56,29 +58,72 @@ function extractBearerToken(req: Request): string {
 export const requireAuth: RequestHandler = (req, _res, next) => {
   void (async () => {
     try {
-      const payload = verifyAccessToken(extractBearerToken(req));
+      const token = extractBearerToken(req);
 
-      const current = await usersRepository.findAuthContextById(payload.sub);
+      try {
+        const payload = verifyAccessToken(token);
 
-      /* Deleted (or never existed) - 401 so the app clears its stored token
-         rather than retrying forever with a token for a dead account. */
-      if (current === null) {
-        throw new UnauthorizedError('Your session is no longer valid.');
+        const current = await usersRepository.findAuthContextById(payload.sub);
+
+        /* Deleted (or never existed) - 401 so the app clears its stored token
+           rather than retrying forever with a token for a dead account. */
+        if (current === null) {
+          throw new UnauthorizedError('Your session is no longer valid.');
+        }
+
+        if (current.tokenVersion !== payload.tokenVersion) {
+          throw new UnauthorizedError(
+            'Your session has been revoked. Please log in again.',
+          );
+        }
+
+        req.user = {
+          id: current.id,
+          email: current.email,
+          role: current.role,
+          ...(current.rbacRole ? {rbacRole: current.rbacRole} : {}),
+        };
+        next();
+        return;
+      } catch (authErr) {
+        // Support Client Portal JWT tokens issued by client_portals.service.ts
+        try {
+          const decoded = jwt.verify(token, env.JWT_SECRET, {
+            algorithms: ['HS256'],
+          }) as jwt.JwtPayload & {
+            id?: unknown;
+            role?: unknown;
+            isClientPortal?: unknown;
+          };
+
+          if (
+            decoded &&
+            typeof decoded === 'object' &&
+            decoded.isClientPortal === true &&
+            typeof decoded.id === 'string' &&
+            typeof decoded.role === 'string'
+          ) {
+            const current = await usersRepository.findAuthContextById(decoded.id);
+            if (!current) {
+              throw new UnauthorizedError('Your session is no longer valid.');
+            }
+            req.user = {
+              id: current.id,
+              email: current.email,
+              role: current.role,
+              rbacRole: current.rbacRole || decoded.role,
+            };
+            next();
+            return;
+          }
+        } catch (portalErr) {
+          if (portalErr instanceof UnauthorizedError) {
+            throw portalErr;
+          }
+        }
+
+        throw authErr;
       }
-
-      if (current.tokenVersion !== payload.tokenVersion) {
-        throw new UnauthorizedError(
-          'Your session has been revoked. Please log in again.',
-        );
-      }
-
-      req.user = {
-        id: current.id,
-        email: current.email,
-        role: current.role,
-        ...(current.rbacRole ? {rbacRole: current.rbacRole} : {}),
-      };
-      next();
     } catch (error) {
       next(error);
     }

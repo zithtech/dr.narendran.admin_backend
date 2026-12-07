@@ -100,4 +100,51 @@ export const rbacController = {
       handleControllerError(res, err, 'Failed to delete role');
     }
   },
+
+  async getPortalModules(_req: Request, res: Response) {
+    try {
+      const data = await rbacService.getPortalModuleConfigs();
+      sendSuccess(res, data);
+    } catch (err: unknown) {
+      handleControllerError(res, err, 'Failed to fetch portal module configurations');
+    }
+  },
+
+  async getMyPortalModules(req: Request, res: Response) {
+    try {
+      const data = await rbacService.getMyPortalModules(req.user?.rbacRole || req.user?.role);
+      sendSuccess(res, data);
+    } catch (err: unknown) {
+      handleControllerError(res, err, 'Failed to fetch portal modules');
+    }
+  },
+
+  async updatePortalModules(req: Request, res: Response) {
+    try {
+      const rawPortalType = String(req.params['portalType'] ?? '').trim().toUpperCase();
+      if (rawPortalType !== 'PATIENT' && rawPortalType !== 'DOCTOR' && rawPortalType !== 'ADMIN') {
+        sendBadRequest(res, 'portalType must be PATIENT, DOCTOR, or ADMIN');
+        return;
+      }
+      const parsed = z
+        .object({
+          modules: z.array(
+            z.object({
+              module_slug: z.string().min(1),
+              is_mandatory: z.boolean().optional(),
+              is_enabled: z.boolean(),
+            }),
+          ),
+        })
+        .safeParse(req.body);
+      if (!parsed.success) {
+        sendBadRequest(res, 'Invalid portal module configuration payload');
+        return;
+      }
+      const data = await rbacService.updatePortalModuleConfigs(rawPortalType, parsed.data.modules);
+      sendSuccess(res, data);
+    } catch (err: unknown) {
+      handleControllerError(res, err, 'Failed to update portal module configurations');
+    }
+  },
 };

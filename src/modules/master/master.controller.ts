@@ -3,6 +3,7 @@
 import type { Request, Response } from 'express';
 import { z } from 'zod';
 import { pool } from '@/db/pool.js';
+import { extractRequestOrigin } from '@/utils/portalUrl.js';
 import { masterService } from './master.service.js';
 import { env } from '@/config/env.js';
 
@@ -495,10 +496,16 @@ export const MasterController = {
   },
 
   async forgotPassword(req: Request, res: Response) {
-    const schema = z.object({ email: z.string().email() });
+    const schema = z.object({
+      email: z.string().email(),
+      portalBaseUrl: z.string().url().optional(),
+    });
     try {
-      const { email } = schema.parse(req.body);
-      await masterService.generatePasswordResetToken(email);
+      const { email, portalBaseUrl } = schema.parse(req.body);
+      await masterService.generatePasswordResetToken(email, {
+        requestOrigin: extractRequestOrigin(req),
+        portalBaseUrl,
+      });
       res.json({ message: 'If the email exists, a reset link has been sent.' });
     } catch (err: any) {
       if (err.message === 'User not found or inactive') {

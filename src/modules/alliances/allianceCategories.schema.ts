@@ -1,10 +1,17 @@
 import { z } from 'zod';
 
-export const createAllianceCategorySchema = z.object({
-  name: z.string().trim().min(1, 'Category Name is required').max(150),
-  description: z.string().trim().optional().nullable(),
-  status: z.union([z.literal('ACTIVE'), z.literal('INACTIVE'), z.string()]).default('ACTIVE'),
-}).passthrough();
+import { descriptionText, statusSchema, taxonomyName } from './alliance.validation.js';
 
-export const updateAllianceCategorySchema = createAllianceCategorySchema.partial();
+const baseCategorySchema = z
+  .object({
+    name: taxonomyName('Category Name'),
+    description: descriptionText(500),
+    status: statusSchema.optional(),
+  })
+  .passthrough();
 
+export const createAllianceCategorySchema = baseCategorySchema.extend({
+  status: statusSchema.default('ACTIVE'),
+});
+
+export const updateAllianceCategorySchema = baseCategorySchema.partial();

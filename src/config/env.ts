@@ -58,6 +58,20 @@ const envSchema = z.object({
      allowed", which is the correct default for an API whose only clients are
      native apps. */
   CORS_ORIGINS: z.string().default(''),
+  CLIENT_PORTAL_BASE_URL: z
+    .string()
+    .trim()
+    .url()
+    .optional()
+    .or(z.literal(''))
+    .transform(v => v || undefined),
+  CLIENT_APP_URL: z
+    .string()
+    .trim()
+    .url()
+    .optional()
+    .or(z.literal(''))
+    .transform(v => v || undefined),
 
   TRUST_PROXY_HOPS: z.coerce.number().int().min(0).max(10).default(0),
 

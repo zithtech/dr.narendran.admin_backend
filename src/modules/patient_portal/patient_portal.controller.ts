@@ -113,4 +113,32 @@ export const patientPortalController = {
     const prescription = await patientPortalService.getMyPrescriptionById(user.id, prescriptionId);
     res.json({ status: 'success', data: prescription });
   },
+
+  async getMyMedicalRecords(req: Request, res: Response): Promise<void> {
+    const user = assertPatientUser(req);
+    const data = await patientPortalService.getMyMedicalRecords(user.id);
+    res.json({ status: 'success', data });
+  },
+
+  async getMyMedicalRecordFile(req: Request, res: Response): Promise<void> {
+    const user = assertPatientUser(req);
+    const recordId = String(req.params['id'] ?? '');
+    const docData = await patientPortalService.getMyMedicalRecordFile(user.id, recordId);
+    const isDownload = req.query['download'] === 'true' || req.query['download'] === '1';
+
+    res.setHeader('Content-Type', docData.mimeType || 'application/pdf');
+    res.setHeader(
+      'Content-Disposition',
+      `${isDownload ? 'attachment' : 'inline'}; filename="${encodeURIComponent(docData.fileName)}"`,
+    );
+    res.setHeader('Cache-Control', 'private, max-age=3600');
+
+    if (docData.buffer) {
+      res.send(docData.buffer);
+    } else if (docData.stream) {
+      docData.stream.pipe(res);
+    } else {
+      res.status(404).json({ error: 'File stream unavailable' });
+    }
+  },
 };

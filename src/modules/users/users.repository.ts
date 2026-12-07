@@ -1,14 +1,15 @@
 import { mapDatabaseError } from '@/db/errors.js';
 import { query, queryOne } from '@/db/query.js';
 
-import type {
-  CreateUserData,
-  ListUsersFilter,
-  UpdateUserData,
-  User,
-  UserAuthContext,
-  UserWithPassword,
-  UserRole,
+import {
+  MASTER_ADMIN_ROLE,
+  type CreateUserData,
+  type ListUsersFilter,
+  type UpdateUserData,
+  type User,
+  type UserAuthContext,
+  type UserWithPassword,
+  type UserRole,
 } from './users.types.js';
 
 /**
@@ -201,7 +202,28 @@ function toUserAuthContext(
 
 export async function findAuthContextById(
   id: string,
+  expectedRole?: string,
 ): Promise<UserAuthContext | null> {
+  if (expectedRole === MASTER_ADMIN_ROLE) {
+    try {
+      const fromMasterAdmin = await queryOne<{id: string; email: string; role: string}>(
+        `SELECT id, email, role
+         FROM master_admin_users
+         WHERE id = $1 AND status = 'ACTIVE'`,
+        [id],
+      );
+      if (fromMasterAdmin) {
+        return {
+          ...toUserAuthContext(fromMasterAdmin.id, fromMasterAdmin.email, fromMasterAdmin.role, 0),
+          isMasterAdmin: true,
+        };
+      }
+    } catch (_err) {
+      // ignore
+    }
+    return null;
+  }
+
   // 1. First try user_accounts (admin/main branch users)
   try {
     const fromAccounts = await queryOne<{id: string; email: string; role: string}>(
@@ -241,7 +263,10 @@ export async function findAuthContextById(
       [id],
     );
     if (fromMasterAdmin) {
-      return toUserAuthContext(fromMasterAdmin.id, fromMasterAdmin.email, fromMasterAdmin.role, 0);
+      return {
+        ...toUserAuthContext(fromMasterAdmin.id, fromMasterAdmin.email, fromMasterAdmin.role, 0),
+        isMasterAdmin: true,
+      };
     }
   } catch (_err) {
     // ignore

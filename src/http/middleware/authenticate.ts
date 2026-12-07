@@ -58,7 +58,10 @@ export const requireAuth: RequestHandler = (req, _res, next) => {
     try {
       const payload = verifyAccessToken(extractBearerToken(req));
 
-      const current = await usersRepository.findAuthContextById(payload.sub);
+      const current = await usersRepository.findAuthContextById(
+        payload.sub,
+        payload.role,
+      );
 
       /* Deleted (or never existed) - 401 so the app clears its stored token
          rather than retrying forever with a token for a dead account. */
@@ -77,6 +80,7 @@ export const requireAuth: RequestHandler = (req, _res, next) => {
         email: current.email,
         role: current.role,
         ...(current.rbacRole ? {rbacRole: current.rbacRole} : {}),
+        ...(current.isMasterAdmin ? {isMasterAdmin: true} : {}),
       };
       next();
     } catch (error) {
@@ -107,6 +111,28 @@ export function requireRole(...roles: readonly UserRole[]): RequestHandler {
     next();
   };
 }
+
+/**
+ * Requires an active platform master-admin account (`master_admin_users`).
+ * Regular tenant admins, doctors, and patients are rejected with 403.
+ */
+export const requireMasterAdmin: RequestHandler = (req, _res, next) => {
+  if (!req.user) {
+    next(new UnauthorizedError('Authentication required.'));
+    return;
+  }
+
+  const normalizedRbacRole = (req.user.rbacRole || '').trim().toLowerCase();
+  const isMasterAdmin =
+    req.user.isMasterAdmin === true || normalizedRbacRole === 'master-admin';
+
+  if (!isMasterAdmin) {
+    next(new ForbiddenError('Master admin privileges required.'));
+    return;
+  }
+
+  next();
+};
 
 /**
  * Allows the acting user to operate on their own record, or any of `roles`

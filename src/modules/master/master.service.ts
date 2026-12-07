@@ -3,7 +3,7 @@
 import {pool} from '@/db/pool.js';
 import {getTenantPool} from '@/db/tenant-pool.js';
 import {env} from '@/config/env.js';
-import {ConflictError} from '@/http/errors.js';
+import {BadRequestError, ConflictError, NotFoundError} from '@/http/errors.js';
 import pg from 'pg';
 import * as pgMigrate from 'node-pg-migrate';
 import crypto from 'crypto';
@@ -82,6 +82,33 @@ export async function ensureMasterTables(client?: any): Promise<void> {
   }
 }
 
+export const DATABASE_NAME_REGEX = /^[a-z_][a-z0-9_]{1,62}$/;
+const RESERVED_DATABASE_NAMES = new Set(['postgres', 'template0', 'template1']);
+
+function getPrimaryDatabaseName(): string | null {
+  try {
+    return new URL(env.DATABASE_URL_ACTIVE).pathname.replace(/^\//, '').trim().toLowerCase() || null;
+  } catch {
+    return null;
+  }
+}
+
+export function validateDatabaseName(databaseName: string): string {
+  const cleanDbName = typeof databaseName === 'string' ? databaseName.trim() : '';
+  if (!DATABASE_NAME_REGEX.test(cleanDbName)) {
+    throw new BadRequestError(
+      'Invalid database name. Must be 2-63 characters matching ^[a-z_][a-z0-9_]{1,62}$.',
+    );
+  }
+  const primaryDb = getPrimaryDatabaseName();
+  if (RESERVED_DATABASE_NAMES.has(cleanDbName) || (primaryDb && cleanDbName === primaryDb)) {
+    throw new BadRequestError(
+      `Database name "${cleanDbName}" is protected and cannot be modified or dropped.`,
+    );
+  }
+  return cleanDbName;
+}
+
 export class MasterService {
   /**
    * Creates a new tenant, provisions their database, and runs migrations.
@@ -91,7 +118,8 @@ export class MasterService {
     databaseName: string,
     status: 'ACTIVE' | 'INACTIVE',
   ) {
-    const cleanDbName = databaseName.trim().toLowerCase();
+    const cleanDbName = validateDatabaseName(databaseName);
+    const quotedDbName = pg.escapeIdentifier(cleanDbName);
     const cleanTenantName = tenantName.trim();
 
     // 1. Generate unique tenant code
@@ -144,7 +172,7 @@ export class MasterService {
       await client.query('COMMIT');
 
       console.log(`Creating PostgreSQL database: ${cleanDbName}`);
-      await client.query(`CREATE DATABASE "${cleanDbName}"`);
+      await client.query(`CREATE DATABASE ${quotedDbName}`);
     } catch (error: any) {
       try {
         await client.query('ROLLBACK');
@@ -219,7 +247,7 @@ export class MasterService {
                WHERE pg_stat_activity.datname = $1 AND pid <> pg_backend_pid()`,
               [cleanDbName],
             );
-            await cleanupClient.query(`DROP DATABASE IF EXISTS "${cleanDbName}"`);
+            await cleanupClient.query(`DROP DATABASE IF EXISTS ${quotedDbName}`);
             console.log(`Cleaned up failed tenant database ${cleanDbName}`);
           } finally {
             cleanupClient.release();
@@ -293,9 +321,10 @@ export class MasterService {
         [tenantId],
       );
       if (rows.length === 0) {
-        throw new Error('Tenant not found');
+        throw new NotFoundError('Tenant not found');
       }
-      databaseName = rows[0].database_name;
+      databaseName = validateDatabaseName(rows[0].database_name);
+      const quotedDbName = pg.escapeIdentifier(databaseName);
       tenantName = rows[0].tenant_name;
 
       console.log(
@@ -321,7 +350,7 @@ export class MasterService {
         [databaseName],
       );
 
-      await client.query(`DROP DATABASE IF EXISTS "${databaseName}"`);
+      await client.query(`DROP DATABASE IF EXISTS ${quotedDbName}`);
 
       console.log(`Tenant ${tenantName} deleted successfully`);
       return {success: true};

@@ -1,4 +1,5 @@
 import { pool } from "@/db/pool.js";
+import { UnauthorizedError } from "@/http/errors.js";
 import { logger } from "@/lib/logger.js";
 
 import { orderNotificationService } from "../orders/orderNotification.service.js";
@@ -113,6 +114,11 @@ export class PharmacyService {
   }
 
   async createOrder(input: CreatePharmacyOrderInput) {
+    const ownerLookupId = (input.user_id || input.patient_id || "").trim();
+    if (!ownerLookupId) {
+      throw new UnauthorizedError("Authenticated user is required to place an order.");
+    }
+
     const client = await pool.connect();
     try {
       await client.query("BEGIN");
@@ -128,7 +134,7 @@ export class PharmacyService {
            OR (user_id IS NOT NULL AND user_id::text = $1)
            OR (id::text = $1)
         LIMIT 1
-      `, [input.user_id || input.patient_id || '11fda1c4-27e4-42f7-a5d9-7c2f1b0617bc']);
+      `, [ownerLookupId]);
 
       if (patientRes.rows.length > 0) {
         const p = patientRes.rows[0];
@@ -243,6 +249,40 @@ export class PharmacyService {
     } finally {
       client.release();
     }
+  }
+
+  /**
+   * Verify whether a pharmacy order belongs to the authenticated user.
+   */
+  async isOrderOwnedByUser(
+    order: { user_id?: string | null; patient_id?: string | null },
+    userId: string,
+  ): Promise<boolean> {
+    const trimmedUserId = userId.trim();
+    if (!trimmedUserId) {
+      return false;
+    }
+
+    if (order.user_id && String(order.user_id) === trimmedUserId) {
+      return true;
+    }
+    if (order.patient_id && String(order.patient_id) === trimmedUserId) {
+      return true;
+    }
+    if (!order.patient_id) {
+      return false;
+    }
+
+    const { rows } = await pool.query(
+      `SELECT 1
+       FROM patients
+       WHERE id::text = $1
+         AND ((user_account_id IS NOT NULL AND user_account_id::text = $2)
+           OR (user_id IS NOT NULL AND user_id::text = $2))
+       LIMIT 1`,
+      [String(order.patient_id), trimmedUserId],
+    );
+    return rows.length > 0;
   }
 }
 

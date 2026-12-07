@@ -32,6 +32,7 @@ declare global {
         email: string;
         role: UserRole;
         rbacRole?: string | undefined;
+        isMasterAdmin?: boolean | undefined;
       };
     }
   }

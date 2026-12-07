@@ -1,51 +1,86 @@
- 
-import type { Request, Response } from "express";
+import type { NextFunction, Request, Response } from "express";
+
+import {
+  BadRequestError,
+  ForbiddenError,
+  NotFoundError,
+  UnauthorizedError,
+} from "@/http/errors.js";
+import { rbacService } from "@/modules/rbac/rbac.service.js";
 
 import { pharmacyService } from "./pharmacy.service.js";
 
+function getAuthenticatedUser(req: Request): NonNullable<Request["user"]> {
+  if (!req.user?.id) {
+    throw new UnauthorizedError("Authentication required.");
+  }
+  return req.user;
+}
+
 export const PharmacyController = {
-  async getMyPharmacyOrders(req: Request, res: Response) {
+  async getMyPharmacyOrders(req: Request, res: Response, next: NextFunction) {
     try {
-      const user_id = (req as any).user?.id ? String((req as any).user.id) : (typeof req.query["user_id"] === "string" ? req.query["user_id"] : undefined);
-      const patient_id = typeof req.query["patient_id"] === "string" ? req.query["patient_id"] : undefined;
+      const user = getAuthenticatedUser(req);
       const status = typeof req.query["status"] === "string" ? req.query["status"] : "all";
 
-      const orders = await pharmacyService.getMyPharmacyOrders({ user_id, patient_id, status });
+      const orders = await pharmacyService.getMyPharmacyOrders({
+        user_id: String(user.id),
+        status,
+      });
       res.json({ success: true, orders });
-    } catch (err: any) {
-      res.status(500).json({ error: "Failed to fetch pharmacy orders", details: err.message });
+    } catch (err) {
+      next(err);
     }
   },
 
-  async createOrder(req: Request, res: Response) {
+  async createOrder(req: Request, res: Response, next: NextFunction) {
     try {
-      const { prescription_id, items, delivery_address } = req.body;
+      const user = getAuthenticatedUser(req);
+      const { prescription_id, items, delivery_address } = req.body || {};
       if (!prescription_id || !Array.isArray(items) || items.length === 0) {
-        res.status(400).json({ error: "prescription_id and items array are required" });
-        return;
+        throw new BadRequestError("prescription_id and items array are required");
       }
-      const order = await pharmacyService.createOrder({ prescription_id, items, delivery_address });
+
+      const order = await pharmacyService.createOrder({
+        user_id: String(user.id),
+        prescription_id,
+        items,
+        delivery_address,
+      });
       res.status(201).json({ status: "success", data: order });
-    } catch (err: any) {
-      res.status(500).json({ error: "Failed to place pharmacy order", details: err.message });
+    } catch (err) {
+      next(err);
     }
   },
 
-  async getOrderById(req: Request, res: Response) {
+  async getOrderById(req: Request, res: Response, next: NextFunction) {
     try {
+      const user = getAuthenticatedUser(req);
       const id = String(req.params["id"] || "").trim();
       if (!id || id === "undefined" || id === "null") {
-        res.status(400).json({ error: "Invalid order ID" });
-        return;
+        throw new BadRequestError("Invalid order ID");
       }
+
       const order = await pharmacyService.getOrderById(id);
       if (!order) {
-        res.status(404).json({ error: "Pharmacy order not found" });
-        return;
+        throw new NotFoundError("Pharmacy order not found");
       }
+
+      const isOwner = await pharmacyService.isOrderOwnedByUser(order, String(user.id));
+      if (!isOwner) {
+        if (user.role === "patient") {
+          throw new ForbiddenError("You do not have permission to view this pharmacy order.");
+        }
+        const roleName = user.rbacRole || user.role;
+        const canReadOrders = await rbacService.hasPermission(roleName, "ORDERS", "read", ["PHARMACY"]);
+        if (!canReadOrders) {
+          throw new ForbiddenError("You do not have permission to view this pharmacy order.");
+        }
+      }
+
       res.json({ status: "success", data: order });
-    } catch (err: any) {
-      res.status(500).json({ error: "Failed to fetch pharmacy order", details: err.message });
+    } catch (err) {
+      next(err);
     }
   },
 };

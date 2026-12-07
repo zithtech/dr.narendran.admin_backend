@@ -2,7 +2,11 @@ import jwt from 'jsonwebtoken';
 
 import { env } from '@/config/env.js';
 import { UnauthorizedError } from '@/http/errors.js';
-import { USER_ROLES, type UserRole } from '@/modules/users/users.types.js';
+import {
+  MASTER_ADMIN_ROLE,
+  USER_ROLES,
+  type UserRole,
+} from '@/modules/users/users.types.js';
 
 /**
  * Access token signing and verification.
@@ -13,12 +17,15 @@ import { USER_ROLES, type UserRole } from '@/modules/users/users.types.js';
  */
 
 const ISSUER = 'drnarendran-api';
+const TOKEN_ROLES = [...USER_ROLES, MASTER_ADMIN_ROLE] as const;
+
+export type TokenRole = UserRole | typeof MASTER_ADMIN_ROLE;
 
 export interface AccessTokenPayload {
   /** User id. `sub` is the registered JWT claim for subject. */
   sub: string;
   email: string;
-  role: UserRole;
+  role: TokenRole;
   /**
    * The user's `token_version` at signing time. `requireAuth` compares this
    * against the current stored value and rejects the token if it has moved on,
@@ -95,7 +102,7 @@ export function verifyAccessToken(token: string): AccessTokenPayload {
   if (
     typeof payload.email !== 'string' ||
     typeof payload.role !== 'string' ||
-    !(USER_ROLES as readonly string[]).includes(payload.role) ||
+    !(TOKEN_ROLES as readonly string[]).includes(payload.role) ||
     typeof payload.tv !== 'number'
   ) {
     throw new UnauthorizedError('Invalid authentication token.');
@@ -104,7 +111,7 @@ export function verifyAccessToken(token: string): AccessTokenPayload {
   return {
     sub: payload.sub!,
     email: payload.email,
-    role: payload.role as UserRole,
+    role: payload.role as TokenRole,
     tokenVersion: payload.tv,
   };
 }

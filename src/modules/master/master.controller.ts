@@ -3,7 +3,8 @@
 import type { Request, Response } from 'express';
 import { z } from 'zod';
 import { pool } from '@/db/pool.js';
-import { masterService } from './master.service.js';
+import { MASTER_ADMIN_ROLE } from '@/modules/users/users.types.js';
+import { DATABASE_NAME_REGEX, masterService } from './master.service.js';
 import { env } from '@/config/env.js';
 
 const loginSchema = z.object({
@@ -12,8 +13,14 @@ const loginSchema = z.object({
 });
 
 const createTenantSchema = z.object({
-  tenantName: z.string().min(2),
-  databaseName: z.string().min(2),
+  tenantName: z.string().trim().min(2),
+  databaseName: z
+    .string()
+    .trim()
+    .regex(
+      DATABASE_NAME_REGEX,
+      'Database name must match ^[a-z_][a-z0-9_]{1,62}$',
+    ),
   status: z.enum(['ACTIVE', 'INACTIVE']).default('ACTIVE'),
 });
 
@@ -103,35 +110,6 @@ export const MasterController = {
           [email],
         );
 
-        // Fallback: if not found in master_admin_users, check user_accounts for admin users
-        if (rows.length === 0) {
-          const fallbackRes = await client.query(
-            `SELECT id, username as name, username as email, role, status, password_hash
-             FROM user_accounts
-             WHERE (LOWER(username) = LOWER($1) OR LOWER(username) = LOWER(REGEXP_REPLACE($1, '\\s+', '', 'g')))
-               AND LOWER(role) IN ('admin', 'super_admin', 'doctor')
-             LIMIT 1`,
-            [email],
-          );
-          if (fallbackRes.rows.length > 0) {
-            rows = fallbackRes.rows;
-          }
-        }
-
-        // Fallback: check admin_users
-        if (rows.length === 0) {
-          const adminUsersRes = await client.query(
-            `SELECT id, username as name, username as email, role, status, password_hash
-             FROM admin_users
-             WHERE LOWER(username) = LOWER($1)
-             LIMIT 1`,
-            [email],
-          );
-          if (adminUsersRes.rows.length > 0) {
-            rows = adminUsersRes.rows;
-          }
-        }
-
         if (rows.length === 0) {
           res.status(401).json({ error: 'Invalid credentials' });
           return;
@@ -160,12 +138,10 @@ export const MasterController = {
         }
 
         const { signAccessToken } = await import('@/modules/auth/tokens.js');
-        const rawRole = (user.role || '').toLowerCase();
-        const role = rawRole === 'super_admin' || rawRole === 'admin' ? 'admin' : rawRole;
         const token = signAccessToken({
           sub: String(user.id),
           email: user.email || 'master@drnarendran.com',
-          role: role as any,
+          role: MASTER_ADMIN_ROLE,
           tokenVersion: 0,
         });
 
@@ -280,8 +256,9 @@ export const MasterController = {
       await masterService.deleteTenant(id);
       res.json({ message: 'Tenant deleted successfully' });
     } catch (err: any) {
+      const statusCode = err?.statusCode || 500;
       res
-        .status(500)
+        .status(statusCode)
         .json({ error: 'Failed to delete tenant', details: err.message });
     }
   },

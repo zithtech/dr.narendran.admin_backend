@@ -1,5 +1,6 @@
 import { Router } from 'express';
 
+import { requireAuth } from '@/http/middleware/authenticate.js';
 import { allianceCategoriesRouter } from '@/modules/alliances/allianceCategories.routes.js';
 import { allianceDoctorsRouter } from '@/modules/alliances/allianceDoctors.routes.js';
 import { allianceSpecializationsRouter } from '@/modules/alliances/allianceSpecializations.routes.js';
@@ -111,15 +112,15 @@ apiRouter.use('/medical-records', medicalRecordsRouter);
 apiRouter.use('/upload', uploadRouter);
 
 // Fallback storage routes ensuring legacy storage URLs stream cleanly
-apiRouter.use('/medical-records/storage', (req, res) => {
+apiRouter.use('/medical-records/storage', requireAuth, (req, res, next) => {
   const rawKey = (req.url || '').replace(/^\//, '').split('?')[0] || '';
   req.query['key'] = decodeURIComponent(rawKey);
-  return proxyImage(req, res);
+  void proxyImage(req, res).catch(next);
 });
-apiRouter.use('/staff/storage', (req, res) => {
+apiRouter.use('/staff/storage', requireAuth, (req, res, next) => {
   const rawKey = (req.url || '').replace(/^\//, '').split('?')[0] || '';
   req.query['key'] = decodeURIComponent(rawKey);
-  return proxyImage(req, res);
+  void proxyImage(req, res).catch(next);
 });
 
 

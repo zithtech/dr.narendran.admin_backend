@@ -436,7 +436,7 @@ export class TenantAuthService {
     `);
   }
 
-  async requestPasswordReset(identifier: string, origin?: string): Promise<{ message: string }> {
+  async requestPasswordReset(identifier: string): Promise<{ message: string }> {
     const client = await pool.connect();
     try {
       await this.initResetTokensTable(client);
@@ -556,9 +556,8 @@ export class TenantAuthService {
           [email.toLowerCase(), token, matchedUser.id, matchedUser.table, expiresAt],
         );
 
-        // Build reset URL
-        const appOrigin = origin || env.CLIENT_APP_URL || 'http://localhost:5173';
-        const cleanOrigin = appOrigin.replace(/\/+$/, '');
+        // Build reset URL strictly from server-configured APP_URL (never request Origin/Referer)
+        const cleanOrigin = env.APP_URL.replace(/\/+$/, '');
         const resetUrl = `${cleanOrigin}/reset-password?token=${token}`;
 
         // Retrieve hospital branding settings (Hospital Name and Logo)

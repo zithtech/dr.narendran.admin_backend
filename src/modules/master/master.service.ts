@@ -781,7 +781,7 @@ export class MasterService {
         },
       });
 
-      const resetUrl = `http://localhost:5173/master/reset-password?token=${token}`;
+      const resetUrl = `${env.APP_URL}/master/reset-password?token=${token}`;
 
       const emailHtml = generatePasswordResetEmailHtml({
         name: user.name || user.email,
@@ -789,7 +789,7 @@ export class MasterService {
         expiresMinutes: 60,
         hospitalName: 'HMS Admin',
         hospitalSubtext: 'Healthcare Platform Administration',
-        logoUrl: `http://localhost:5173/assets/brand-logo.png`,
+        logoUrl: `${env.APP_URL}/assets/brand-logo.png`,
       });
       const emailText = generatePasswordResetEmailText({
         name: user.name || user.email,

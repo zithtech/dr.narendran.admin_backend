@@ -21,9 +21,7 @@ const booleanFromEnv = z
   .transform(value => value === 'true');
 
 const envSchema = z.object({
-  NODE_ENV: z
-    .enum(['development', 'test', 'production'])
-    .default('development'),
+  NODE_ENV: z.enum(['development', 'test', 'production']),
 
   PORT: z.coerce.number().int().positive().max(65_535).default(5000),
 
@@ -90,6 +88,21 @@ const envSchema = z.object({
      address the email links to; when empty, the requesting web origin is used
      if it is an allowed CORS origin. SUPPORT_EMAIL is shown as the help
      contact; when empty, the email points users to their administrator. */
+  APP_URL: z
+    .string()
+    .url('APP_URL must be a valid URL')
+    .refine(
+      (val) => {
+        try {
+          const proto = new URL(val).protocol;
+          return proto === 'http:' || proto === 'https:';
+        } catch {
+          return false;
+        }
+      },
+      { message: 'APP_URL must use http:// or https://' },
+    )
+    .default('http://localhost:5173'),
   HMS_PORTAL_URL: z.string().default(''),
   SUPPORT_EMAIL: z.string().default(''),
   /* Key that encrypts an account's initial password between account creation
@@ -159,6 +172,7 @@ function resolveDatabaseUrl(): string {
 
 export const env = Object.freeze({
   ...raw,
+  APP_URL: raw.APP_URL.replace(/\/+$/, ''),
   DATABASE_URL_ACTIVE: resolveDatabaseUrl(),
   IS_PRODUCTION: raw.NODE_ENV === 'production',
   IS_TEST: raw.NODE_ENV === 'test',

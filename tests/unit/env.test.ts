@@ -104,4 +104,25 @@ describe('env validation', () => {
     expect(env.RATE_LIMIT_MAX).toBe(500);
     expect(env.SKIP_RATE_LIMIT).toBe(true);
   });
+
+  it('requires NODE_ENV and rejects missing or invalid values', async () => {
+    await expect(loadEnvWith({NODE_ENV: ''})).rejects.toThrow(
+      /NODE_ENV|Invalid environment configuration/,
+    );
+    await expect(loadEnvWith({NODE_ENV: 'staging'})).rejects.toThrow(
+      /NODE_ENV|Invalid environment configuration/,
+    );
+  });
+
+  it('validates and normalizes APP_URL while rejecting non-http(s) URLs', async () => {
+    const {env} = await loadEnvWith({APP_URL: 'https://hms.example.com/'});
+    expect(env.APP_URL).toBe('https://hms.example.com');
+
+    await expect(loadEnvWith({APP_URL: 'not-a-url'})).rejects.toThrow(
+      /APP_URL/,
+    );
+    await expect(loadEnvWith({APP_URL: 'javascript:alert(1)'})).rejects.toThrow(
+      /APP_URL/,
+    );
+  });
 });

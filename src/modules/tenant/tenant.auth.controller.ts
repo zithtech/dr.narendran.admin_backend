@@ -215,8 +215,7 @@ export const TenantAuthController = {
         return;
       }
 
-      const origin = req.headers.origin || (req.headers.referer ? new URL(req.headers.referer).origin : undefined);
-      const result = await tenantAuthService.requestPasswordReset(email.trim(), origin);
+      const result = await tenantAuthService.requestPasswordReset(email.trim());
       res.json(result);
     } catch (err: any) {
       res.status(500).json({ error: err.message || 'Failed to process forgot password request.' });

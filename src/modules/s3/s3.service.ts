@@ -82,35 +82,68 @@ export class S3Service {
   }
 
   getLocalFilePath(key: string): string {
-    const cleanKey = key.replace(/^\/+/, '');
-    const directPath = path.join(this.localUploadsDir, cleanKey);
-    if (fs.existsSync(directPath)) return directPath;
-
-    // If key starts with uploads/, check without uploads/ prefix
-    if (cleanKey.startsWith('uploads/')) {
-      const strippedPath = path.join(this.localUploadsDir, cleanKey.replace(/^uploads\//, ''));
-      if (fs.existsSync(strippedPath)) return strippedPath;
+    if (!key || typeof key !== 'string' || key.includes('\0')) {
+      throw new Error('Invalid storage key');
+    }
+    if (/^[a-zA-Z]:/.test(key) || key.startsWith('\\\\')) {
+      throw new Error('Storage key resolves outside uploads directory');
     }
 
-    // Check with an extra uploads/ folder
-    const nestedPath = path.join(this.localUploadsDir, 'uploads', cleanKey);
-    if (fs.existsSync(nestedPath)) return nestedPath;
-
-    // Check relative to current working directory paths
-    const cwdCandidates = [
-      path.resolve(process.cwd(), 'uploads', cleanKey),
-      path.resolve(process.cwd(), 'dr.narendran.admin_backend', 'uploads', cleanKey),
-      path.resolve(process.cwd(), 'dr.narendran.adminbackend', 'uploads', cleanKey),
-    ];
-    for (const c of cwdCandidates) {
-      if (fs.existsSync(c)) return c;
+    const normalized = key.replace(/\\/g, '/').replace(/^\/+/, '');
+    const segments = normalized.split('/').filter(Boolean);
+    if (segments.length === 0 || segments.some((seg) => seg === '.' || seg === '..')) {
+      throw new Error('Storage key resolves outside uploads directory');
     }
 
-    return directPath;
+    const uploadsRoot = path.resolve(this.localUploadsDir);
+    const isWithinUploads = (targetPath: string): boolean => {
+      const resolved = path.resolve(targetPath);
+      const rel = path.relative(uploadsRoot, resolved);
+      if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) {
+        return false;
+      }
+      if (fs.existsSync(resolved)) {
+        try {
+          const realRoot = fs.realpathSync(uploadsRoot);
+          const realTarget = fs.realpathSync(resolved);
+          const realRel = path.relative(realRoot, realTarget);
+          return Boolean(realRel && !realRel.startsWith('..') && !path.isAbsolute(realRel));
+        } catch {
+          return false;
+        }
+      }
+      return true;
+    };
+
+    const candidates: string[] = [path.resolve(uploadsRoot, normalized)];
+    if (normalized.startsWith('uploads/')) {
+      const withoutPrefix = normalized.replace(/^uploads\//, '');
+      if (withoutPrefix) {
+        candidates.push(path.resolve(uploadsRoot, withoutPrefix));
+      }
+    }
+    candidates.push(path.resolve(uploadsRoot, 'uploads', normalized));
+
+    for (const candidate of candidates) {
+      if (isWithinUploads(candidate) && fs.existsSync(candidate)) {
+        return candidate;
+      }
+    }
+
+    const defaultCandidate = candidates[0]!;
+    if (!isWithinUploads(defaultCandidate)) {
+      throw new Error('Storage key resolves outside uploads directory');
+    }
+    return defaultCandidate;
   }
 
   hasLocalFile(key: string): boolean {
-    return fs.existsSync(this.getLocalFilePath(key));
+    try {
+      const localPath = this.getLocalFilePath(key);
+      return fs.existsSync(localPath) && fs.statSync(localPath).isFile();
+    } catch {
+      return false;
+    }
   }
 
   /**

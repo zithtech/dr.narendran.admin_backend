@@ -34,11 +34,18 @@ function toDateKey(dateVal: string | Date | null | undefined): string {
   return str.split('T')[0] ?? '';
 }
 
-function calculateAge(dobStr: string | null | undefined): number | null {
+/**
+ * Completed years of age today for a date of birth; null when it is missing,
+ * invalid or in the future. A date-only value (YYYY-MM-DD, how DATE columns
+ * are read) is taken as a calendar date so the result does not shift with the
+ * server's time zone, and impossible dates such as 2026-02-31 are rejected.
+ */
+export function calculateAge(dobStr: string | null | undefined, today = new Date()): number | null {
   if (!dobStr) return null;
-  const dob = new Date(dobStr);
+  const parts = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(dobStr).trim());
+  const dob = parts ? new Date(Number(parts[1]), Number(parts[2]) - 1, Number(parts[3])) : new Date(dobStr);
   if (isNaN(dob.getTime())) return null;
-  const today = new Date();
+  if (parts && (dob.getMonth() !== Number(parts[2]) - 1 || dob.getDate() !== Number(parts[3]))) return null;
   let age = today.getFullYear() - dob.getFullYear();
   const m = today.getMonth() - dob.getMonth();
   if (m < 0 || (m === 0 && today.getDate() < dob.getDate())) {

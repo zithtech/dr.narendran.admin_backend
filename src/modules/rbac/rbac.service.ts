@@ -231,16 +231,13 @@ function normalizePermissionRow(
 ): PermissionInput & { role_name?: string } {
   const canManage = Boolean(p.can_manage);
   const canReadRaw = Boolean(p.can_read || canManage);
-  // `can_write` is a derived summary flag (create OR update). It may only stand in for the
-  // granular create/update flags on legacy rows that never recorded them: the columns are
-  // absent (null/undefined) or still hold their migration default (both false) while
-  // can_write is true. Once either granular flag is set, create and update are independent;
-  // otherwise a Create-only grant (which also sets can_write) silently granted Update, and
-  // with Read + Delete that then resolved to full Manage.
+  // `can_write` is derived on save (create OR update), so it must not grant
+  // both back. It only stands for "create and update" on legacy rows saved
+  // before the separate create/update flags existed (neither flag set).
   const hasGranularWrite = Boolean(p.can_create) || Boolean(p.can_update);
-  const isLegacyWriteRow = Boolean(p.can_write) && !hasGranularWrite;
-  const canCreate = Boolean(canManage || isLegacyWriteRow || p.can_create);
-  const canUpdate = Boolean(canManage || isLegacyWriteRow || p.can_update);
+  const canWriteLegacy = Boolean(p.can_write) && !hasGranularWrite;
+  const canCreate = Boolean(canManage || canWriteLegacy || p.can_create);
+  const canUpdate = Boolean(canManage || canWriteLegacy || p.can_update);
   const canDelete = Boolean(canManage || p.can_delete);
   const canManageResolved = Boolean(canManage || (canReadRaw && canCreate && canUpdate && canDelete));
   const canWrite = Boolean(canManageResolved || canCreate || canUpdate);
@@ -264,12 +261,14 @@ function satisfiesPermissionAction(perm: PermissionInput, action: RbacAction): b
   switch (action) {
     case 'read':
       return Boolean(norm.can_read);
+    // can_write is derived from these two, so it is not consulted here:
+    // Create must not imply Update, nor the reverse.
     // Create and update are independent: can_write (create OR update) never substitutes
     // for either, so a Create-only role cannot edit, and an Update-only role cannot create.
     case 'create':
-      return Boolean(norm.can_create);
+      return Boolean(norm.can_create || norm.can_manage);
     case 'update':
-      return Boolean(norm.can_update);
+      return Boolean(norm.can_update || norm.can_manage);
     case 'delete':
       return Boolean(norm.can_delete);
     case 'manage':

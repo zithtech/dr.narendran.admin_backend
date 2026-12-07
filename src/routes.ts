@@ -35,6 +35,8 @@ import { prescriptionTemplatesRouter } from '@/modules/prescription_templates/pr
 import { prescriptionsRouter } from '@/modules/prescriptions/prescriptions.routes.js';
 import { profileRouter } from '@/modules/profile/profile.routes.js';
 import { proxyImage } from '@/modules/proxy/proxy.controller.js';
+import { requireAuth } from '@/http/middleware/authenticate.js';
+import { requirePermission } from '@/http/middleware/rbac.middleware.js';
 import { proxyRouter } from '@/modules/proxy/proxy.routes.js';
 import { rbacRouter } from '@/modules/rbac/rbac.routes.js';
 import { referralsRouter } from '@/modules/referrals/referrals.routes.js';
@@ -112,7 +114,8 @@ apiRouter.use('/medical-records', medicalRecordsRouter);
 apiRouter.use('/upload', uploadRouter);
 
 // Fallback storage routes ensuring legacy storage URLs stream cleanly
-apiRouter.use('/medical-records/storage', (req, res) => {
+// Medical documents: the same login + Medical Records read permission as /:id/file.
+apiRouter.use('/medical-records/storage', requireAuth, requirePermission('MEDICAL_RECORDS', 'read', ['PATIENTS']), (req, res) => {
   const rawKey = (req.url || '').replace(/^\//, '').split('?')[0] || '';
   req.query['key'] = decodeURIComponent(rawKey);
   return proxyImage(req, res);

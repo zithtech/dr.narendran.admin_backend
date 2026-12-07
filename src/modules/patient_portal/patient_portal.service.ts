@@ -5,6 +5,8 @@ import * as appointmentsRepo from '@/modules/appointments/appointments.repositor
 import * as appointmentsService from '@/modules/appointments/appointments.service.js';
 import type { Appointment, AppointmentSlot, DateSlotSummary } from '@/modules/appointments/appointments.types.js';
 import { doctorsService, type FormattedDoctorInfo } from '@/modules/doctors/doctors.service.js';
+import { medicalRecordsService } from '@/modules/medical_records/medicalRecords.service.js';
+import type { MedicalRecord, PrescribedPendingTest } from '@/modules/medical_records/medicalRecords.types.js';
 import {
   type FormattedPrescription,
   prescriptionsService,
@@ -663,6 +665,55 @@ export const patientPortalService = {
     }
 
     return prescription;
+  },
+
+  async getMyMedicalRecords(patientUserId: string): Promise<{
+    records: MedicalRecord[];
+    pendingPrescribedTests: PrescribedPendingTest[];
+  }> {
+    const patientIds = await this.resolveAllPatientIdentityIds(patientUserId);
+    if (patientIds.length === 0) {
+      return { records: [], pendingPrescribedTests: [] };
+    }
+
+    const recordMap = new Map<string, MedicalRecord>();
+    const pendingMap = new Map<string, PrescribedPendingTest>();
+
+    for (const pid of patientIds) {
+      try {
+        const dossier = await medicalRecordsService.getPatientDossier(pid);
+        for (const rec of dossier.records) {
+          recordMap.set(rec.id, {
+            ...rec,
+            documentUrl: `/api/patient-portal/medical-records/${rec.id}/file`,
+          });
+        }
+        for (const pending of dossier.pendingPrescribedTests) {
+          pendingMap.set(pending.id, pending);
+        }
+      } catch (err) {
+        if (err instanceof NotFoundError) {
+          continue;
+        }
+        throw err;
+      }
+    }
+
+    return {
+      records: Array.from(recordMap.values()).sort(
+        (a, b) => new Date(b.reportDate || b.createdAt).getTime() - new Date(a.reportDate || a.createdAt).getTime(),
+      ),
+      pendingPrescribedTests: Array.from(pendingMap.values()),
+    };
+  },
+
+  async getMyMedicalRecordFile(patientUserId: string, recordId: string) {
+    const patientIds = await this.resolveAllPatientIdentityIds(patientUserId);
+    const record = await medicalRecordsService.getRecordById(recordId);
+    if (!patientIds.includes(String(record.patientId))) {
+      throw new NotFoundError('Medical record not found.');
+    }
+    return medicalRecordsService.getRecordStream(recordId);
   },
 };
 

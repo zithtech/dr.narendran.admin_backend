@@ -3,6 +3,7 @@
 import type { Request, Response } from 'express';
 import { z } from 'zod';
 import { tenantAuthService } from './tenant.auth.service.js';
+import { extractRequestOrigin } from '@/utils/portalUrl.js';
 import { signAccessToken } from '@/modules/auth/tokens.js';
 import { scheduleOnboardingEmail } from '@/modules/onboarding/onboardingEmail.service.js';
 import { settingsService } from '@/modules/settings/settings.service.js';
@@ -215,7 +216,7 @@ export const TenantAuthController = {
         return;
       }
 
-      const origin = req.headers.origin || (req.headers.referer ? new URL(req.headers.referer).origin : undefined);
+      const origin = extractRequestOrigin(req);
       const result = await tenantAuthService.requestPasswordReset(email.trim(), origin);
       res.json(result);
     } catch (err: any) {

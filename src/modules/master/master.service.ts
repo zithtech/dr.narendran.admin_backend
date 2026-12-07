@@ -11,6 +11,7 @@ import {
   generatePasswordResetEmailHtml,
   generatePasswordResetEmailText,
 } from '@/templates/passwordResetEmail.js';
+import { type PortalUrlContext, resolveAppBaseUrl } from '@/utils/portalUrl.js';
 
 let masterTablesEnsured = false;
 
@@ -745,7 +746,7 @@ export class MasterService {
     }
   }
 
-  async generatePasswordResetToken(email: string) {
+  async generatePasswordResetToken(email: string, urlContext?: PortalUrlContext) {
     const client = await pool.connect();
     try {
       const {rows} = await client.query(
@@ -781,7 +782,8 @@ export class MasterService {
         },
       });
 
-      const resetUrl = `http://localhost:5173/master/reset-password?token=${token}`;
+      const appBaseUrl = resolveAppBaseUrl(urlContext);
+      const resetUrl = `${appBaseUrl}/master/reset-password?token=${token}`;
 
       const emailHtml = generatePasswordResetEmailHtml({
         name: user.name || user.email,
@@ -789,7 +791,7 @@ export class MasterService {
         expiresMinutes: 60,
         hospitalName: 'HMS Admin',
         hospitalSubtext: 'Healthcare Platform Administration',
-        logoUrl: `http://localhost:5173/assets/brand-logo.png`,
+        logoUrl: `${appBaseUrl}/assets/brand-logo.png`,
       });
       const emailText = generatePasswordResetEmailText({
         name: user.name || user.email,

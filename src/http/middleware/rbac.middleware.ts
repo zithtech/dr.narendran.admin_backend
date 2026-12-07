@@ -70,7 +70,7 @@ async function resolveAuthenticatedUser(req: Request): Promise<NonNullable<Reque
         typeof decoded.id === 'string' &&
         typeof decoded.role === 'string'
       ) {
-        const current = await usersRepository.findAuthContextById(decoded.id);
+        const current = await usersRepository.findClientPortalAuthContextById(decoded.id);
         if (!current) {
           throw new UnauthorizedError('Your session is no longer valid.');
         }
@@ -78,7 +78,7 @@ async function resolveAuthenticatedUser(req: Request): Promise<NonNullable<Reque
           id: current.id,
           email: current.email,
           role: current.role,
-          rbacRole: current.rbacRole || decoded.role,
+          ...(current.rbacRole ? { rbacRole: current.rbacRole } : {}),
         };
         req.user = resolved;
         return resolved;

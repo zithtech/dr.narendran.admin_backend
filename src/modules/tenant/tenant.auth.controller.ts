@@ -154,6 +154,59 @@ export const TenantAuthController = {
     }
   },
 
+  async patientLogin(req: Request, res: Response) {
+    try {
+      const username = req.body.username || req.body.email || req.body.identifier || req.body.phone;
+      const password = req.body.password;
+
+      if (!username || typeof username !== 'string' || !username.trim()) {
+        res.status(400).json({ error: 'Username, email, or phone is required.' });
+        return;
+      }
+      if (!password || typeof password !== 'string') {
+        res.status(400).json({ error: 'Password is required.' });
+        return;
+      }
+
+      const user = await tenantAuthService.patientLogin(username.trim(), password);
+
+      const token = signAccessToken({
+        sub: String(user.id),
+        email: user.username || 'patient@drnarendran.com',
+        role: 'patient',
+        tokenVersion: 0,
+      });
+
+      let settings: any = null;
+      try {
+        settings = await settingsService.getSettings(String(user.id));
+      } catch (_e) {
+        // silent
+      }
+
+      res.json({
+        token,
+        role: user.role,
+        id: user.id,
+        username: user.username,
+        firstName: settings?.firstName || '',
+        lastName: settings?.lastName || '',
+        fullName: settings?.fullName || '',
+        logoUrl: settings?.logoUrl || '',
+      });
+    } catch (err: any) {
+      if (err.message && err.message.includes('Only Patient accounts')) {
+        res.status(403).json({ error: err.message });
+        return;
+      }
+      if (err.message === 'Invalid credentials' || err.message === 'Account is inactive') {
+        res.status(401).json({ error: err.message });
+        return;
+      }
+      res.status(400).json({ error: err.message || 'Invalid request data' });
+    }
+  },
+
   async forgotPassword(req: Request, res: Response) {
     try {
       const email = req.body.email || req.body.identifier || req.body.username || req.body.phone;

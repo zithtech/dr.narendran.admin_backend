@@ -146,6 +146,12 @@ export const AVAILABLE_MODULES: ModuleDefinition[] = [
     category: 'Network',
     description: 'Manage alliance partner doctors, external medical specialists, and clinic affiliations',
   },
+  {
+    slug: 'REFERRALS',
+    name: 'Referrals',
+    category: 'Network',
+    description: 'Manage referral partners, specialists, and the medical referral directory',
+  },
 
   // Administration & Security
   {
@@ -225,20 +231,19 @@ function normalizePermissionRow(
 ): PermissionInput & { role_name?: string } {
   const canManage = Boolean(p.can_manage);
   const canReadRaw = Boolean(p.can_read || canManage);
-  const canWriteLegacy = Boolean(p.can_write || canManage);
-  const canCreate = Boolean(
-    canManage ||
-      canWriteLegacy ||
-      (p.can_create !== undefined && p.can_create !== null ? p.can_create : false),
-  );
-  const canUpdate = Boolean(
-    canManage ||
-      canWriteLegacy ||
-      (p.can_update !== undefined && p.can_update !== null ? p.can_update : false),
-  );
+  // `can_write` is a derived summary flag (create OR update). It may only stand in for the
+  // granular create/update flags on legacy rows that never recorded them: the columns are
+  // absent (null/undefined) or still hold their migration default (both false) while
+  // can_write is true. Once either granular flag is set, create and update are independent;
+  // otherwise a Create-only grant (which also sets can_write) silently granted Update, and
+  // with Read + Delete that then resolved to full Manage.
+  const hasGranularWrite = Boolean(p.can_create) || Boolean(p.can_update);
+  const isLegacyWriteRow = Boolean(p.can_write) && !hasGranularWrite;
+  const canCreate = Boolean(canManage || isLegacyWriteRow || p.can_create);
+  const canUpdate = Boolean(canManage || isLegacyWriteRow || p.can_update);
   const canDelete = Boolean(canManage || p.can_delete);
   const canManageResolved = Boolean(canManage || (canReadRaw && canCreate && canUpdate && canDelete));
-  const canWrite = Boolean(canManageResolved || canCreate || canUpdate || canWriteLegacy);
+  const canWrite = Boolean(canManageResolved || canCreate || canUpdate);
   const canRead = Boolean(canManageResolved || canReadRaw);
 
   return {
@@ -259,10 +264,12 @@ function satisfiesPermissionAction(perm: PermissionInput, action: RbacAction): b
   switch (action) {
     case 'read':
       return Boolean(norm.can_read);
+    // Create and update are independent: can_write (create OR update) never substitutes
+    // for either, so a Create-only role cannot edit, and an Update-only role cannot create.
     case 'create':
-      return Boolean(norm.can_create || norm.can_write || norm.can_manage);
+      return Boolean(norm.can_create);
     case 'update':
-      return Boolean(norm.can_update || norm.can_write || norm.can_manage);
+      return Boolean(norm.can_update);
     case 'delete':
       return Boolean(norm.can_delete);
     case 'manage':
@@ -311,6 +318,18 @@ const DOCTOR_DEFAULT_PERMISSIONS: PermissionInput[] = [
   { module_slug: 'CHAT', can_read: true, can_create: true, can_update: true, can_write: true, can_delete: false, can_manage: false },
   { module_slug: 'SUPPORT', can_read: true, can_create: true, can_update: true, can_write: true, can_delete: false, can_manage: false },
   { module_slug: 'CHAT', can_read: true, can_create: true, can_update: true, can_write: true, can_delete: false, can_manage: false },
+];
+
+export const PATIENT_DEFAULT_PERMISSIONS: PermissionInput[] = [
+  { module_slug: 'DOCTORS', can_read: true, can_create: false, can_update: false, can_write: false, can_delete: false, can_manage: false },
+  { module_slug: 'AVAILABILITY', can_read: true, can_create: false, can_update: false, can_write: false, can_delete: false, can_manage: false },
+  { module_slug: 'LOCATIONS', can_read: true, can_create: false, can_update: false, can_write: false, can_delete: false, can_manage: false },
+  { module_slug: 'APPOINTMENTS', can_read: true, can_create: true, can_update: true, can_write: true, can_delete: false, can_manage: false },
+  { module_slug: 'PRESCRIPTIONS', can_read: true, can_create: false, can_update: false, can_write: false, can_delete: false, can_manage: false },
+  { module_slug: 'PATIENT_SUPPORT', can_read: true, can_create: true, can_update: true, can_write: true, can_delete: false, can_manage: false },
+  { module_slug: 'SUPPORT', can_read: true, can_create: true, can_update: true, can_write: true, can_delete: false, can_manage: false },
+  { module_slug: 'CHAT', can_read: true, can_create: true, can_update: true, can_write: true, can_delete: false, can_manage: false },
+  { module_slug: 'REVIEWS', can_read: true, can_create: true, can_update: true, can_write: true, can_delete: false, can_manage: false },
 ];
 
 async function upsertRolePermissions(
@@ -513,6 +532,18 @@ export const rbacService = {
           })),
         });
       }
+      if (!existingNames.has('PATIENT')) {
+        roleList.push({
+          name: 'PATIENT',
+          description: 'Patient portal access for browsing active doctors, viewing availability & slots, and booking appointments.',
+          is_system_role: false,
+          created_at: new Date(),
+          permissions: PATIENT_DEFAULT_PERMISSIONS.map((p) => ({
+            role_name: 'PATIENT',
+            ...p,
+          })),
+        });
+      }
 
       return roleList;
     } finally {
@@ -569,21 +600,10 @@ export const rbacService = {
           };
         }
         if (upper === 'PATIENT') {
-          const patientSlugs = ['PATIENTS', 'APPOINTMENTS', 'PRESCRIPTIONS', 'PATIENT_SUPPORT', 'SUPPORT', 'CHAT'];
-          const permissions = patientSlugs.map((slug) =>
-            normalizePermissionRow({
-              module_slug: slug,
-              can_read: true,
-              can_create: false,
-              can_update: false,
-              can_write: false,
-              can_delete: false,
-              can_manage: false,
-            })
-          );
+          const permissions = PATIENT_DEFAULT_PERMISSIONS.map((p) => normalizePermissionRow(p));
           return {
             name: 'PATIENT',
-            description: 'Patient',
+            description: 'Patient portal access for browsing active doctors, viewing availability & slots, and booking appointments.',
             is_system_role: false,
             permissions,
           };
@@ -651,6 +671,13 @@ export const rbacService = {
         return {
           ...roles[0],
           permissions: DOCTOR_DEFAULT_PERMISSIONS.map((p) => normalizePermissionRow(p)),
+        };
+      }
+
+      if (upper === 'PATIENT' || roles[0].name.toUpperCase().includes('PATIENT')) {
+        return {
+          ...roles[0],
+          permissions: PATIENT_DEFAULT_PERMISSIONS.map((p) => normalizePermissionRow(p)),
         };
       }
 

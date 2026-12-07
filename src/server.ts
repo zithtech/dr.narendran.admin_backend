@@ -1,18 +1,19 @@
 /* eslint-disable */
 // @ts-nocheck
-import type {Server} from 'node:http';
+import type { Server } from 'node:http';
 
-import {env} from '@/config/env.js';
-import {initializeFirebase} from '@/config/firebase.js';
-import {closePool, verifyDatabaseConnection} from '@/db/pool.js';
-import {buildApp} from '@/http/app.js';
-import {createShutdownHandler} from '@/http/shutdown.js';
-import {initSocket} from '@/socket/index.js';
-import {stopChatRelay} from '@/socket/chatRelay.js';
-import {followUpSchedulerService} from '@/modules/prescriptions/followUpScheduler.service.js';
-import {medicineDoseSchedulerService} from '@/modules/prescriptions/medicineDoseScheduler.service.js';
-import {appointmentReminderService} from '@/modules/appointments/appointmentReminder.service.js';
-import {medicineReminderService} from '@/modules/prescriptions/medicineReminder.service.js';
+import { env } from '@/config/env.js';
+import { initializeFirebase } from '@/config/firebase.js';
+import { closePool, verifyDatabaseConnection } from '@/db/pool.js';
+import { buildApp } from '@/http/app.js';
+import { createShutdownHandler } from '@/http/shutdown.js';
+import { initSocket } from '@/socket/index.js';
+import { stopChatRelay } from '@/socket/chatRelay.js';
+import { followUpSchedulerService } from '@/modules/prescriptions/followUpScheduler.service.js';
+import { medicineDoseSchedulerService } from '@/modules/prescriptions/medicineDoseScheduler.service.js';
+import { appointmentReminderService } from '@/modules/appointments/appointmentReminder.service.js';
+import { medicineReminderService } from '@/modules/prescriptions/medicineReminder.service.js';
+import { onboardingEmailWorker } from '@/modules/onboarding/onboardingEmail.jobs.js';
 
 const SHUTDOWN_GRACE_MS = 15_000;
 
@@ -43,13 +44,18 @@ if (env.ENABLE_SCHEDULERS) {
   console.log('[Admin Backend] Background schedulers are disabled (handled by main backend)');
 }
 
+/* Onboarding emails are sent only by this service (the main backend just records
+   first logins), so this worker runs regardless of ENABLE_SCHEDULERS. Its sends
+   use atomic claims, so several instances can run it without duplicate emails. */
+onboardingEmailWorker.start();
+
 server.keepAliveTimeout = 65_000;
 server.headersTimeout = 66_000;
 
 const shutdown = createShutdownHandler({
   closeServer: () =>
     new Promise<void>((resolve, reject) => {
-      void stopChatRelay();
+      onboardingEmailWorker.stop();
       if (env.ENABLE_SCHEDULERS) {
         appointmentReminderService.stopReminderWorker();
         medicineReminderService.stopWorker();

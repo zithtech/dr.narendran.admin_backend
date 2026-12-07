@@ -212,4 +212,148 @@ describe('RBAC Service & Middleware Permission Enforcement', () => {
       expect(nextDelete).toHaveBeenCalledWith(expect.any(ForbiddenError));
     });
   });
+
+  // BUG-0134 / BUG-0135: the Roles screen sends can_write = create || update, so a
+  // Create + Read + Delete grant arrives with can_write: true. That must not imply Update.
+  const createReadDelete = (module_slug: string) => ({
+    module_slug,
+    can_read: true,
+    can_write: true,
+    can_create: true,
+    can_update: false,
+    can_delete: true,
+    can_manage: false,
+  });
+
+  it.each(['LABS', 'LINKED_MEDICALS'])(
+    'persists a Create + Read + Delete grant on %s without Update or Manage',
+    async (slug) => {
+      const executedQueries: { sql: string; params: unknown[] | undefined }[] = [];
+      mockQuery.mockImplementation((sql: string, params?: unknown[]) => {
+        executedQueries.push({ sql, params });
+        if (sql.includes('SELECT name, is_system_role FROM rbac_roles')) {
+          return Promise.resolve({ rows: [{ name: 'Lab Staff', is_system_role: false }] });
+        }
+        return Promise.resolve({ rows: [] });
+      });
+      // updateRole re-reads the role at the end; only the persisted row matters here.
+      vi.spyOn(rbacService, 'getRoleByName').mockResolvedValue({
+        name: 'Lab Staff',
+        description: 'Network staff',
+        is_system_role: false,
+        permissions: [],
+      });
+
+      await rbacService.updateRole('Lab Staff', {
+        name: 'Lab Staff',
+        description: 'Network staff',
+        permissions: [createReadDelete(slug)],
+      });
+
+      const insert = executedQueries.find((q) => q.sql.includes('INSERT INTO rbac_role_permissions'));
+      // role, slug, read, write, delete, create, update, manage
+      expect(insert?.params).toEqual(['Lab Staff', slug, true, true, true, true, false, false]);
+    },
+  );
+
+  it.each(['LABS', 'LINKED_MEDICALS'])(
+    'hasPermission denies update on %s for a Create + Read + Delete role',
+    async (slug) => {
+      vi.spyOn(rbacService, 'getRoleByName').mockResolvedValue({
+        name: 'Lab Staff',
+        description: 'Network staff',
+        is_system_role: false,
+        permissions: [createReadDelete(slug)],
+      });
+
+      await expect(rbacService.hasPermission('Lab Staff', slug, 'read')).resolves.toBe(true);
+      await expect(rbacService.hasPermission('Lab Staff', slug, 'create')).resolves.toBe(true);
+      await expect(rbacService.hasPermission('Lab Staff', slug, 'delete')).resolves.toBe(true);
+      await expect(rbacService.hasPermission('Lab Staff', slug, 'update')).resolves.toBe(false);
+      await expect(rbacService.hasPermission('Lab Staff', slug, 'manage')).resolves.toBe(false);
+    },
+  );
+
+  it.each(['LABS', 'LINKED_MEDICALS'])(
+    'hasPermission allows update on %s when Edit is explicitly granted',
+    async (slug) => {
+      vi.spyOn(rbacService, 'getRoleByName').mockResolvedValue({
+        name: 'Lab Editor',
+        description: 'Network editor',
+        is_system_role: false,
+        permissions: [
+          {
+            module_slug: slug,
+            can_read: true,
+            can_write: true,
+            can_create: false,
+            can_update: true,
+            can_delete: false,
+            can_manage: false,
+          },
+        ],
+      });
+
+      await expect(rbacService.hasPermission('Lab Editor', slug, 'update')).resolves.toBe(true);
+      await expect(rbacService.hasPermission('Lab Editor', slug, 'create')).resolves.toBe(false);
+    },
+  );
+
+  it('getRoleByName reports can_update false for a saved Create + Read + Delete row', async () => {
+    mockQuery.mockImplementation((sql: string) => {
+      if (sql.includes('FROM rbac_roles')) {
+        return Promise.resolve({
+          rows: [{ name: 'Lab Staff', description: 'Network staff', is_system_role: false }],
+        });
+      }
+      if (sql.includes('FROM rbac_role_permissions')) {
+        return Promise.resolve({ rows: [createReadDelete('LABS'), createReadDelete('LINKED_MEDICALS')] });
+      }
+      return Promise.resolve({ rows: [] });
+    });
+
+    const role = await rbacService.getRoleByName('Lab Staff');
+    for (const slug of ['LABS', 'LINKED_MEDICALS']) {
+      const perm = (role.permissions as { module_slug: string }[]).find(
+        (p) => p.module_slug === slug,
+      );
+      expect(perm).toMatchObject({ can_create: true, can_update: false, can_manage: false });
+    }
+  });
+
+  it('still treats a legacy can_write-only row (no granular flags) as create + update', async () => {
+    vi.spyOn(rbacService, 'getRoleByName').mockResolvedValue({
+      name: 'Legacy',
+      description: 'Pre-granular role',
+      is_system_role: false,
+      permissions: [
+        { module_slug: 'LABS', can_read: true, can_write: true, can_create: false, can_update: false, can_delete: false },
+      ],
+    });
+
+    await expect(rbacService.hasPermission('Legacy', 'LABS', 'create')).resolves.toBe(true);
+    await expect(rbacService.hasPermission('Legacy', 'LABS', 'update')).resolves.toBe(true);
+  });
+
+  it('requirePermission rejects update requests for a Create + Read + Delete role', async () => {
+    vi.spyOn(rbacService, 'getRoleByName').mockResolvedValue({
+      name: 'Lab Staff',
+      description: 'Network staff',
+      is_system_role: false,
+      permissions: [createReadDelete('LABS'), createReadDelete('LINKED_MEDICALS')],
+    });
+    const req = {
+      headers: {},
+      query: {},
+      user: { id: 'staff-1', email: 'staff@clinic.com', role: 'staff', rbacRole: 'Lab Staff' },
+    } as unknown as Request;
+
+    for (const slug of ['LABS', 'LINKED_MEDICALS']) {
+      const next = vi.fn() as unknown as NextFunction;
+      await requirePermission(slug, 'update')(req, {} as Response, next);
+      await vi.waitFor(() => {
+        expect(next).toHaveBeenCalledWith(expect.any(ForbiddenError));
+      });
+    }
+  });
 });

@@ -113,7 +113,7 @@ export const PrescriptionsController = {
 
       const user = (req as any).user;
       if (user) {
-        const isAuthorized = await prescriptionsService.canAccessPrescription(user.id, user.role, prescription);
+        const isAuthorized = await prescriptionsService.canAccessPrescription(user.id, user.rbacRole || user.role, prescription);
         if (!isAuthorized) {
           throw new ForbiddenError("You do not have permission to view this prescription.");
         }
@@ -140,7 +140,7 @@ export const PrescriptionsController = {
 
       const user = (req as any).user;
       if (user) {
-        const isAuthorized = await prescriptionsService.canAccessPrescription(user.id, user.role, prescription);
+        const isAuthorized = await prescriptionsService.canAccessPrescription(user.id, user.rbacRole || user.role, prescription);
         if (!isAuthorized) {
           throw new ForbiddenError("You do not have permission to view this prescription.");
         }

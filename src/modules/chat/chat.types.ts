@@ -50,6 +50,29 @@ export interface CategorizedRecipients {
   others?: ChatRecipient[] | undefined;
 }
 
+/**
+ * One row of "My Patients" (doctor) or "My Doctors" (patient). `id` is the
+ * person's patients.id / doctors.id; `conversation_id` is the pair's
+ * conversation, or null when they have not chatted yet.
+ */
+export interface ChatContact {
+  id: string;
+  user_account_id: string | null;
+  role: 'PATIENT' | 'DOCTOR';
+  name: string;
+  patient_code: string | null;
+  specialization: string | null;
+  profile_image_url: string | null;
+  avatar_url: string | null;
+  conversation_id: string | null;
+  last_message: string | null;
+  last_message_type: string | null;
+  last_message_at: string | null;
+  unread_count: number;
+  is_online: boolean;
+  online_status: 'online' | 'offline';
+}
+
 export interface ChatConversation {
   id: string;
   conversation_id?: string | undefined;

@@ -1,14 +1,43 @@
 import { pool } from '@/db/pool.js';
 import { s3Service } from '@/modules/s3/s3.service.js';
+import { normalizeProfileImageReference } from './patientProfileImage.service.js';
+import { ConflictError, ValidationError } from '@/http/errors.js';
+import {
+  findPatientByPhoneNumber,
+  normalizePhoneNumber,
+  validatePatientAndEmergencyPhones,
+} from './phoneValidation.utils.js';
 
 async function signProfileUrl(url?: string | null): Promise<string | null> {
   if (!url || typeof url !== 'string' || !url.trim()) return null;
   const trimmed = url.trim();
+  if (trimmed === 'null' || trimmed === 'undefined') return null;
+
+  // 1. Unsigned or expired AWS S3 URLs
   if (trimmed.includes('amazonaws.com') && !trimmed.includes('X-Amz-Signature')) {
     try {
       const parts = trimmed.split('.amazonaws.com/');
       if (parts[1]) {
-        const key = parts[1].split('?')[0];
+        let key = parts[1].split('?')[0];
+        if (key) {
+          const bucket = s3Service.getBucketName();
+          if (bucket && key.startsWith(`${bucket}/`)) {
+            key = key.slice(bucket.length + 1);
+          }
+          return await s3Service.getReadUrl(decodeURIComponent(key), 86400);
+        }
+      }
+    } catch {
+      return trimmed;
+    }
+  }
+
+  // 2. Cloudflare R2 storage URLs
+  if (trimmed.includes('r2.cloudflarestorage.com') && !trimmed.includes('X-Amz-Signature')) {
+    try {
+      const parts = trimmed.split('.r2.cloudflarestorage.com/');
+      if (parts[1]) {
+        let key = parts[1].split('?')[0];
         if (key) {
           return await s3Service.getReadUrl(decodeURIComponent(key), 86400);
         }
@@ -17,9 +46,25 @@ async function signProfileUrl(url?: string | null): Promise<string | null> {
       return trimmed;
     }
   }
+
+  // 3. Stored as direct storage key (e.g. uploads/patient-profiles/... or avatars/...)
+  if (
+    trimmed.startsWith('uploads/') ||
+    trimmed.startsWith('patient-profiles/') ||
+    trimmed.startsWith('avatars/')
+  ) {
+    try {
+      return await s3Service.getReadUrl(trimmed, 86400);
+    } catch {
+      return `/api/proxy/image?key=${encodeURIComponent(trimmed)}`;
+    }
+  }
+
+  // 4. Google Drive / Google Share links
   if (trimmed.includes('share.google') || trimmed.includes('drive.google.com')) {
     return `/api/patients/proxy-image?url=${encodeURIComponent(trimmed)}`;
   }
+
   return trimmed;
 }
 
@@ -310,11 +355,49 @@ export class PatientsService {
     }
   }
 
+  async checkPhoneAvailability(phone: string, excludePatientId?: string | null) {
+    const normalized = normalizePhoneNumber(phone);
+    if (!normalized) {
+      return { isAvailable: true, exists: false };
+    }
+    const existing = await findPatientByPhoneNumber(pool, phone, excludePatientId);
+    if (existing) {
+      return {
+        isAvailable: false,
+        exists: true,
+        message: 'This mobile number is already registered. Please use a different mobile number.',
+        patient: {
+          id: existing.id,
+          name: existing.name,
+          patientCode: existing.patient_code,
+        },
+      };
+    }
+    return { isAvailable: true, exists: false };
+  }
+
   async createPatient(data: CreatePatientInput) {
+    validatePatientAndEmergencyPhones(data.phone, data.emergency_contacts);
+
     const client = await pool.connect();
     try {
       await ensurePatientColumns(client);
       await client.query('BEGIN');
+
+      if (data.phone) {
+        const normalizedPhone = normalizePhoneNumber(data.phone);
+        if (normalizedPhone) {
+          // Transactional advisory lock to prevent race conditions during concurrent submissions
+          await client.query('SELECT pg_advisory_xact_lock(hashtext($1))', ['patient_phone_' + normalizedPhone]);
+
+          const existing = await findPatientByPhoneNumber(client, data.phone);
+          if (existing) {
+            throw new ConflictError(
+              'This mobile number is already registered. Please use a different mobile number.',
+            );
+          }
+        }
+      }
 
       let targetHospitalId = data.hospital_id;
       if (!targetHospitalId) {
@@ -426,18 +509,19 @@ export class PatientsService {
           data.blood_group || null,
           data.marital_status || null,
           data.emergency_contacts ? JSON.stringify(data.emergency_contacts) : null,
-          data.profile_image_url || null,
+          normalizeProfileImageReference(data.profile_image_url),
           data.is_active !== undefined ? data.is_active : true,
           data.blood_pressure || null,
           data.blood_sugar || null,
           data.body_temperature || null,
           data.custom_vitals ? JSON.stringify(data.custom_vitals) : '[]',
+          // $28 patient_id, $29 patient_code: same order as the column list above.
+          generatedCode,
+          generatedCode,
           data.referred_by || null,
           data.referral_id || null,
           data.referral_doctor_id || null,
           data.alliance_doctor_id || (data.referred_by === 'ALLIANCE' ? data.referral_doctor_id : null) || null,
-          generatedCode,
-          generatedCode,
         ],
       );
 
@@ -466,9 +550,23 @@ export class PatientsService {
   }
 
   async updatePatient(data: UpdatePatientInput) {
+    validatePatientAndEmergencyPhones(data.phone, data.emergency_contacts);
+
     const client = await pool.connect();
     try {
       await ensurePatientColumns(client);
+
+      if (data.phone) {
+        const normalizedPhone = normalizePhoneNumber(data.phone);
+        if (normalizedPhone) {
+          const existing = await findPatientByPhoneNumber(client, data.phone, data.id);
+          if (existing) {
+            throw new ConflictError(
+              'This mobile number is already registered. Please use a different mobile number.',
+            );
+          }
+        }
+      }
       const address =
         data.address !== undefined
           ? data.address
@@ -522,7 +620,7 @@ export class PatientsService {
           data.blood_group || null,
           data.marital_status || null,
           data.emergency_contacts ? JSON.stringify(data.emergency_contacts) : null,
-          data.profile_image_url || null,
+          normalizeProfileImageReference(data.profile_image_url),
           data.is_active !== undefined ? data.is_active : true,
           data.blood_pressure || null,
           data.blood_sugar || null,
@@ -551,6 +649,9 @@ export class PatientsService {
   async deletePatient(id: string) {
     const client = await pool.connect();
     try {
+      // Previous visits are stored on the patient row (patients.previous_visits)
+      // and patient_medical_documents references patients with ON DELETE
+      // CASCADE, so one statement removes the patient, its visits and documents.
       const { rowCount } = await client.query(
         'DELETE FROM patients WHERE id = $1',
         [id],

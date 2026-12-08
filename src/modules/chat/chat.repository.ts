@@ -1,4 +1,7 @@
+import type { PoolClient } from 'pg';
+
 import { pool } from '@/db/pool.js';
+import { logger } from '@/lib/logger.js';
 
 import type {
   ChatConversation,
@@ -8,12 +11,34 @@ import type {
 } from './chat.types.js';
 
 let tablesInitialized = false;
+/** The initialization in progress, shared by concurrent first callers. */
+let tablesInitializing: Promise<void> | null = null;
 
+/**
+ * Creates the chat tables if needed. Every query on them must await this
+ * first. Rejects when the tables could not be created and do not exist.
+ */
 export async function ensureChatTables(): Promise<void> {
   if (tablesInitialized) return;
+  tablesInitializing ??= initializeChatTables().finally(() => {
+    tablesInitializing = null;
+  });
+  return tablesInitializing;
+}
+
+async function chatTablesExist(client: PoolClient): Promise<boolean> {
+  const { rows } = await client.query<{ ready: boolean }>(
+    `SELECT to_regclass('chat_conversations') IS NOT NULL
+        AND to_regclass('chat_messages') IS NOT NULL AS ready`,
+  );
+  return rows[0]?.ready === true;
+}
+
+async function initializeChatTables(): Promise<void> {
   const client = await pool.connect();
   try {
-    await client.query(`
+    try {
+      await client.query(`
       CREATE TABLE IF NOT EXISTS chat_conversations (
         id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
         patient_id UUID NOT NULL,
@@ -59,9 +84,14 @@ export async function ensureChatTables(): Promise<void> {
 
       CREATE INDEX IF NOT EXISTS idx_chat_messages_reply_to_id ON chat_messages(reply_to_message_id);
     `);
+    } catch (err) {
+      // The DDL can fail although the tables are there (a database role
+      // without CREATE/ALTER rights, or another process creating them at the
+      // same moment). Carry on only if they really exist.
+      if (!(await chatTablesExist(client))) throw err;
+      logger.warn({ err }, '[Chat] Table initialization failed; using the existing chat tables');
+    }
     tablesInitialized = true;
-  } catch {
-    // Ignore error if tables already exist
   } finally {
     client.release();
   }
@@ -84,6 +114,8 @@ export async function findConversationById(
               COALESCE(p.profile_image_url, pp.profile_image_url, '') as patient_avatar,
               COALESCE(d.name, dp.full_name, au_d.username, mau_d.name, u_d.username, 'Doctor') as doctor_name,
               COALESCE(d.specialization, dp.specialty, au_d.role, mau_d.role, 'General Medicine') as specialization,
+              COALESCE(au_p.role, mau_p.role, 'PATIENT') as patient_role,
+              COALESCE(au_d.role, mau_d.role, 'DOCTOR') as doctor_role,
               COALESCE(d.profile_image_url, dp.profile_image_url, '') as doctor_profile_image,
               COALESCE(d.profile_image_url, dp.profile_image_url, '') as doctor_avatar
        FROM chat_conversations c
@@ -156,6 +188,9 @@ export async function findConversationByParticipants(
            ))
          )
        )
+       -- Same choice as chatContacts and the app backend: the conversation
+       -- with the latest message, so every app reuses the same one.
+       ORDER BY c.last_message_at DESC NULLS LAST, c.created_at ASC, c.id ASC
        LIMIT 1`,
       [idsA, idsB],
     );
@@ -1010,6 +1045,8 @@ export async function getAllConversationsForUser(
               -- Doctor side details
               COALESCE(d.name, dp.full_name, au_d.username, mau_d.name, u_d.username, 'Doctor') as doctor_name,
               COALESCE(d.specialization, dp.specialty, au_d.role, mau_d.role, 'General Medicine') as specialization,
+              COALESCE(au_p.role, mau_p.role, 'PATIENT') as patient_role,
+              COALESCE(au_d.role, mau_d.role, 'DOCTOR') as doctor_role,
               COALESCE(d.profile_image_url, dp.profile_image_url, '') as doctor_avatar,
               COALESCE(d.profile_image_url, dp.profile_image_url, '') as doctor_profile_image,
               COALESCE(d.profile_image_url, dp.profile_image_url, '') as profile_image_url,

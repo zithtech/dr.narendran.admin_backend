@@ -4,6 +4,12 @@ import { UnauthorizedError, ValidationError } from '@/http/errors.js';
 
 import { chatService } from './chat.service.js';
 
+/** The `search` (or `q`) query parameter, if it is a single string. */
+function searchParam(req: Request): string | undefined {
+  const value = req.query['search'] ?? req.query['q'];
+  return typeof value === 'string' ? value : undefined;
+}
+
 export class ChatController {
   async getDoctors(req: Request, res: Response, next: NextFunction) {
     try {
@@ -85,6 +91,26 @@ export class ChatController {
         success: true,
         data: recipients,
       });
+    } catch (error) {
+      next(error);
+    }
+  }
+
+  /** GET /chat/my-patients?search= : the calling doctor's patients. */
+  async getMyPatients(req: Request, res: Response, next: NextFunction) {
+    try {
+      const data = await chatService.getMyPatients(req.user!.id, req.user!.role, searchParam(req));
+      res.status(200).json({ success: true, data });
+    } catch (error) {
+      next(error);
+    }
+  }
+
+  /** GET /chat/my-doctors?search= : the calling patient's doctors. */
+  async getMyDoctors(req: Request, res: Response, next: NextFunction) {
+    try {
+      const data = await chatService.getMyDoctors(req.user!.id, req.user!.role, searchParam(req));
+      res.status(200).json({ success: true, data });
     } catch (error) {
       next(error);
     }

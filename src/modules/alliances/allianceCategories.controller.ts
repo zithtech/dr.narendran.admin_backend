@@ -75,6 +75,13 @@ export const AllianceCategoriesController = {
       }
 
       const parsed = updateAllianceCategorySchema.parse(req.body);
+      if (parsed.name !== undefined) {
+        const sameName = await allianceCategoriesRepository.getByName(parsed.name);
+        if (sameName && sameName.id !== id) {
+          res.status(409).json({ error: `Category "${parsed.name}" already exists` });
+          return;
+        }
+      }
       const updated = await allianceCategoriesRepository.update(id, parsed as any);
       if (!updated) {
         res.status(404).json({ error: 'Alliance category not found' });

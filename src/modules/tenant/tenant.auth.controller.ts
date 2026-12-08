@@ -3,7 +3,9 @@
 import type { Request, Response } from 'express';
 import { z } from 'zod';
 import { tenantAuthService } from './tenant.auth.service.js';
+import { extractRequestOrigin } from '@/utils/portalUrl.js';
 import { signAccessToken } from '@/modules/auth/tokens.js';
+import { scheduleOnboardingEmail } from '@/modules/onboarding/onboardingEmail.service.js';
 import { settingsService } from '@/modules/settings/settings.service.js';
 import type { UserRole } from '@/modules/users/users.types.js';
 
@@ -132,12 +134,73 @@ export const TenantAuthController = {
         fullName: settings?.fullName || '',
         logoUrl: settings?.logoUrl || '',
       });
+
+      // First-login welcome email: async, once per account, never affects login.
+      scheduleOnboardingEmail({
+        userId: String(user.id),
+        role: user.role,
+        loginIdentifier: user.username,
+        origin: req.get('origin'),
+      });
     } catch (err: any) {
       if (
         err.message === 'Invalid credentials' ||
         err.message === 'Account is inactive' ||
         (err.message && err.message.includes('Client portal accounts'))
       ) {
+        res.status(401).json({ error: err.message });
+        return;
+      }
+      res.status(400).json({ error: err.message || 'Invalid request data' });
+    }
+  },
+
+  async patientLogin(req: Request, res: Response) {
+    try {
+      const username = req.body.username || req.body.email || req.body.identifier || req.body.phone;
+      const password = req.body.password;
+
+      if (!username || typeof username !== 'string' || !username.trim()) {
+        res.status(400).json({ error: 'Username, email, or phone is required.' });
+        return;
+      }
+      if (!password || typeof password !== 'string') {
+        res.status(400).json({ error: 'Password is required.' });
+        return;
+      }
+
+      const user = await tenantAuthService.patientLogin(username.trim(), password);
+
+      const token = signAccessToken({
+        sub: String(user.id),
+        email: user.username || 'patient@drnarendran.com',
+        role: 'patient',
+        tokenVersion: 0,
+      });
+
+      let settings: any = null;
+      try {
+        settings = await settingsService.getSettings(String(user.id));
+      } catch (_e) {
+        // silent
+      }
+
+      res.json({
+        token,
+        role: user.role,
+        id: user.id,
+        username: user.username,
+        firstName: settings?.firstName || '',
+        lastName: settings?.lastName || '',
+        fullName: settings?.fullName || '',
+        logoUrl: settings?.logoUrl || '',
+      });
+    } catch (err: any) {
+      if (err.message && err.message.includes('Only Patient accounts')) {
+        res.status(403).json({ error: err.message });
+        return;
+      }
+      if (err.message === 'Invalid credentials' || err.message === 'Account is inactive') {
         res.status(401).json({ error: err.message });
         return;
       }
@@ -153,7 +216,7 @@ export const TenantAuthController = {
         return;
       }
 
-      const origin = req.headers.origin || (req.headers.referer ? new URL(req.headers.referer).origin : undefined);
+      const origin = extractRequestOrigin(req);
       const result = await tenantAuthService.requestPasswordReset(email.trim(), origin);
       res.json(result);
     } catch (err: any) {

@@ -1,5 +1,6 @@
 import { pool } from '@/db/pool.js';
-import { NotFoundError } from '@/http/errors.js';
+import type { Pool, PoolClient } from 'pg';
+import { NotFoundError, ValidationError } from '@/http/errors.js';
 
 export interface PermissionInput {
   module_slug: string;
@@ -47,6 +48,12 @@ export const AVAILABLE_MODULES: ModuleDefinition[] = [
     description: 'Manage doctor profiles, specializations, qualifications, and credentials',
   },
   {
+    slug: 'MEDICAL_RECORDS',
+    name: 'Medical Records',
+    category: 'Clinical & Consultations',
+    description: 'View lab reports and medical documents linked to prescriptions',
+  },
+  {
     slug: 'AVAILABILITY',
     name: 'Availability & Slots',
     category: 'Clinical & Consultations',
@@ -63,6 +70,12 @@ export const AVAILABLE_MODULES: ModuleDefinition[] = [
     name: "Today's Schedule",
     category: 'Clinical & Consultations',
     description: 'Live daily queue, token callouts, and doctor consultation tracking',
+  },
+  {
+    slug: 'DOCTOR_ATTENDANCE',
+    name: 'Doctor Attendance',
+    category: 'Clinical & Consultations',
+    description: 'Doctor personal shift, check-in/out and duty history',
   },
   {
     slug: 'PATIENTS',
@@ -146,6 +159,12 @@ export const AVAILABLE_MODULES: ModuleDefinition[] = [
     category: 'Network',
     description: 'Manage alliance partner doctors, external medical specialists, and clinic affiliations',
   },
+  {
+    slug: 'REFERRALS',
+    name: 'Referrals',
+    category: 'Network',
+    description: 'Manage referral partners, specialists, and the medical referral directory',
+  },
 
   // Administration & Security
   {
@@ -178,6 +197,12 @@ export const AVAILABLE_MODULES: ModuleDefinition[] = [
     category: 'Administration & Security',
     description: 'Configure dynamic user roles and module-level read, write, and delete permissions',
   },
+  {
+    slug: 'SETTINGS',
+    name: 'System Settings',
+    category: 'Administration & Security',
+    description: 'Manage clinic branding, consultation settings, and system configuration',
+  },
 
   // Support & Reviews
   {
@@ -197,12 +222,6 @@ export const AVAILABLE_MODULES: ModuleDefinition[] = [
     name: 'Doctor Support',
     category: 'Support & Reviews',
     description: 'Manage doctor inquiries, clinical support tickets, and communication',
-  },
-  {
-    slug: 'CHAT',
-    name: 'Chat',
-    category: 'Support & Reviews',
-    description: 'Direct messaging and real-time communication',
   },
   {
     slug: 'SUPPORT',
@@ -225,20 +244,16 @@ function normalizePermissionRow(
 ): PermissionInput & { role_name?: string } {
   const canManage = Boolean(p.can_manage);
   const canReadRaw = Boolean(p.can_read || canManage);
-  const canWriteLegacy = Boolean(p.can_write || canManage);
-  const canCreate = Boolean(
-    canManage ||
-      canWriteLegacy ||
-      (p.can_create !== undefined && p.can_create !== null ? p.can_create : false),
-  );
-  const canUpdate = Boolean(
-    canManage ||
-      canWriteLegacy ||
-      (p.can_update !== undefined && p.can_update !== null ? p.can_update : false),
-  );
+  // `can_write` is derived on save (create OR update), so it must not grant
+  // both back. It only stands for "create and update" on legacy rows saved
+  // before the separate create/update flags existed (neither flag set).
+  const hasGranularWrite = Boolean(p.can_create) || Boolean(p.can_update);
+  const canWriteLegacy = Boolean(p.can_write) && !hasGranularWrite;
+  const canCreate = Boolean(canManage || canWriteLegacy || p.can_create);
+  const canUpdate = Boolean(canManage || canWriteLegacy || p.can_update);
   const canDelete = Boolean(canManage || p.can_delete);
   const canManageResolved = Boolean(canManage || (canReadRaw && canCreate && canUpdate && canDelete));
-  const canWrite = Boolean(canManageResolved || canCreate || canUpdate || canWriteLegacy);
+  const canWrite = Boolean(canManageResolved || canCreate || canUpdate);
   const canRead = Boolean(canManageResolved || canReadRaw);
 
   return {
@@ -259,10 +274,14 @@ function satisfiesPermissionAction(perm: PermissionInput, action: RbacAction): b
   switch (action) {
     case 'read':
       return Boolean(norm.can_read);
+    // can_write is derived from these two, so it is not consulted here:
+    // Create must not imply Update, nor the reverse.
+    // Create and update are independent: can_write (create OR update) never substitutes
+    // for either, so a Create-only role cannot edit, and an Update-only role cannot create.
     case 'create':
-      return Boolean(norm.can_create || norm.can_write || norm.can_manage);
+      return Boolean(norm.can_create || norm.can_manage);
     case 'update':
-      return Boolean(norm.can_update || norm.can_write || norm.can_manage);
+      return Boolean(norm.can_update || norm.can_manage);
     case 'delete':
       return Boolean(norm.can_delete);
     case 'manage':
@@ -313,6 +332,174 @@ const DOCTOR_DEFAULT_PERMISSIONS: PermissionInput[] = [
   { module_slug: 'CHAT', can_read: true, can_create: true, can_update: true, can_write: true, can_delete: false, can_manage: false },
 ];
 
+export const PATIENT_DEFAULT_PERMISSIONS: PermissionInput[] = [
+  { module_slug: 'DOCTORS', can_read: true, can_create: false, can_update: false, can_write: false, can_delete: false, can_manage: false },
+  { module_slug: 'AVAILABILITY', can_read: true, can_create: false, can_update: false, can_write: false, can_delete: false, can_manage: false },
+  { module_slug: 'LOCATIONS', can_read: true, can_create: false, can_update: false, can_write: false, can_delete: false, can_manage: false },
+  { module_slug: 'APPOINTMENTS', can_read: true, can_create: true, can_update: true, can_write: true, can_delete: false, can_manage: false },
+  { module_slug: 'PRESCRIPTIONS', can_read: true, can_create: false, can_update: false, can_write: false, can_delete: false, can_manage: false },
+  { module_slug: 'PATIENT_SUPPORT', can_read: true, can_create: true, can_update: true, can_write: true, can_delete: false, can_manage: false },
+  { module_slug: 'SUPPORT', can_read: true, can_create: true, can_update: true, can_write: true, can_delete: false, can_manage: false },
+  { module_slug: 'CHAT', can_read: true, can_create: true, can_update: true, can_write: true, can_delete: false, can_manage: false },
+  { module_slug: 'REVIEWS', can_read: true, can_create: true, can_update: true, can_write: true, can_delete: false, can_manage: false },
+];
+
+export type PortalType = 'PATIENT' | 'DOCTOR' | 'ADMIN';
+
+/**
+ * Modules that can be configured as "Default Modules" for each login type.
+ * Only these slugs are considered when resolving a portal's default modules;
+ * every other module is reachable only through an explicit RBAC grant.
+ */
+export const PORTAL_CONFIGURABLE_MODULES: Record<PortalType, string[]> = {
+  PATIENT: ['DASHBOARD', 'DOCTORS', 'AVAILABILITY', 'APPOINTMENTS', 'PRESCRIPTIONS', 'MEDICAL_RECORDS'],
+  DOCTOR: [
+    'DASHBOARD',
+    'TODAYS_SCHEDULE',
+    'AVAILABILITY',
+    'APPOINTMENTS',
+    'PATIENTS',
+    'PATIENT_TIMELINES',
+    'PRESCRIPTIONS',
+    'MEDICAL_RECORDS',
+    'ATTENDANCE',
+  ],
+  ADMIN: [
+    'DASHBOARD',
+    'HOSPITALS',
+    'BRANCHES',
+    'DOCTORS',
+    'APPOINTMENTS',
+    'PATIENTS',
+    'PRESCRIPTIONS',
+    'MEDICAL_RECORDS',
+    'ROLES',
+    'USERS',
+    'STAFF',
+    'ATTENDANCE',
+    'SETTINGS',
+  ],
+};
+
+/**
+ * `portal_module_configs.portal_type` of the Common Modules rows. Common Modules
+ * is the hospital-wide on/off switch per module; each role's Default Package
+ * (the PATIENT / DOCTOR / ADMIN rows) can only use modules that are on here.
+ */
+export const COMMON_PORTAL = 'COMMON';
+
+export type PortalConfigTarget = PortalType | typeof COMMON_PORTAL;
+
+const PORTAL_TYPES: PortalType[] = ['PATIENT', 'DOCTOR', 'ADMIN'];
+
+/** (portal, module) pairs a Default Package can configure, as two parallel arrays for unnest(). */
+function configurablePairs(): { portals: string[]; slugs: string[] } {
+  const portals: string[] = [];
+  const slugs: string[] = [];
+  for (const p of PORTAL_TYPES) {
+    for (const s of PORTAL_CONFIGURABLE_MODULES[p]) {
+      portals.push(p);
+      slugs.push(s);
+    }
+  }
+  return { portals, slugs };
+}
+
+/**
+ * Turns on in Common Modules every module that is on (or mandatory) in a
+ * Default Package that can configure it. Reuses the existing Common row; adds
+ * one only if the module has none yet.
+ */
+async function syncCommonFromDefaultPackages(db: Pool | PoolClient): Promise<void> {
+  const { portals, slugs } = configurablePairs();
+  await db.query(
+    `INSERT INTO portal_module_configs (portal_type, module_slug, is_mandatory, is_enabled, updated_at)
+     SELECT DISTINCT $1, c.module_slug, false, true, now()
+       FROM portal_module_configs c
+       JOIN unnest($2::text[], $3::text[]) AS p(portal_type, module_slug)
+         ON p.portal_type = c.portal_type AND p.module_slug = UPPER(c.module_slug)
+      WHERE c.is_enabled OR c.is_mandatory
+     ON CONFLICT (portal_type, module_slug)
+     DO UPDATE SET is_enabled = true, updated_at = now()
+      WHERE portal_module_configs.is_enabled = false`,
+    [COMMON_PORTAL, portals, slugs],
+  );
+}
+
+const SUPER_ADMIN_ROLE_NAMES = new Set(['SUPER_ADMIN', 'SUPER ADMIN', 'SYSTEM ADMINISTRATOR']);
+
+function isSuperAdminRoleName(roleName: string): boolean {
+  return SUPER_ADMIN_ROLE_NAMES.has(roleName.trim().toUpperCase());
+}
+
+/** Maps a login role to the portal whose Default Modules apply to it (null = RBAC only). */
+export function resolvePortalType(roleName?: string | null): PortalType | null {
+  const upper = (roleName ?? '').trim().toUpperCase();
+  if (!upper || SUPER_ADMIN_ROLE_NAMES.has(upper)) return null;
+  if (upper.includes('PATIENT')) return 'PATIENT';
+  if (upper === 'PHYSICIAN' || upper === 'CLINICIAN' || upper.includes('DOCTOR')) return 'DOCTOR';
+  if (upper === 'ADMIN' || upper === 'ADMINISTRATOR') return 'ADMIN';
+  return null;
+}
+
+const FULL_ACCESS_ROW = {
+  can_read: true,
+  can_create: true,
+  can_update: true,
+  can_write: true,
+  can_delete: true,
+  can_manage: true,
+};
+
+/** Action template applied to a default module when RBAC grants nothing explicit for it. */
+function defaultActionTemplate(portalType: PortalType, slug: string): PermissionInput {
+  if (portalType === 'ADMIN') return { module_slug: slug, ...FULL_ACCESS_ROW };
+  const source = portalType === 'DOCTOR' ? DOCTOR_DEFAULT_PERMISSIONS : PATIENT_DEFAULT_PERMISSIONS;
+  const found = source.find((p) => p.module_slug === slug);
+  return found
+    ? { ...found }
+    : {
+        module_slug: slug,
+        can_read: true,
+        can_create: false,
+        can_update: false,
+        can_write: false,
+        can_delete: false,
+        can_manage: false,
+      };
+}
+
+function grantsAnything(p: PermissionInput): boolean {
+  return Boolean(p.can_read || p.can_create || p.can_update || p.can_write || p.can_delete || p.can_manage);
+}
+
+export interface EffectiveAccess {
+  roleName: string;
+  portalType: PortalType | null;
+  /** Super admin / system role: every module, every action. */
+  fullAccess: boolean;
+  /** Default Modules configuration for the user's portal. */
+  modules: Array<{ module_slug: string; is_mandatory: boolean; is_enabled: boolean }>;
+  /** Final per-module permissions (Default Modules merged with RBAC grants). */
+  permissions: PermissionInput[];
+  /** Every real module slug, so clients know which nav slugs are governed by RBAC. */
+  knownModules: string[];
+  /**
+   * Modules switched off for this login: off in Common Modules, or off in the
+   * role's Default Package. No fallback may grant these.
+   */
+  disabledModules: string[];
+}
+
+const EFFECTIVE_ACCESS_TTL_MS = 10_000;
+const effectiveAccessCache = new Map<string, { at: number; value: EffectiveAccess }>();
+
+export function invalidateEffectiveAccessCache(): void {
+  effectiveAccessCache.clear();
+}
+
+let portalConfigsEnsured = false;
+
 async function upsertRolePermissions(
   client: any,
   roleName: string,
@@ -331,6 +518,15 @@ async function upsertRolePermissions(
          ON CONFLICT (slug) DO NOTHING`,
         [modDef.slug, modDef.name, modDef.description]
       );
+    } else {
+      // A slug the backend does not define (for example a module added only to
+      // the frontend navigation) would break the rbac_modules foreign key and
+      // fail the whole role save. Skip it unless it is already in rbac_modules.
+      const { rows: known } = await client.query(`SELECT 1 FROM rbac_modules WHERE slug = $1`, [slug]);
+      if (known.length === 0) {
+        console.warn(`[rbac] Skipping permission for unknown module "${slug}"`);
+        continue;
+      }
     }
 
     const p = normalizePermissionRow({ ...rawPerm, module_slug: slug });
@@ -513,6 +709,18 @@ export const rbacService = {
           })),
         });
       }
+      if (!existingNames.has('PATIENT')) {
+        roleList.push({
+          name: 'PATIENT',
+          description: 'Patient portal access for browsing active doctors, viewing availability & slots, and booking appointments.',
+          is_system_role: false,
+          created_at: new Date(),
+          permissions: PATIENT_DEFAULT_PERMISSIONS.map((p) => ({
+            role_name: 'PATIENT',
+            ...p,
+          })),
+        });
+      }
 
       return roleList;
     } finally {
@@ -569,21 +777,10 @@ export const rbacService = {
           };
         }
         if (upper === 'PATIENT') {
-          const patientSlugs = ['PATIENTS', 'APPOINTMENTS', 'PRESCRIPTIONS', 'PATIENT_SUPPORT', 'SUPPORT', 'CHAT'];
-          const permissions = patientSlugs.map((slug) =>
-            normalizePermissionRow({
-              module_slug: slug,
-              can_read: true,
-              can_create: false,
-              can_update: false,
-              can_write: false,
-              can_delete: false,
-              can_manage: false,
-            })
-          );
+          const permissions = PATIENT_DEFAULT_PERMISSIONS.map((p) => normalizePermissionRow(p));
           return {
             name: 'PATIENT',
-            description: 'Patient',
+            description: 'Patient portal access for browsing active doctors, viewing availability & slots, and booking appointments.',
             is_system_role: false,
             permissions,
           };
@@ -654,10 +851,174 @@ export const rbacService = {
         };
       }
 
+      if (upper === 'PATIENT' || roles[0].name.toUpperCase().includes('PATIENT')) {
+        return {
+          ...roles[0],
+          permissions: PATIENT_DEFAULT_PERMISSIONS.map((p) => normalizePermissionRow(p)),
+        };
+      }
+
       return { ...roles[0], permissions: [] };
     } finally {
       client.release();
     }
+  },
+
+  /**
+   * Resolves what a login role can actually see and do:
+   *  1. Super admin / system roles get everything.
+   *  2. Any module switched off in Common Modules is hidden.
+   *  3. A module the role's portal can configure is visible only when it is on in
+   *     that portal's Default Package AND the RBAC role grants it (a mandatory
+   *     module falls back to the portal template when there is no grant).
+   *  4. Any other module is visible only when the RBAC role explicitly grants it.
+   */
+  async getEffectiveAccess(roleName?: string | null): Promise<EffectiveAccess> {
+    const cleanRole = (roleName ?? '').trim();
+    const cacheKey = cleanRole.toUpperCase();
+    const cached = effectiveAccessCache.get(cacheKey);
+    if (cached && Date.now() - cached.at < EFFECTIVE_ACCESS_TTL_MS) {
+      return cached.value;
+    }
+
+    const portalType = resolvePortalType(cleanRole);
+    const empty: EffectiveAccess = {
+      roleName: cleanRole,
+      portalType,
+      fullAccess: false,
+      modules: [],
+      permissions: [],
+      knownModules: ['DASHBOARD', ...AVAILABLE_MODULES.map((m) => m.slug)],
+      disabledModules: [],
+    };
+    if (!cleanRole) return empty;
+
+    // Locate the RBAC role. Login roles do not always match the RBAC role name exactly
+    // (e.g. users stored as `patient` while the RBAC role is `Patients`), so fall back
+    // to the role that belongs to the same portal.
+    const { rows: roleRows } = await pool.query(
+      `SELECT name, is_system_role FROM rbac_roles WHERE LOWER(name) = LOWER($1)`,
+      [cleanRole],
+    );
+    let rbacRole: { name: string; is_system_role: boolean } | undefined = roleRows[0];
+    if (!rbacRole && (portalType === 'PATIENT' || portalType === 'DOCTOR')) {
+      const { rows: allRoles } = await pool.query(
+        `SELECT name, is_system_role FROM rbac_roles ORDER BY created_at ASC`,
+      );
+      rbacRole = allRoles.find(
+        (r: { name: string }) => resolvePortalType(r.name) === portalType,
+      );
+    }
+
+    if (isSuperAdminRoleName(cleanRole) || Boolean(rbacRole?.is_system_role)) {
+      const value: EffectiveAccess = {
+        ...empty,
+        fullAccess: true,
+        permissions: AVAILABLE_MODULES.map((m) =>
+          normalizePermissionRow({ module_slug: m.slug, ...FULL_ACCESS_ROW }),
+        ),
+      };
+      effectiveAccessCache.set(cacheKey, { at: Date.now(), value });
+      return value;
+    }
+
+    const explicit = new Map<string, PermissionInput>();
+    if (rbacRole) {
+      await ensureGranularPermissionColumns(pool);
+      let rows: Array<Partial<PermissionInput> & { module_slug: string }>;
+      try {
+        const res = await pool.query(
+          `SELECT module_slug, can_read, can_write, can_delete, can_create, can_update, can_manage
+           FROM rbac_role_permissions WHERE LOWER(role_name) = LOWER($1)`,
+          [rbacRole.name],
+        );
+        rows = res.rows;
+      } catch {
+        const res = await pool.query(
+          `SELECT module_slug, can_read, can_write, can_delete
+           FROM rbac_role_permissions WHERE LOWER(role_name) = LOWER($1)`,
+          [rbacRole.name],
+        );
+        rows = res.rows;
+      }
+      for (const row of rows) {
+        const slug = String(row.module_slug || '').trim().toUpperCase();
+        if (slug) explicit.set(slug, normalizePermissionRow({ ...row, module_slug: slug }));
+      }
+    }
+
+    if (!portalConfigsEnsured) {
+      await this.ensurePortalModuleConfigs();
+    }
+    const { rows: configRows } = await pool.query(
+      `SELECT portal_type, module_slug, is_mandatory, is_enabled
+         FROM portal_module_configs
+        WHERE portal_type = 'COMMON' OR portal_type = $1`,
+      [portalType ?? 'COMMON'],
+    );
+
+    // Common Modules: a module switched off there is hidden from every
+    // (non-system) role. A module with no Common row yet counts as on.
+    const commonOff = new Set<string>();
+    for (const r of configRows) {
+      if (r.portal_type === 'COMMON' && !r.is_enabled) commonOff.add(String(r.module_slug).toUpperCase());
+    }
+
+    // The role's Default Package (only the modules its portal can configure).
+    let modules: EffectiveAccess['modules'] = [];
+    const configurable = new Set(portalType ? PORTAL_CONFIGURABLE_MODULES[portalType] : []);
+    if (portalType) {
+      modules = configRows
+        .filter(
+          (r: { portal_type: string; module_slug: string }) =>
+            r.portal_type === portalType && configurable.has(String(r.module_slug).toUpperCase()),
+        )
+        .map((r: { module_slug: string; is_mandatory: boolean; is_enabled: boolean }) => ({
+          module_slug: String(r.module_slug).toUpperCase(),
+          is_mandatory: Boolean(r.is_mandatory),
+          is_enabled: Boolean(r.is_mandatory) || Boolean(r.is_enabled),
+        }));
+    }
+    const packageEntry = new Map(modules.map((m) => [m.module_slug, m]));
+
+    // A module is visible only when ALL of these hold:
+    //   1. it is on in Common Modules;
+    //   2. for a module the role's portal can configure, it is on in that
+    //      portal's Default Package (a module on for another portal does not
+    //      count);
+    //   3. the role has permission for it in its RBAC matrix. A mandatory
+    //      Default Package module needs no grant: it uses the portal template.
+    // Modules a portal cannot configure, and roles with no portal, keep RBAC
+    // as the only per-role rule (plus Common Modules).
+    const permissions: PermissionInput[] = [];
+    const disabledModules = new Set<string>(commonOff);
+    for (const slug of configurable) {
+      const entry = packageEntry.get(slug);
+      if (!entry?.is_enabled) disabledModules.add(slug);
+      if (!entry?.is_enabled || commonOff.has(slug)) continue;
+      const rbacRow = explicit.get(slug);
+      if (rbacRow && grantsAnything(rbacRow)) {
+        permissions.push(normalizePermissionRow({ ...rbacRow, module_slug: slug, can_read: true }));
+      } else if (entry.is_mandatory) {
+        permissions.push(
+          normalizePermissionRow({ ...defaultActionTemplate(portalType!, slug), module_slug: slug, can_read: true }),
+        );
+      }
+      // Enabled in the Default Package but no permission: not visible.
+    }
+    for (const [slug, row] of explicit) {
+      if (configurable.has(slug) || commonOff.has(slug) || !grantsAnything(row)) continue;
+      permissions.push(row);
+    }
+
+    const value: EffectiveAccess = {
+      ...empty,
+      modules,
+      permissions,
+      disabledModules: [...disabledModules].sort(),
+    };
+    effectiveAccessCache.set(cacheKey, { at: Date.now(), value });
+    return value;
   },
 
   async hasPermission(
@@ -669,28 +1030,39 @@ export const rbacService = {
     const cleanRole = (roleName || '').trim();
     if (!cleanRole || !moduleSlug) return false;
 
-    let role: Awaited<ReturnType<typeof this.getRoleByName>>;
-    try {
-      role = await this.getRoleByName(cleanRole);
-    } catch (err) {
-      if (err instanceof NotFoundError) return false;
-      throw err;
-    }
+    const access = await this.getEffectiveAccess(cleanRole);
+    if (access.fullAccess) return true;
 
     const targetSlug = moduleSlug.trim().toUpperCase();
     const altSet = new Set((alternateSlugs || []).map((s) => s.trim().toUpperCase()));
 
-    const perms: PermissionInput[] = Array.isArray(role.permissions) ? role.permissions : [];
+    // A module switched off for this login (Common Modules, or the role's
+    // Default Package) has no permission row in `access.permissions`, and the
+    // doctor fallback below skips it. Only an alternate module the route lists
+    // (itself visible) can still open a shared endpoint, as before.
+    const disabled = access.disabledModules.includes(targetSlug);
+
+    const perms = access.permissions;
     const direct = perms.find((p) => (p.module_slug || '').trim().toUpperCase() === targetSlug);
+    // A configured row on the module itself is authoritative: alternates never widen it.
+    if (direct && grantsAnything(direct)) {
+      return satisfiesPermissionAction(direct, action);
+    }
 
-    const upperName = (role.name || cleanRole).trim().toUpperCase();
-    const isDoc =
-      upperName === 'DOCTOR' ||
-      upperName === 'PHYSICIAN' ||
-      upperName === 'CLINICIAN' ||
-      upperName.includes('DOCTOR') ||
-      cleanRole.toUpperCase().includes('DOCTOR');
+    if (
+      altSet.size > 0 &&
+      perms.some(
+        (p) =>
+          altSet.has((p.module_slug || '').trim().toUpperCase()) &&
+          satisfiesPermissionAction(p, action),
+      )
+    ) {
+      return true;
+    }
 
+    // Doctors keep read-only access to clinical lookup data (doctor lists, slots, patient
+    // names) that their visible screens depend on, even when that module is hidden from
+    // their navigation. Any create/update/delete still requires an explicit grant.
     const doctorClinicalModules = [
       'APPOINTMENTS',
       'TODAYS_SCHEDULE',
@@ -705,70 +1077,14 @@ export const rbacService = {
       'CHAT',
       'SUPPORT',
       'REVIEWS',
-      'CHAT',
     ];
-
-    if (direct) {
-      if (satisfiesPermissionAction(direct, action)) return true;
-      if (altSet.size > 0) {
-        const altMatched = perms.some(
-          (p) =>
-            altSet.has((p.module_slug || '').trim().toUpperCase()) &&
-            satisfiesPermissionAction(p, action)
-        );
-        if (altMatched) return true;
-      }
-      // If doctor role, grant clinical operations unless action is an explicit denial (e.g. read-only restriction)
-      if (
-        isDoc &&
-        (doctorClinicalModules.includes(targetSlug) ||
-          Array.from(altSet).some((alt) => doctorClinicalModules.includes(alt)))
-      ) {
-        if (
-          (action === 'create' || action === 'update' || action === 'write') &&
-          direct.can_write === false &&
-          !direct.can_create &&
-          !direct.can_update &&
-          !direct.can_manage
-        ) {
-          return false;
-        }
-        if (action === 'read' || action === 'create' || action === 'update' || action === 'write') {
-          return true;
-        }
-      }
-      return false;
-    }
-
-    if (altSet.size > 0) {
-      const matchedAlt = perms.some(
-        (p) =>
-          altSet.has((p.module_slug || '').trim().toUpperCase()) &&
-          satisfiesPermissionAction(p, action)
-      );
-      if (matchedAlt) return true;
-    }
-
-    // Super admin system roles default to true when no explicit denial row exists
     if (
-      role.is_system_role ||
-      upperName === 'SUPER_ADMIN' ||
-      upperName === 'SUPER ADMIN' ||
-      upperName === 'SYSTEM ADMINISTRATOR'
+      access.portalType === 'DOCTOR' &&
+      action === 'read' &&
+      !disabled &&
+      doctorClinicalModules.includes(targetSlug)
     ) {
       return true;
-    }
-
-    // Doctor clinical operations fallback (Doctors always have consultation, scheduling & prescription rights)
-    if (isDoc) {
-      if (
-        doctorClinicalModules.includes(targetSlug) ||
-        Array.from(altSet).some((alt) => doctorClinicalModules.includes(alt))
-      ) {
-        if (action === 'read' || action === 'create' || action === 'update' || action === 'write') {
-          return true;
-        }
-      }
     }
 
     return false;
@@ -789,6 +1105,7 @@ export const rbacService = {
       await upsertRolePermissions(client, data.name, data.permissions);
 
       await client.query('COMMIT');
+      invalidateEffectiveAccessCache();
       return this.getRoleByName(data.name);
     } catch (e) {
       await client.query('ROLLBACK');
@@ -840,6 +1157,7 @@ export const rbacService = {
       await upsertRolePermissions(client, canonicalName, data.permissions);
 
       await client.query('COMMIT');
+      invalidateEffectiveAccessCache();
       return this.getRoleByName(canonicalName);
     } catch (e) {
       await client.query('ROLLBACK');
@@ -850,11 +1168,226 @@ export const rbacService = {
   },
 
   async deleteRole(name: string) {
+    const upper = name.trim().toUpperCase();
+    if (['ADMIN', 'SUPER_ADMIN', 'DOCTOR', 'PATIENT'].includes(upper)) {
+      throw new Error('Built-in system roles cannot be deleted.');
+    }
     const client = await pool.connect();
     try {
-      const res = await client.query(`DELETE FROM rbac_roles WHERE name = $1 RETURNING name`, [name]);
-      if (res.rowCount === 0) throw new Error('Role not found');
+      await client.query('BEGIN');
+      await client.query(`DELETE FROM rbac_role_permissions WHERE LOWER(role_name) = LOWER($1)`, [name]).catch(() => {});
+      const res = await client.query(`DELETE FROM rbac_roles WHERE LOWER(name) = LOWER($1) RETURNING name`, [name]);
+      if (res.rowCount === 0) {
+        await client.query('ROLLBACK');
+        throw new NotFoundError('Role not found');
+      }
+      await client.query('COMMIT');
+      invalidateEffectiveAccessCache();
       return true;
+    } catch (err: any) {
+      await client.query('ROLLBACK').catch(() => {});
+      if (err?.code === '23503') {
+        throw new Error('Cannot delete this role because it is currently assigned to one or more users.');
+      }
+      throw err;
+    } finally {
+      client.release();
+    }
+  },
+
+  async ensurePortalModuleConfigs() {
+    await pool.query(`
+      CREATE TABLE IF NOT EXISTS portal_module_configs (
+        portal_type TEXT NOT NULL,
+        module_slug TEXT NOT NULL,
+        is_mandatory BOOLEAN NOT NULL DEFAULT false,
+        is_enabled BOOLEAN NOT NULL DEFAULT true,
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+        PRIMARY KEY (portal_type, module_slug)
+      )
+    `);
+
+    const requiredModules: Array<[string, string, string]> = [
+      ['DASHBOARD', 'Dashboard', 'Overview and quick actions'],
+      ['DOCTORS', 'Doctors', 'Browse and view doctors'],
+      ['AVAILABILITY', 'Availability & Booking', 'View doctor availability and book appointments'],
+      ['APPOINTMENTS', 'My Appointments', 'View and manage appointments'],
+      ['PRESCRIPTIONS', 'Prescriptions', 'View prescriptions and download PDFs'],
+      ['MEDICAL_RECORDS', 'Medical Records', 'View lab reports and medical documents'],
+    ];
+    for (const [slug, name, description] of requiredModules) {
+      await pool.query(
+        `INSERT INTO rbac_modules (slug, name, description)
+         VALUES ($1, $2, $3)
+         ON CONFLICT (slug) DO NOTHING`,
+        [slug, name, description],
+      );
+    }
+
+    const modulesRes = await pool.query(`SELECT slug FROM rbac_modules`);
+    const allSlugs: string[] = modulesRes.rows.map((r: { slug: string }) => r.slug);
+
+    const patientMandatory = new Set(['DASHBOARD', 'APPOINTMENTS', 'PRESCRIPTIONS', 'MEDICAL_RECORDS']);
+    const patientDefaultEnabled = new Set(['DASHBOARD', 'APPOINTMENTS', 'PRESCRIPTIONS', 'DOCTORS', 'AVAILABILITY', 'MEDICAL_RECORDS']);
+
+    const values: Array<[string, string, boolean, boolean]> = [];
+    for (const slug of allSlugs) {
+      values.push([
+        'PATIENT',
+        slug,
+        patientMandatory.has(slug),
+        patientDefaultEnabled.has(slug),
+      ]);
+      values.push(['DOCTOR', slug, slug === 'DASHBOARD', true]);
+      values.push(['ADMIN', slug, slug === 'DASHBOARD', true]);
+      // Common Modules: one row per module, on unless an admin turns it off.
+      values.push([COMMON_PORTAL, slug, false, true]);
+    }
+
+    // One round trip instead of one per row: the database is remote.
+    await pool.query(
+      `INSERT INTO portal_module_configs (portal_type, module_slug, is_mandatory, is_enabled)
+       SELECT * FROM unnest($1::text[], $2::text[], $3::boolean[], $4::boolean[])
+       ON CONFLICT (portal_type, module_slug) DO NOTHING`,
+      [values.map((v) => v[0]), values.map((v) => v[1]), values.map((v) => v[2]), values.map((v) => v[3])],
+    );
+    // Heal older data: a module on in any Default Package must be on in Common.
+    await syncCommonFromDefaultPackages(pool);
+    portalConfigsEnsured = true;
+  },
+
+  async getPortalModuleConfigs() {
+    await this.ensurePortalModuleConfigs();
+    const modulesRes = await pool.query(`SELECT slug, name, description FROM rbac_modules ORDER BY name ASC`);
+    const configsRes = await pool.query(
+      `SELECT portal_type, module_slug, is_mandatory, is_enabled
+       FROM portal_module_configs
+       ORDER BY portal_type, module_slug`,
+    );
+
+    const byPortal: Record<
+      PortalConfigTarget,
+      Array<{ module_slug: string; is_mandatory: boolean; is_enabled: boolean }>
+    > = {
+      PATIENT: [],
+      DOCTOR: [],
+      ADMIN: [],
+      COMMON: [],
+    };
+
+    const configMap = new Map<string, { is_mandatory: boolean; is_enabled: boolean }>();
+    for (const row of configsRes.rows) {
+      configMap.set(`${row.portal_type}:${row.module_slug}`, {
+        is_mandatory: Boolean(row.is_mandatory),
+        is_enabled: Boolean(row.is_enabled),
+      });
+    }
+
+    for (const portalType of [...PORTAL_TYPES, COMMON_PORTAL] as const) {
+      for (const mod of modulesRes.rows) {
+        const existing = configMap.get(`${portalType}:${mod.slug}`);
+        byPortal[portalType].push({
+          module_slug: mod.slug,
+          is_mandatory: portalType === COMMON_PORTAL ? false : (existing?.is_mandatory ?? false),
+          // A module with no Common row yet counts as on (see getEffectiveAccess).
+          is_enabled: existing?.is_enabled ?? portalType === COMMON_PORTAL,
+        });
+      }
+    }
+
+    return {
+      modules: modulesRes.rows,
+      portals: byPortal,
+      configurable: {
+        ...PORTAL_CONFIGURABLE_MODULES,
+        COMMON: modulesRes.rows.map((m: { slug: string }) => m.slug),
+      },
+    };
+  },
+
+  /** Default Modules + effective RBAC permissions for the logged-in user's role. */
+  async getMyPortalModules(roleName?: string | null) {
+    return this.getEffectiveAccess(roleName);
+  },
+
+  /**
+   * Saves Common Modules or one role's Default Package, keeping the two in step:
+   *  - Default Package save: every module it turns on (or makes mandatory) is
+   *    turned on in Common Modules too.
+   *  - Common Modules save: a module turned off there is turned off in every
+   *    Default Package that has it on. Refused if some package has it mandatory.
+   */
+  async updatePortalModuleConfigs(
+    portalType: PortalConfigTarget,
+    items: Array<{ module_slug: string; is_mandatory?: boolean | undefined; is_enabled: boolean }>,
+  ) {
+    await this.ensurePortalModuleConfigs();
+    const isCommon = portalType === COMMON_PORTAL;
+    const normalized = items.map((item) => {
+      const slug = String(item.module_slug || '').trim().toUpperCase();
+      const mandatory = isCommon ? false : Boolean(item.is_mandatory);
+      return { slug, mandatory, enabled: mandatory || Boolean(item.is_enabled) };
+    });
+
+    const client = await pool.connect();
+    try {
+      await client.query('BEGIN');
+
+      if (isCommon) {
+        const turnedOff = normalized.filter((i) => !i.enabled).map((i) => i.slug);
+        if (turnedOff.length > 0) {
+          const { portals, slugs } = configurablePairs();
+          const { rows: blocking } = await client.query(
+            `SELECT c.portal_type, UPPER(c.module_slug) AS module_slug
+               FROM portal_module_configs c
+               JOIN unnest($1::text[], $2::text[]) AS p(portal_type, module_slug)
+                 ON p.portal_type = c.portal_type AND p.module_slug = UPPER(c.module_slug)
+              WHERE c.is_mandatory AND UPPER(c.module_slug) = ANY($3::text[])
+              ORDER BY 2, 1`,
+            [portals, slugs, turnedOff],
+          );
+          if (blocking.length > 0) {
+            const detail = blocking
+              .map((r: { portal_type: string; module_slug: string }) => `${r.module_slug} (${r.portal_type})`)
+              .join(', ');
+            throw new ValidationError(
+              `Cannot turn off modules that are mandatory in a Default Package: ${detail}. ` +
+                'Make them optional there first.',
+            );
+          }
+          // Keep the Default Packages in step with Common Modules.
+          await client.query(
+            `UPDATE portal_module_configs c
+                SET is_enabled = false, updated_at = now()
+               FROM unnest($1::text[], $2::text[]) AS p(portal_type, module_slug)
+              WHERE p.portal_type = c.portal_type AND p.module_slug = UPPER(c.module_slug)
+                AND c.is_enabled AND UPPER(c.module_slug) = ANY($3::text[])`,
+            [portals, slugs, turnedOff],
+          );
+        }
+      }
+
+      for (const item of normalized) {
+        if (!item.slug) continue;
+        await client.query(
+          `INSERT INTO portal_module_configs (portal_type, module_slug, is_mandatory, is_enabled, updated_at)
+           VALUES ($1, $2, $3, $4, now())
+           ON CONFLICT (portal_type, module_slug)
+           DO UPDATE SET is_mandatory = EXCLUDED.is_mandatory, is_enabled = EXCLUDED.is_enabled, updated_at = now()`,
+          [portalType, item.slug, item.mandatory, item.enabled],
+        );
+      }
+
+      if (!isCommon) {
+        await syncCommonFromDefaultPackages(client);
+      }
+
+      await client.query('COMMIT');
+      invalidateEffectiveAccessCache();
+      return this.getPortalModuleConfigs();
+    } catch (err) {
+      await client.query('ROLLBACK');
+      throw err;
     } finally {
       client.release();
     }

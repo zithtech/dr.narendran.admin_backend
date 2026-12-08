@@ -10,6 +10,7 @@ import {
   generatePasswordResetEmailText,
 } from '@/templates/passwordResetEmail.js';
 import { settingsService } from '@/modules/settings/settings.service.js';
+import { resolveAppBaseUrl } from '@/utils/portalUrl.js';
 
 export function validatePasswordStrength(password: string): { isValid: boolean; errors: string[] } {
   const errors: string[] = [];
@@ -232,9 +233,12 @@ export class TenantAuthService {
         const { rows } = await client.query(
           `SELECT id, phone, email, password_hash, role
            FROM users
-           WHERE (email IS NOT NULL AND lower(email) = lower($1))
-              OR phone = $1
-              OR replace(replace(replace(phone, ' ', ''), '-', ''), '+', '') = replace(replace(replace($1, ' ', ''), '-', ''), '+', '')`,
+           WHERE deleted_at IS NULL
+             AND (
+               (email IS NOT NULL AND lower(email) = lower($1))
+               OR phone = $1
+               OR replace(replace(replace(phone, ' ', ''), '-', ''), '+', '') = replace(replace(replace($1, ' ', ''), '-', ''), '+', '')
+             )`,
           [cleanIdentifier],
         );
 
@@ -251,6 +255,78 @@ export class TenantAuthService {
         }
       } catch (_err) {
         // ignore
+      }
+
+      throw new Error('Invalid credentials');
+    } finally {
+      client.release();
+    }
+  }
+
+  /**
+   * Dedicated patient credential authentication across `user_accounts` (role = PATIENT)
+   * and `users` (mobile/patient app users). Rejects non-patient accounts cleanly.
+   */
+  async patientLogin(username: string, passwordPlain: string) {
+    const client = await pool.connect();
+    try {
+      const cleanIdentifier = (username || '').trim();
+
+      // 1. Check user_accounts with PATIENT role
+      const { rows: accountRows } = await client.query(
+        `SELECT id, username, password_hash, role, status
+         FROM user_accounts
+         WHERE lower(username) = lower($1)
+            OR lower(username) = lower(REGEXP_REPLACE($1, '\\s+', '', 'g'))`,
+        [cleanIdentifier],
+      );
+
+      if (accountRows.length > 0) {
+        const account = accountRows[0];
+        const isValid = await verifyPasswordSafe(account.password_hash, passwordPlain);
+        if (isValid) {
+          const roleUpper = (account.role || '').trim().toUpperCase();
+          if (roleUpper !== 'PATIENT' && !roleUpper.includes('PATIENT')) {
+            throw new Error('Only Patient accounts are permitted on Patient Login.');
+          }
+          if (account.status && account.status.toUpperCase() !== 'ACTIVE') {
+            throw new Error('Account is inactive');
+          }
+          return {
+            id: account.id,
+            username: account.username,
+            role: account.role,
+          };
+        }
+      }
+
+      // 2. Check users table (patient mobile/portal registrations)
+      const { rows: userRows } = await client.query(
+        `SELECT id, phone, email, password_hash, role
+         FROM users
+         WHERE deleted_at IS NULL
+           AND (
+             (email IS NOT NULL AND lower(email) = lower($1))
+             OR phone = $1
+             OR replace(replace(replace(phone, ' ', ''), '-', ''), '+', '') = replace(replace(replace($1, ' ', ''), '-', ''), '+', '')
+           )`,
+        [cleanIdentifier],
+      );
+
+      if (userRows.length > 0) {
+        const user = userRows[0];
+        const isValid = await verifyPasswordSafe(user.password_hash, passwordPlain);
+        if (isValid) {
+          const roleUpper = (user.role || 'patient').trim().toUpperCase();
+          if (roleUpper !== 'PATIENT' && !roleUpper.includes('PATIENT')) {
+            throw new Error('Only Patient accounts are permitted on Patient Login.');
+          }
+          return {
+            id: user.id,
+            username: user.email || user.phone,
+            role: 'PATIENT',
+          };
+        }
       }
 
       throw new Error('Invalid credentials');
@@ -278,7 +354,7 @@ export class TenantAuthService {
           [passwordHash, cleanIdentifier],
         );
         if (res.rowCount && res.rowCount > 0) updated = true;
-      } catch (_e) {}
+      } catch (_e) { }
 
       // 2. Check & update admin_users
       if (!updated) {
@@ -291,7 +367,7 @@ export class TenantAuthService {
             [passwordHash, cleanIdentifier],
           );
           if (res.rowCount && res.rowCount > 0) updated = true;
-        } catch (_e) {}
+        } catch (_e) { }
       }
 
       // 3. Check & update master_admin_users
@@ -305,7 +381,7 @@ export class TenantAuthService {
             [passwordHash, cleanIdentifier],
           );
           if (res.rowCount && res.rowCount > 0) updated = true;
-        } catch (_e) {}
+        } catch (_e) { }
       }
 
       // 4. Check & update tenant_admin_master_login
@@ -319,7 +395,7 @@ export class TenantAuthService {
             [passwordHash, cleanIdentifier],
           );
           if (res.rowCount && res.rowCount > 0) updated = true;
-        } catch (_e) {}
+        } catch (_e) { }
       }
 
       // 5. Check & update users
@@ -335,7 +411,7 @@ export class TenantAuthService {
             [passwordHash, cleanIdentifier],
           );
           if (res.rowCount && res.rowCount > 0) updated = true;
-        } catch (_e) {}
+        } catch (_e) { }
       }
 
       return updated;
@@ -385,7 +461,7 @@ export class TenantAuthService {
           const fullName = u.name || [u.first_name, u.last_name].filter(Boolean).join(' ') || undefined;
           matchedUser = { id: u.id, email: u.username, name: fullName, table: 'admin_users' };
         }
-      } catch (_e) {}
+      } catch (_e) { }
 
       // 2. user_accounts
       if (!matchedUser) {
@@ -399,7 +475,7 @@ export class TenantAuthService {
             const fullName = [u.first_name, u.last_name].filter(Boolean).join(' ') || undefined;
             matchedUser = { id: u.id, email: u.username, name: fullName, table: 'user_accounts' };
           }
-        } catch (_e) {}
+        } catch (_e) { }
       }
 
       // 3. doctors (if doctor account exists by email)
@@ -415,7 +491,7 @@ export class TenantAuthService {
             const docName = rawName ? (rawName.toLowerCase().startsWith('dr') ? rawName : `Dr. ${rawName}`) : undefined;
             matchedUser = { id: u.id, email: u.email, name: docName, table: 'doctors' };
           }
-        } catch (_e) {}
+        } catch (_e) { }
       }
 
       // 4. staff (if staff account exists by email)
@@ -430,7 +506,7 @@ export class TenantAuthService {
             const fullName = u.name || [u.first_name, u.last_name].filter(Boolean).join(' ') || undefined;
             matchedUser = { id: u.id, email: u.email, name: fullName, table: 'staff' };
           }
-        } catch (_e) {}
+        } catch (_e) { }
       }
 
       // 5. master_admin_users
@@ -445,7 +521,7 @@ export class TenantAuthService {
             const fullName = u.name || [u.first_name, u.last_name].filter(Boolean).join(' ') || undefined;
             matchedUser = { id: u.id, email: u.email, name: fullName, table: 'master_admin_users' };
           }
-        } catch (_e) {}
+        } catch (_e) { }
       }
 
       // 6. users
@@ -458,7 +534,7 @@ export class TenantAuthService {
           if (rows.length > 0) {
             matchedUser = { id: rows[0].id, email: rows[0].email, name: rows[0].name, table: 'users' };
           }
-        } catch (_e) {}
+        } catch (_e) { }
       }
 
       // If user account exists, generate a token, invalidate existing tokens, and send email
@@ -481,9 +557,8 @@ export class TenantAuthService {
           [email.toLowerCase(), token, matchedUser.id, matchedUser.table, expiresAt],
         );
 
-        // Build reset URL
-        const appOrigin = origin || env.CLIENT_APP_URL || 'http://localhost:5173';
-        const cleanOrigin = appOrigin.replace(/\/+$/, '');
+        // Build reset URL based on active environment (local vs production)
+        const cleanOrigin = resolveAppBaseUrl({ requestOrigin: origin }).replace(/\/+$/, '');
         const resetUrl = `${cleanOrigin}/reset-password?token=${token}`;
 
         // Retrieve hospital branding settings (Hospital Name and Logo)
@@ -501,7 +576,7 @@ export class TenantAuthService {
           if (branding?.logoUrl && branding.logoUrl.trim()) {
             logoUrl = branding.logoUrl.trim();
           }
-        } catch (_err) {}
+        } catch (_err) { }
 
         // Send email via nodemailer
         try {
@@ -633,7 +708,7 @@ export class TenantAuthService {
           [passwordHash, email],
         );
         if (res.rowCount && res.rowCount > 0) updated = true;
-      } catch (_e) {}
+      } catch (_e) { }
 
       // 2. admin_users
       try {
@@ -642,7 +717,7 @@ export class TenantAuthService {
           [passwordHash, email],
         );
         if (res.rowCount && res.rowCount > 0) updated = true;
-      } catch (_e) {}
+      } catch (_e) { }
 
       // 3. master_admin_users
       try {
@@ -651,7 +726,7 @@ export class TenantAuthService {
           [passwordHash, email],
         );
         if (res.rowCount && res.rowCount > 0) updated = true;
-      } catch (_e) {}
+      } catch (_e) { }
 
       // 4. tenant_admin_master_login
       try {
@@ -660,7 +735,7 @@ export class TenantAuthService {
           [passwordHash, email],
         );
         if (res.rowCount && res.rowCount > 0) updated = true;
-      } catch (_e) {}
+      } catch (_e) { }
 
       // 5. users
       try {
@@ -669,7 +744,7 @@ export class TenantAuthService {
           [passwordHash, email],
         );
         if (res.rowCount && res.rowCount > 0) updated = true;
-      } catch (_e) {}
+      } catch (_e) { }
 
       // Invalidate the reset token immediately after successful password reset
       await client.query(

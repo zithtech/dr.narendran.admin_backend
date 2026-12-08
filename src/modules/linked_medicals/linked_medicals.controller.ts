@@ -75,6 +75,6 @@ export const linkedMedicalsController = {
       res.status(404).json({ error: 'Linked medical not found' });
       return;
     }
-    res.status(204).send();
+    res.json({ status: 'success', message: 'Linked medical deleted successfully', id });
   }
 };

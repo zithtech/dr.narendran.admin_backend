@@ -2,6 +2,8 @@ import { queryOne } from '@/db/query.js';
 import { logger } from '@/lib/logger.js';
 
 import { firebaseNotificationService } from './firebaseNotification.service.js';
+import { notificationPreferences } from './notification.preferences.js';
+import { resolveLinkedIds } from './notification.realtime.js';
 import { notificationRepository } from './notification.repository.js';
 import {
   type DeliveryStatus,
@@ -70,6 +72,14 @@ export class NotificationService {
         );
       }
     }
+    if (!(await this.recipientAllows(targetUserAccountId, payload.type))) {
+      logger.info(
+        { recipientUserId: targetUserAccountId, notificationType: payload.type },
+        '[Notification] Recipient has turned off this category; not sent',
+      );
+      return { sentCount: 0, failureCount: 0, deactivatedTokens: [] };
+    }
+
     const tokens = devices.map((d) => d.token);
 
     let sentCount = 0;
@@ -272,7 +282,12 @@ export class NotificationService {
       appType?: string;
     } = { saveInApp: true },
   ): Promise<SendNotificationResult> {
-    const uniqueUserIds = [...new Set(userIds)];
+    const allowed = await Promise.all(
+      [...new Set(userIds)].map(async (id) =>
+        (await this.recipientAllows(id, payload.type)) ? id : null,
+      ),
+    );
+    const uniqueUserIds = allowed.filter((id): id is string => id !== null);
     if (uniqueUserIds.length === 0) {
       return { sentCount: 0, failureCount: 0, deactivatedTokens: [] };
     }
@@ -340,6 +355,21 @@ export class NotificationService {
       failureCount,
       deactivatedTokens,
     };
+  }
+
+  /**
+   * Whether the recipient's notification preferences allow this type. Preferences
+   * may be saved under the account or the patient/doctor id, so all are checked.
+   * Fails open: a lookup error never stops a notification.
+   */
+  private async recipientAllows(userId: string, type: string): Promise<boolean> {
+    try {
+      const ids = await resolveLinkedIds(userId);
+      return await notificationPreferences.allows(ids, type);
+    } catch (err) {
+      logger.warn({ err }, '[Notification] Could not check preferences; sending anyway');
+      return true;
+    }
   }
 
   /**

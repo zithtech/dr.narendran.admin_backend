@@ -2,10 +2,13 @@ import crypto from 'node:crypto';
 import * as argon2 from 'argon2';
 import jwt from 'jsonwebtoken';
 import nodemailer from 'nodemailer';
+import type { PoolClient } from 'pg';
 
 import { env } from '@/config/env.js';
 import { pool } from '@/db/pool.js';
-import { ConflictError, NotFoundError } from '@/http/errors.js';
+import { NotFoundError, ValidationError } from '@/http/errors.js';
+import { labPortalService } from '@/modules/lab_portal/lab_portal.service.js';
+import { buildClientPortalLoginUrl, type PortalUrlContext } from '@/utils/portalUrl.js';
 
 // Mail transporter configured with Zoho SMTP settings
 const transporter = nodemailer.createTransport({
@@ -19,19 +22,16 @@ const transporter = nodemailer.createTransport({
 });
 
 export interface ClientPortalInput {
-  username: string; // Used as email
+  lab_id?: string | undefined;
+  username: string;
+  email?: string | undefined;
   password?: string | undefined;
-  role: string;
+  role?: string | undefined;
   status: 'ACTIVE' | 'INACTIVE';
 }
 
-function getPortalBaseUrl(): string {
-  return process.env['CLIENT_PORTAL_BASE_URL'] || 'http://localhost:5173';
-}
-
-function buildClientLoginUrl(portalToken: string): string {
-  const baseUrl = getPortalBaseUrl();
-  return `${baseUrl}/client/login?portal_token=${portalToken}`;
+function buildClientLoginUrl(portalToken: string, urlContext?: PortalUrlContext): string {
+  return buildClientPortalLoginUrl(portalToken, urlContext);
 }
 
 async function sendPortalInvitationEmail(params: {
@@ -40,8 +40,9 @@ async function sendPortalInvitationEmail(params: {
   password?: string | undefined;
   portalToken: string;
   isResend?: boolean | undefined;
+  urlContext?: PortalUrlContext | undefined;
 }) {
-  const { toEmail, role, password, portalToken, isResend } = params;
+  const { toEmail, role, password, portalToken, isResend, urlContext } = params;
   const sysEmail = process.env['SYSTEM_EMAIL'];
   const sysPass = process.env['SYSTEM_APP_PASSWORD'];
 
@@ -50,7 +51,7 @@ async function sendPortalInvitationEmail(params: {
     return;
   }
 
-  const loginUrl = buildClientLoginUrl(portalToken);
+  const loginUrl = buildClientLoginUrl(portalToken, urlContext);
   const subject = isResend
     ? 'Reminder: Your Client Portal Login Link & Credentials'
     : 'Your Unique Client Portal Login Link & Access Details';
@@ -131,127 +132,262 @@ async function sendPortalInvitationEmail(params: {
   }
 }
 
+/**
+ * Copies client-portal accounts created before the switch away from `admin_users`
+ * (rows that carry a `portal_token`) into `client_portals`, keeping their id,
+ * password hash, status and portal token. Existing credentials, invitation links and
+ * already-issued portal sessions (whose JWT carries the id) therefore keep working.
+ * Administrator / system roles are never copied. Idempotent: rows already present
+ * (same id, username or token) are skipped.
+ */
+export const LEGACY_CLIENT_PORTAL_COPY_SQL = `
+  INSERT INTO client_portals (id, username, password_hash, role, status, portal_token, created_at, updated_at)
+  SELECT CASE
+           WHEN au.id::text ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+             THEN au.id::text::uuid
+           ELSE gen_random_uuid()
+         END,
+         au.username,
+         COALESCE(au.password_hash, ''),
+         COALESCE(NULLIF(TRIM(au.role), ''), 'Client'),
+         COALESCE(NULLIF(UPPER(TRIM(au.status::text)), ''), 'ACTIVE'),
+         au.portal_token,
+         now(),
+         now()
+  FROM admin_users au
+  LEFT JOIN rbac_roles r ON LOWER(r.name) = LOWER(au.role)
+  WHERE au.portal_token IS NOT NULL
+    AND au.username IS NOT NULL
+    AND UPPER(COALESCE(au.role, '')) NOT IN ('SUPER_ADMIN', 'SUPER ADMIN', 'SYSTEM ADMINISTRATOR')
+    AND COALESCE(r.is_system_role, false) = false
+  ON CONFLICT DO NOTHING
+`;
+
+let clientPortalsReady: Promise<void> | null = null;
+
+async function ensureClientPortalsTable(): Promise<void> {
+  if (!clientPortalsReady) {
+    clientPortalsReady = (async () => {
+      await pool.query(`
+        CREATE TABLE IF NOT EXISTS client_portals (
+          id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+          username TEXT NOT NULL UNIQUE,
+          password_hash TEXT NOT NULL DEFAULT '',
+          role TEXT NOT NULL,
+          status TEXT NOT NULL DEFAULT 'ACTIVE',
+          portal_token TEXT UNIQUE,
+          created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+          updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+        )
+      `);
+      try {
+        await pool.query(LEGACY_CLIENT_PORTAL_COPY_SQL);
+      } catch (err) {
+        // admin_users / portal_token may not exist on fresh installs: nothing to carry over.
+        console.warn('[client_portals] legacy account copy skipped:', (err as Error).message);
+      }
+    })().catch((err) => {
+      clientPortalsReady = null; // retry on the next call
+      throw err;
+    });
+  }
+  return clientPortalsReady;
+}
+
+async function updateLegacyAccount(
+  client: { query: (sql: string, params?: unknown[]) => Promise<{ rows: any[] }> },
+  id: string,
+  data: ClientPortalInput,
+  loginName: string,
+) {
+  const params: unknown[] = [loginName, data.status, id];
+  let setPassword = '';
+  if (data.password) {
+    params.push(await argon2.hash(data.password));
+    setPassword = ', password_hash = $4';
+  }
+  const { rows } = await client.query(
+    `UPDATE client_portals
+     SET username = $1, status = $2${setPassword}, updated_at = now()
+     WHERE id = $3
+     RETURNING id, username, role, status, created_at`,
+    params,
+  );
+  return rows[0] ?? null;
+}
+
+/**
+ * Permanently retires the `admin_users` row a legacy client-portal account was
+ * copied from (matched by the preserved id or portal token).
+ *
+ * Clearing `portal_token` removes it from the legacy copy for good: the copy only
+ * selects rows with a token, so a deleted account can never come back. The row is
+ * also set INACTIVE (inside a savepoint, so a schema without that status value
+ * cannot undo the token retirement). Runs inside the caller's transaction.
+ */
+async function retireLegacySourceAccount(
+  client: PoolClient,
+  copiedId: string,
+  portalToken: string | null,
+) {
+  const { rows: tableRows } = await client.query(
+    `SELECT 1 FROM information_schema.columns
+     WHERE table_schema = 'public' AND table_name = 'admin_users' AND column_name = 'portal_token'`,
+  );
+  if (tableRows.length === 0) return; // no legacy source on this install
+
+  const match = `(id::text = $1 OR ($2::text IS NOT NULL AND portal_token = $2::text))`;
+  await client.query(`UPDATE admin_users SET portal_token = NULL WHERE ${match}`, [copiedId, portalToken]);
+
+  await client.query('SAVEPOINT retire_legacy_status');
+  try {
+    await client.query(`UPDATE admin_users SET status = 'INACTIVE' WHERE ${match}`, [copiedId, portalToken]);
+    await client.query('RELEASE SAVEPOINT retire_legacy_status');
+  } catch {
+    await client.query('ROLLBACK TO SAVEPOINT retire_legacy_status');
+  }
+}
+
 export const clientPortalsService = {
-  async getAll() {
+  async getAll(urlContext?: PortalUrlContext) {
+    await ensureClientPortalsTable();
     const client = await pool.connect();
     try {
       const { rows } = await client.query(`
-        SELECT a.id, a.username as email, a.role, a.status, a.portal_token, a.created_at
-        FROM admin_users a
-        JOIN rbac_roles r ON a.role = r.name
-        WHERE r.is_system_role = false
-        ORDER BY a.created_at DESC
+        SELECT u.id,
+               u.lab_id,
+               l.name AS lab_name,
+               u.username,
+               u.email,
+               'Lab Admin' AS role,
+               u.status,
+               u.must_change_password,
+               u.last_login_at,
+               u.created_at
+        FROM lab_portal_users u
+        INNER JOIN labs l ON u.lab_id = l.id
+        ORDER BY u.created_at DESC
       `);
-      return rows.map((r) => ({
+      // Legacy client-portal accounts (not linked to a lab) stay visible and manageable.
+      const { rows: legacyRows } = await client.query(`
+        SELECT cp.id,
+               NULL::uuid AS lab_id,
+               NULL::text AS lab_name,
+               cp.username,
+               cp.username AS email,
+               cp.role,
+               cp.status,
+               false AS must_change_password,
+               NULL::timestamptz AS last_login_at,
+               cp.created_at,
+               true AS legacy
+        FROM client_portals cp
+        WHERE NOT EXISTS (SELECT 1 FROM lab_portal_users u WHERE u.id = cp.id)
+        ORDER BY cp.created_at DESC
+      `);
+      const loginUrl = buildClientPortalLoginUrl(undefined, urlContext);
+      return [...rows, ...legacyRows].map((r) => ({
         ...r,
-        login_url: r.portal_token ? buildClientLoginUrl(r.portal_token) : null,
+        login_url: loginUrl,
       }));
     } finally {
       client.release();
     }
   },
 
-  async create(data: ClientPortalInput) {
+  async getAvailableLabs() {
     const client = await pool.connect();
     try {
-      const cleanEmail = data.username.trim().toLowerCase();
-
-      // Check if user already exists
-      const existingUser = await client.query(
-        `SELECT id FROM admin_users WHERE LOWER(TRIM(username)) = $1 LIMIT 1`,
-        [cleanEmail]
-      );
-      if (existingUser.rows.length > 0) {
-        throw new ConflictError(
-          `An account with the email "${cleanEmail}" already exists. Please choose a different email address.`
-        );
-      }
-
-      const portalToken = crypto.randomBytes(20).toString('hex');
-      const passwordHash = data.password ? await argon2.hash(data.password) : '';
-
-      let createdUser;
-      try {
-        const { rows } = await client.query(
-          `INSERT INTO admin_users (username, password_hash, role, status, portal_token)
-           VALUES ($1, $2, $3, $4, $5)
-           RETURNING id, username as email, role, status, portal_token, created_at`,
-          [cleanEmail, passwordHash, data.role, data.status, portalToken]
-        );
-        createdUser = rows[0];
-      } catch (err: any) {
-        if (err?.code === '23505' || err?.constraint === 'admin_users_username_key') {
-          throw new ConflictError(
-            `An account with the email "${cleanEmail}" already exists. Please choose a different email address.`
-          );
-        }
-        throw err;
-      }
-
-      const loginUrl = buildClientLoginUrl(portalToken);
-
-      await sendPortalInvitationEmail({
-        toEmail: cleanEmail,
-        role: data.role,
-        password: data.password,
-        portalToken,
-        isResend: false,
-      });
-
-      return {
-        ...createdUser,
-        login_url: loginUrl,
-      };
+      const { rows } = await client.query(`
+        SELECT l.id, l.name, l.email, l.phone, l.status
+        FROM labs l
+        LEFT JOIN lab_portal_users u ON u.lab_id = l.id
+        WHERE u.id IS NULL
+        ORDER BY l.name ASC
+      `);
+      return rows;
     } finally {
       client.release();
     }
   },
 
-  async update(id: string, data: ClientPortalInput) {
+  async create(data: ClientPortalInput, urlContext?: PortalUrlContext) {
+    if (!data.lab_id) {
+      throw new ValidationError('Please select an existing Linked Lab for this Client Portal.');
+    }
+    if (!data.password) {
+      throw new ValidationError('Password is required when creating a Client Portal account.');
+    }
+
+    const email = (data.email || data.username).trim().toLowerCase();
+    const result = await labPortalService.createPortalAccount(
+      data.lab_id,
+      {
+        username: data.username.trim(),
+        email,
+        password: data.password,
+        status: data.status,
+        sendEmail: true,
+        ...(urlContext?.portalBaseUrl ? { portalBaseUrl: urlContext.portalBaseUrl } : {}),
+      },
+      urlContext,
+    );
+
+    return {
+      ...result.account,
+      role: 'Lab Admin',
+      login_url: result.login_url,
+    };
+  },
+
+  async update(id: string, data: ClientPortalInput, urlContext?: PortalUrlContext) {
+    await ensureClientPortalsTable();
     const client = await pool.connect();
     try {
-      const cleanEmail = data.username.trim().toLowerCase();
-
-      // Check if another user already has this email
-      const existingUser = await client.query(
-        `SELECT id FROM admin_users WHERE LOWER(TRIM(username)) = $1 AND id != $2 LIMIT 1`,
-        [cleanEmail, id]
-      );
-      if (existingUser.rows.length > 0) {
-        throw new ConflictError(
-          `An account with the email "${cleanEmail}" already exists. Please choose a different email address.`
-        );
-      }
-
+      const cleanUsername = data.username.trim().toLowerCase();
+      const cleanEmail = (data.email || data.username).trim().toLowerCase();
       let query: string;
       let params: unknown[];
 
       if (data.password) {
         const passwordHash = await argon2.hash(data.password);
-        query = `UPDATE admin_users SET username = $1, password_hash = $2, role = $3, status = $4 WHERE id = $5 RETURNING id, username as email, role, status, portal_token`;
-        params = [cleanEmail, passwordHash, data.role, data.status, id];
+        query = `
+          UPDATE lab_portal_users
+          SET username = $1, email = $2, password_hash = $3, status = $4, must_change_password = true, updated_at = now()
+          WHERE id = $5
+          RETURNING id, lab_id, username, email, status, must_change_password, created_at
+        `;
+        params = [cleanUsername, cleanEmail, passwordHash, data.status, id];
       } else {
-        query = `UPDATE admin_users SET username = $1, role = $2, status = $3 WHERE id = $4 RETURNING id, username as email, role, status, portal_token`;
-        params = [cleanEmail, data.role, data.status, id];
+        query = `
+          UPDATE lab_portal_users
+          SET username = $1, email = $2, status = $3, updated_at = now()
+          WHERE id = $4
+          RETURNING id, lab_id, username, email, status, must_change_password, created_at
+        `;
+        params = [cleanUsername, cleanEmail, data.status, id];
       }
 
-      let user;
-      try {
-        const { rows } = await client.query(query, params);
-        if (rows.length === 0) throw new NotFoundError('User not found');
-        user = rows[0];
-      } catch (err: any) {
-        if (err?.code === '23505' || err?.constraint === 'admin_users_username_key') {
-          throw new ConflictError(
-            `An account with the email "${cleanEmail}" already exists. Please choose a different email address.`
-          );
-        }
-        throw err;
+      const { rows } = await client.query(query, params);
+      if (rows.length === 0) {
+        const legacy = await updateLegacyAccount(client, id, data, cleanEmail);
+        if (!legacy) throw new NotFoundError('Client portal record not found');
+        return {
+          ...legacy,
+          lab_id: null,
+          lab_name: '',
+          email: legacy.username,
+          legacy: true,
+          login_url: buildClientPortalLoginUrl(undefined, urlContext),
+        };
       }
-      
+
+      const { rows: labRows } = await client.query(`SELECT name FROM labs WHERE id = $1`, [rows[0].lab_id]);
       return {
-        ...user,
-        login_url: user.portal_token ? buildClientLoginUrl(user.portal_token) : null,
+        ...rows[0],
+        lab_name: labRows[0]?.name || '',
+        role: 'Lab Admin',
+        login_url: buildClientPortalLoginUrl(undefined, urlContext),
       };
     } finally {
       client.release();
@@ -259,70 +395,98 @@ export const clientPortalsService = {
   },
 
   async delete(id: string) {
+    await ensureClientPortalsTable();
     const client = await pool.connect();
     try {
-      await client.query(`DELETE FROM admin_users WHERE id = $1`, [id]);
-      return true;
+      const labRes = await client.query(`DELETE FROM lab_portal_users WHERE id = $1 RETURNING id`, [id]);
+      if ((labRes.rowCount ?? 0) > 0) return true;
+
+      // Legacy account: delete the copy AND retire its admin_users source in one
+      // transaction. Otherwise LEGACY_CLIENT_PORTAL_COPY_SQL (which copies every
+      // admin_users row that still has a portal_token) would bring it back, with its
+      // old status, password and invitation link, on the next startup / first use.
+      await client.query('BEGIN');
+      try {
+        const res = await client.query(
+          `DELETE FROM client_portals WHERE id = $1 RETURNING id, portal_token`,
+          [id],
+        );
+        if (res.rowCount === 0) {
+          throw new NotFoundError('Client portal record not found');
+        }
+        await retireLegacySourceAccount(client, String(res.rows[0].id), res.rows[0].portal_token ?? null);
+        await client.query('COMMIT');
+        return true;
+      } catch (err) {
+        await client.query('ROLLBACK');
+        throw err;
+      }
     } finally {
       client.release();
     }
   },
 
-  async resendInvite(id: string) {
-    const client = await pool.connect();
-    try {
-      const { rows } = await client.query(
-        `SELECT a.id, a.username, a.role, a.status, a.portal_token, r.is_system_role
-         FROM admin_users a
-         LEFT JOIN rbac_roles r ON a.role = r.name
-         WHERE a.id = $1`,
-        [id]
-      );
+  async resendInvite(id: string, urlContext?: PortalUrlContext) {
+    // Single pooled queries only: no connection is held while awaiting
+    // labPortalService, which acquires its own (holding one here could exhaust the
+    // pool under concurrent resends).
+    const { rows } = await pool.query(
+      `SELECT u.id, u.lab_id, u.email, u.username
+       FROM lab_portal_users u
+       WHERE u.id = $1`,
+      [id],
+    );
 
-      if (rows.length === 0) {
-        throw new NotFoundError('Client account not found');
-      }
-
-      const user = rows[0];
-      if (user.role === 'SUPER_ADMIN' || user.is_system_role === true) {
-        throw new Error('Cannot send client portal invite to an administrator account');
-      }
-
-      let portalToken = user.portal_token as string | null;
-      if (!portalToken) {
-        portalToken = crypto.randomBytes(20).toString('hex');
-        await client.query(`UPDATE admin_users SET portal_token = $1 WHERE id = $2`, [portalToken, id]);
-      }
-
-      const loginUrl = buildClientLoginUrl(portalToken);
-
-      await sendPortalInvitationEmail({
-        toEmail: user.username,
-        role: user.role,
-        portalToken,
-        isResend: true,
-      });
-
+    if (rows.length > 0) {
+      const record = rows[0];
+      await labPortalService.resendPortalInvite(record.lab_id, urlContext);
       return {
         success: true,
-        email: user.username,
-        role: user.role,
-        portal_token: portalToken,
-        login_url: loginUrl,
+        email: record.email,
+        username: record.username,
+        role: 'Lab Admin',
+        login_url: buildClientPortalLoginUrl(undefined, urlContext),
       };
-    } finally {
-      client.release();
     }
+
+    // Legacy (not lab-linked) client-portal account: re-send its own invitation link.
+    await ensureClientPortalsTable();
+    const { rows: legacyRows } = await pool.query(
+      `UPDATE client_portals
+       SET portal_token = COALESCE(portal_token, $2), updated_at = now()
+       WHERE id = $1
+       RETURNING id, username, role, portal_token`,
+      [id, crypto.randomBytes(24).toString('hex')],
+    );
+    if (legacyRows.length === 0) {
+      throw new NotFoundError('Client portal record not found');
+    }
+    const legacy = legacyRows[0];
+    await sendPortalInvitationEmail({
+      toEmail: legacy.username,
+      role: legacy.role,
+      portalToken: legacy.portal_token,
+      isResend: true,
+      urlContext,
+    });
+    return {
+      success: true,
+      email: legacy.username,
+      username: legacy.username,
+      role: legacy.role,
+      login_url: buildClientPortalLoginUrl(legacy.portal_token, urlContext),
+    };
   },
 
   async verifyPortalToken(token: string) {
+    await ensureClientPortalsTable();
     const client = await pool.connect();
     try {
       const { rows } = await client.query(
-        `SELECT a.id, a.username as email, a.role, a.status, r.is_system_role
-         FROM admin_users a
-         LEFT JOIN rbac_roles r ON a.role = r.name
-         WHERE a.portal_token = $1`,
+        `SELECT cp.id, cp.username as email, cp.role, cp.status, r.is_system_role
+         FROM client_portals cp
+         LEFT JOIN rbac_roles r ON cp.role = r.name
+         WHERE cp.portal_token = $1`,
         [token]
       );
 
@@ -350,6 +514,7 @@ export const clientPortalsService = {
   },
 
   async clientLogin(params: { username?: string | undefined; passwordPlain: string; portalToken?: string | undefined }) {
+    await ensureClientPortalsTable();
     const { username, passwordPlain, portalToken } = params;
     const client = await pool.connect();
     try {
@@ -358,18 +523,18 @@ export const clientPortalsService = {
 
       if (portalToken && (!username || username.trim() === '')) {
         query = `
-          SELECT a.id, a.username, a.password_hash, a.role, a.status, a.portal_token, r.is_system_role
-          FROM admin_users a
-          LEFT JOIN rbac_roles r ON a.role = r.name
-          WHERE a.portal_token = $1
+          SELECT cp.id, cp.username, cp.password_hash, cp.role, cp.status, cp.portal_token, r.is_system_role
+          FROM client_portals cp
+          LEFT JOIN rbac_roles r ON cp.role = r.name
+          WHERE cp.portal_token = $1
         `;
         queryParams = [portalToken];
       } else {
         query = `
-          SELECT a.id, a.username, a.password_hash, a.role, a.status, a.portal_token, r.is_system_role
-          FROM admin_users a
-          LEFT JOIN rbac_roles r ON a.role = r.name
-          WHERE lower(a.username) = lower($1)
+          SELECT cp.id, cp.username, cp.password_hash, cp.role, cp.status, cp.portal_token, r.is_system_role
+          FROM client_portals cp
+          LEFT JOIN rbac_roles r ON cp.role = r.name
+          WHERE lower(cp.username) = lower($1)
         `;
         queryParams = [username];
       }

@@ -75,6 +75,7 @@ export class PatientMedicalHistoryService {
       title: string;
       notes?: string | null | undefined;
       medical_history_id?: string | null | undefined;
+      previous_visit_id?: string | null | undefined;
       document_date?: string | null | undefined;
       file_url?: string | null | undefined;
       file_name?: string | null | undefined;
@@ -88,6 +89,16 @@ export class PatientMedicalHistoryService {
     let fileName = params.file_name || 'document';
     let fileType = params.file_type || 'application/octet-stream';
     let fileSize = params.file_size || 0;
+
+    // Validate the visit link before anything is uploaded, so a bad ID never
+    // leaves an orphaned file in storage.
+    const previousVisitId = params.previous_visit_id || null;
+    if (
+      previousVisitId &&
+      !(await patientMedicalHistoryRepository.previousVisitBelongsToPatient(previousVisitId, patientId))
+    ) {
+      throw new ValidationError('The selected visit does not belong to this patient.');
+    }
 
     if (params.file) {
       const file = params.file;
@@ -110,6 +121,7 @@ export class PatientMedicalHistoryService {
       patientId,
       {
         medical_history_id: params.medical_history_id || null,
+        previous_visit_id: previousVisitId,
         document_type: params.document_type,
         title: params.title || fileName,
         file_name: fileName,
@@ -122,6 +134,10 @@ export class PatientMedicalHistoryService {
       },
       user,
     );
+  }
+
+  async getDocumentById(documentId: string): Promise<PatientMedicalDocument | null> {
+    return patientMedicalHistoryRepository.getDocumentById(documentId);
   }
 
   async deleteDocument(documentId: string): Promise<boolean> {

@@ -122,8 +122,13 @@ export const rbacController = {
   async updatePortalModules(req: Request, res: Response) {
     try {
       const rawPortalType = String(req.params['portalType'] ?? '').trim().toUpperCase();
-      if (rawPortalType !== 'PATIENT' && rawPortalType !== 'DOCTOR' && rawPortalType !== 'ADMIN') {
-        sendBadRequest(res, 'portalType must be PATIENT, DOCTOR, or ADMIN');
+      if (
+        rawPortalType !== 'PATIENT' &&
+        rawPortalType !== 'DOCTOR' &&
+        rawPortalType !== 'ADMIN' &&
+        rawPortalType !== 'COMMON'
+      ) {
+        sendBadRequest(res, 'portalType must be COMMON, PATIENT, DOCTOR, or ADMIN');
         return;
       }
       const parsed = z

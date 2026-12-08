@@ -621,6 +621,9 @@ export class PatientsService {
   async deletePatient(id: string) {
     const client = await pool.connect();
     try {
+      // Previous visits are stored on the patient row (patients.previous_visits)
+      // and patient_medical_documents references patients with ON DELETE
+      // CASCADE, so one statement removes the patient, its visits and documents.
       const { rowCount } = await client.query(
         'DELETE FROM patients WHERE id = $1',
         [id],

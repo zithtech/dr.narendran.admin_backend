@@ -294,8 +294,8 @@ async function assertCallerCanAccessKey(
 
 /**
  * Authenticated Storage Proxy
- * Streams authorized media/document keys strictly from contained local `uploads/`
- * or our configured S3/R2 storage bucket.
+ * Streams authorized media/document keys from our configured S3/R2 storage bucket
+ * (never from the container disk).
  */
 export async function proxyImage(req: Request, res: Response): Promise<void> {
   if (!req.user) {
@@ -316,15 +316,27 @@ export async function proxyImage(req: Request, res: Response): Promise<void> {
 
   await assertCallerCanAccessKey(req.user, cleanKey);
 
+  // Object storage only. Stored keys exist both with and without the historical
+  // `uploads/` prefix, so try the exact key first, then the other form.
   const keyCandidates = cleanKey.startsWith('uploads/')
     ? [cleanKey, cleanKey.replace(/^uploads\//, '')]
     : [cleanKey, `uploads/${cleanKey}`];
 
-  const localKey = keyCandidates.find((k) => s3Service.hasLocalFile(k));
-  const keyToStream = localKey || cleanKey;
-
+  let keyToStream = cleanKey;
   try {
-    const { stream, contentType } = await s3Service.getObjectStream(keyToStream);
+    let found: Awaited<ReturnType<typeof s3Service.getObjectStream>> | null = null;
+    let lastErr: unknown = null;
+    for (const candidate of keyCandidates) {
+      try {
+        found = await s3Service.getObjectStream(candidate);
+        keyToStream = candidate;
+        break;
+      } catch (err) {
+        lastErr = err;
+      }
+    }
+    if (!found) throw lastErr ?? new Error('Object not found');
+    const { stream, contentType } = found;
     res.setHeader('Content-Type', contentType || 'image/jpeg');
     res.setHeader('Cache-Control', 'private, max-age=3600');
     res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');

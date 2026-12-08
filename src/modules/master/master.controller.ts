@@ -143,7 +143,7 @@ export const MasterController = {
           email: user.email || 'master@drnarendran.com',
           role: MASTER_ADMIN_ROLE,
           tokenVersion: 0,
-        });
+        }, { expiresIn: env.WEB_SESSION_EXPIRES_IN });
 
         res.json({ token, role: user.role, name: user.name, email: user.email });
       } finally {

@@ -350,7 +350,7 @@ export class LabPortalService {
         type: 'LAB_PORTAL_CLIENT',
       };
 
-      const token = jwt.sign(payload, env.JWT_SECRET, { expiresIn: '7d' });
+      const token = jwt.sign(payload, env.JWT_SECRET, { expiresIn: env.WEB_SESSION_EXPIRES_IN as any });
 
       return {
         token,
@@ -1212,16 +1212,12 @@ export class LabPortalService {
       const folder = prescriptionLabTestId || 'external';
       const storageKey = `lab_reports/${actualPatientId}/${folder}/${Date.now()}_${sanitizedFileName}`;
 
-      let uploadResult: { fileUrl: string; key: string };
-      try {
-        uploadResult = await s3Service.uploadBuffer(storageKey, file.buffer, mimeType);
-      } catch (uploadErr) {
-        console.warn('[LabPortal] S3 direct upload fallback:', uploadErr);
-        uploadResult = {
-          fileUrl: `https://s3.local/${storageKey}`,
-          key: storageKey,
-        };
-      }
+      // Object storage only: a failed upload throws (503) instead of saving a fake URL.
+      const uploadResult: { fileUrl: string; key: string } = await s3Service.uploadBuffer(
+        storageKey,
+        file.buffer,
+        mimeType,
+      );
 
       const rDate = reportDate && reportDate.trim() ? reportDate.trim() : new Date().toISOString().split('T')[0];
 

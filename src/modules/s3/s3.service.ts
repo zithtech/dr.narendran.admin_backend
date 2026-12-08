@@ -1,15 +1,21 @@
-import fs from 'node:fs';
 import path from 'node:path';
 import type { Readable } from 'node:stream';
-import { fileURLToPath } from 'node:url';
 
 import { GetObjectCommand, PutObjectCommand, S3 } from '@aws-sdk/client-s3';
 import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
 
 import { env } from '@/config/env.js';
+import { ServiceUnavailableError } from '@/http/errors.js';
+import { logger } from '@/lib/logger.js';
 
-const __filename = fileURLToPath(import.meta.url);
-const __dirname = path.dirname(__filename);
+/**
+ * Object storage (Cloudflare R2 / AWS S3) - the ONLY place uploaded files live.
+ *
+ * Nothing is written to or read from the container disk: a local copy would be
+ * lost on every redeploy, differ between instances, and (via the old /uploads
+ * static mount) was served without authentication. A failed upload throws
+ * ServiceUnavailableError (503) instead of reporting success with a local URL.
+ */
 
 function getContentTypeFromKey(key: string): string {
   const ext = path.extname(key).toLowerCase();
@@ -38,11 +44,8 @@ export class S3Service {
   private s3: S3;
   private bucketName: string;
   private isR2: boolean;
-  private localUploadsDir: string;
 
   constructor() {
-    this.localUploadsDir = path.resolve(process.cwd(), 'uploads');
-
     // Cloudflare R2 is preferred if configured
     if (env.R2_ACCOUNT_ID || env.R2_ACCESS_KEY_ID || env.R2_ENDPOINT) {
       this.isR2 = true;
@@ -81,120 +84,44 @@ export class S3Service {
     return this.bucketName;
   }
 
-  getLocalFilePath(key: string): string {
-    if (!key || typeof key !== 'string' || key.includes('\0')) {
-      throw new Error('Invalid storage key');
+  private objectUrl(key: string): string {
+    if (this.isR2 && env.R2_PUBLIC_URL) {
+      return `${env.R2_PUBLIC_URL.replace(/\/$/, '')}/${key}`;
     }
-    if (/^[a-zA-Z]:/.test(key) || key.startsWith('\\\\')) {
-      throw new Error('Storage key resolves outside uploads directory');
+    const region = env.AWS_REGION || 'ap-south-2';
+    if (this.isR2) {
+      return `https://${this.bucketName}.r2.cloudflarestorage.com/${key}`;
     }
-
-    const normalized = key.replace(/\\/g, '/').replace(/^\/+/, '');
-    const segments = normalized.split('/').filter(Boolean);
-    if (segments.length === 0 || segments.some((seg) => seg === '.' || seg === '..')) {
-      throw new Error('Storage key resolves outside uploads directory');
+    if (this.bucketName.includes('.')) {
+      // Dotted bucket names break the virtual-hosted TLS wildcard cert: use path-style.
+      return `https://s3.${region}.amazonaws.com/${this.bucketName}/${key}`;
     }
-
-    const uploadsRoot = path.resolve(this.localUploadsDir);
-    const isWithinUploads = (targetPath: string): boolean => {
-      const resolved = path.resolve(targetPath);
-      const rel = path.relative(uploadsRoot, resolved);
-      if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) {
-        return false;
-      }
-      if (fs.existsSync(resolved)) {
-        try {
-          const realRoot = fs.realpathSync(uploadsRoot);
-          const realTarget = fs.realpathSync(resolved);
-          const realRel = path.relative(realRoot, realTarget);
-          return Boolean(realRel && !realRel.startsWith('..') && !path.isAbsolute(realRel));
-        } catch {
-          return false;
-        }
-      }
-      return true;
-    };
-
-    const candidates: string[] = [path.resolve(uploadsRoot, normalized)];
-    if (normalized.startsWith('uploads/')) {
-      const withoutPrefix = normalized.replace(/^uploads\//, '');
-      if (withoutPrefix) {
-        candidates.push(path.resolve(uploadsRoot, withoutPrefix));
-      }
-    }
-    candidates.push(path.resolve(uploadsRoot, 'uploads', normalized));
-
-    for (const candidate of candidates) {
-      if (isWithinUploads(candidate) && fs.existsSync(candidate)) {
-        return candidate;
-      }
-    }
-
-    const defaultCandidate = candidates[0]!;
-    if (!isWithinUploads(defaultCandidate)) {
-      throw new Error('Storage key resolves outside uploads directory');
-    }
-    return defaultCandidate;
-  }
-
-  hasLocalFile(key: string): boolean {
-    try {
-      const localPath = this.getLocalFilePath(key);
-      return fs.existsSync(localPath) && fs.statSync(localPath).isFile();
-    } catch {
-      return false;
-    }
+    return `https://${this.bucketName}.s3.${region}.amazonaws.com/${key}`;
   }
 
   /**
-   * Upload a Buffer directly to Cloudflare R2 / AWS S3 with local disk fallback
+   * Upload a Buffer to Cloudflare R2 / AWS S3.
+   * Throws ServiceUnavailableError when the object could not be stored.
    */
   async uploadBuffer(
     key: string,
     buffer: Buffer,
     contentType = 'application/pdf',
   ): Promise<{ fileUrl: string; key: string }> {
-    // 1. ALWAYS persist locally first as a guaranteed safety net
     try {
-      const localPath = this.getLocalFilePath(key);
-      await fs.promises.mkdir(path.dirname(localPath), { recursive: true });
-      await fs.promises.writeFile(localPath, buffer);
-    } catch (fsErr) {
-      console.warn('[S3Service] Could not persist to local storage:', fsErr);
+      await this.s3.send(
+        new PutObjectCommand({
+          Bucket: this.bucketName,
+          Key: key,
+          Body: buffer,
+          ContentType: contentType,
+        }),
+      );
+    } catch (err) {
+      logger.error({ err, key }, 'Object storage upload failed');
+      throw new ServiceUnavailableError('Could not upload the file to storage. Please try again.');
     }
-
-    // 2. Attempt cloud upload to Cloudflare R2 / AWS S3
-    try {
-      const command = new PutObjectCommand({
-        Bucket: this.bucketName,
-        Key: key,
-        Body: buffer,
-        ContentType: contentType,
-      });
-      await this.s3.send(command);
-
-      if (this.isR2 && env.R2_PUBLIC_URL) {
-        return { fileUrl: `${env.R2_PUBLIC_URL.replace(/\/$/, '')}/${key}`, key };
-      }
-
-      const region = env.AWS_REGION || 'ap-south-2';
-      let fileUrl = '';
-      if (this.isR2) {
-        fileUrl = `https://${this.bucketName}.r2.cloudflarestorage.com/${key}`;
-      } else if (this.bucketName.includes('.')) {
-        // When bucket name contains dots, virtual-hosted style fails TLS wildcard cert (*.s3.region.amazonaws.com).
-        // Use standard AWS path-style URL.
-        fileUrl = `https://s3.${region}.amazonaws.com/${this.bucketName}/${key}`;
-      } else {
-        fileUrl = `https://${this.bucketName}.s3.${region}.amazonaws.com/${key}`;
-      }
-
-      return { fileUrl, key };
-    } catch (cloudErr: unknown) {
-      const msg = cloudErr instanceof Error ? cloudErr.message : String(cloudErr);
-      console.warn(`[S3Service] Cloud storage upload skipped/failed (${msg}). Document safely stored in local uploads.`);
-      return { fileUrl: `/api/proxy/image?key=${encodeURIComponent(key)}`, key };
-    }
+    return { fileUrl: this.objectUrl(key), key };
   }
 
   async getUploadUrl(
@@ -208,39 +135,22 @@ export class S3Service {
         Key: key,
         ContentType: contentType,
       });
-
       const uploadUrl = await getSignedUrl(this.s3, command, { expiresIn });
-      const region = env.AWS_REGION || 'ap-south-2';
-      let fileUrl = '';
-      if (this.isR2) {
-        fileUrl = `https://${this.bucketName}.r2.cloudflarestorage.com/${key}`;
-      } else if (this.bucketName.includes('.')) {
-        fileUrl = `https://s3.${region}.amazonaws.com/${this.bucketName}/${key}`;
-      } else {
-        fileUrl = `https://${this.bucketName}.s3.${region}.amazonaws.com/${key}`;
-      }
-
-      return { uploadUrl, fileUrl, key };
-    } catch {
-      return {
-        uploadUrl: '',
-        fileUrl: `/api/proxy/image?key=${encodeURIComponent(key)}`,
-        key,
-      };
+      return { uploadUrl, fileUrl: this.objectUrl(key), key };
+    } catch (err) {
+      logger.error({ err, key }, 'Could not create a presigned upload URL');
+      throw new ServiceUnavailableError('Could not prepare the upload. Please try again.');
     }
   }
 
   /**
-   * Generate a pre-signed URL for reading a file (GET) or return local route
+   * Generate a pre-signed URL for reading a file (GET). If signing fails, returns the
+   * authenticated proxy route, which streams from object storage (never local disk).
    */
   async getReadUrl(rawKey: string, expiresIn = 3600): Promise<string> {
     let key = rawKey.replace(/^\/+/, '');
     if (this.bucketName && key.startsWith(`${this.bucketName}/`)) {
       key = key.slice(this.bucketName.length + 1);
-    }
-
-    if (this.hasLocalFile(key)) {
-      return `/api/proxy/image?key=${encodeURIComponent(key)}`;
     }
 
     if (this.isR2 && env.R2_PUBLIC_URL) {
@@ -259,24 +169,17 @@ export class S3Service {
   }
 
   /**
-   * Stream object from local disk or Cloudflare R2 / AWS S3
+   * Stream an object from Cloudflare R2 / AWS S3.
    */
   async getObjectStream(
     key: string,
   ): Promise<{ stream: Readable; contentType: string }> {
-    const localPath = this.getLocalFilePath(key);
-    if (fs.existsSync(localPath)) {
-      return {
-        stream: fs.createReadStream(localPath),
-        contentType: getContentTypeFromKey(key),
-      };
-    }
-
-    const command = new GetObjectCommand({
-      Bucket: this.bucketName,
-      Key: key,
-    });
-    const response = await this.s3.send(command);
+    const response = await this.s3.send(
+      new GetObjectCommand({
+        Bucket: this.bucketName,
+        Key: key,
+      }),
+    );
     return {
       stream: response.Body as Readable,
       contentType: response.ContentType ?? getContentTypeFromKey(key),
@@ -284,26 +187,17 @@ export class S3Service {
   }
 
   /**
-   * Delete an object from local disk and Cloudflare R2 / S3
+   * Delete an object from Cloudflare R2 / AWS S3. Best-effort: callers use it for
+   * cleanup after the database change, so a failure is logged, not thrown.
    */
   async deleteFile(key: string): Promise<void> {
-    const localPath = this.getLocalFilePath(key);
-    if (fs.existsSync(localPath)) {
-      try {
-        await fs.promises.unlink(localPath);
-      } catch (err) {
-        console.warn(`[S3Service] Failed to delete local file ${localPath}:`, err);
-      }
-    }
-
     try {
       await this.s3.deleteObject({
         Bucket: this.bucketName,
         Key: key,
       });
-    } catch (cloudErr: unknown) {
-      const msg = cloudErr instanceof Error ? cloudErr.message : String(cloudErr);
-      console.warn(`[S3Service] Cloud storage delete skipped/failed (${msg}).`);
+    } catch (err) {
+      logger.warn({ err, key }, 'Object storage delete failed');
     }
   }
 }

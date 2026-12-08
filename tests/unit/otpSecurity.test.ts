@@ -100,7 +100,7 @@ describe('OTP response & bypass security controls', () => {
     const hash = await argon2.hash('654321', { timeCost: 2, memoryCost: 15360 });
     mockQuery
       .mockResolvedValueOnce([{ id: 'otp-row-1', otp_hash: hash }]) // candidates
-      .mockResolvedValueOnce([]) // UPDATE consumed_at
+      .mockResolvedValueOnce([{ id: 'otp-row-1' }]) // UPDATE consumed_at ... RETURNING id
       .mockResolvedValue([]); // createUserSession
 
     mockQueryOne

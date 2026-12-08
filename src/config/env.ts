@@ -34,6 +34,13 @@ const envSchema = z.object({
 
   /* Only required when NODE_ENV=test; see the refinement below. */
   TEST_DATABASE_URL: z.string().min(1).optional(),
+  /* Connection string for the API at runtime. Must be a NON-superuser role
+     without BYPASSRLS, otherwise Postgres skips every row-level-security policy.
+     DATABASE_URL stays the owner/superuser login used by migrations
+     (node-pg-migrate reads DATABASE_URL). Falls back to DATABASE_URL if unset. */
+  APP_DATABASE_URL: z.string().min(1).optional(),
+  /* When true, refuse to start if the runtime role bypasses RLS. */
+  DB_REQUIRE_RLS: booleanFromEnv.default(false),
 
   /* `.default()` sits after `.transform()`, so it supplies the OUTPUT value
      (a boolean) for a missing variable, not the raw "true"/"false" string. */
@@ -45,6 +52,10 @@ const envSchema = z.object({
      the quiet way JWT auth becomes forgeable, so it is enforced, not advised. */
   JWT_SECRET: z.string().min(32, 'JWT_SECRET must be at least 32 characters'),
   JWT_EXPIRES_IN: z.string().min(1).default('7d'),
+  /* Lifetime for browser sessions (admin web, master, lab and client portals).
+     Browser tokens live in localStorage, where any XSS can read them, so they
+     are kept short. JWT_EXPIRES_IN still applies to the mobile apps. */
+  WEB_SESSION_EXPIRES_IN: z.string().min(1).default('12h'),
 
   /* 'silent' is a real pino level and the only sane setting for a test run,
      where log output is noise that buries the assertion failures. */
@@ -150,7 +161,7 @@ const raw = parsed.data;
  */
 function resolveDatabaseUrl(): string {
   if (raw.NODE_ENV !== 'test') {
-    return raw.DATABASE_URL;
+    return raw.APP_DATABASE_URL || raw.DATABASE_URL;
   }
 
   if (!raw.TEST_DATABASE_URL) {

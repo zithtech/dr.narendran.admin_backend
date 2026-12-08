@@ -34,6 +34,12 @@ declare global {
         rbacRole?: string | undefined;
         isMasterAdmin?: boolean | undefined;
       };
+
+      /**
+       * Row-level-security scope from the verified access token, set by the
+       * auth middleware. Never derived from the body, query or headers.
+       */
+      tenantScope?: import('@/db/tenantContext.js').TenantScope;
     }
   }
 }

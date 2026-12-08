@@ -1,8 +1,10 @@
 /* eslint-disable */
 // @ts-nocheck
+import { resolveHomeTenantId } from './currentTenant.js';
 import type { Request, Response } from 'express';
 import { z } from 'zod';
 import { tenantAuthService } from './tenant.auth.service.js';
+import { env } from '@/config/env.js';
 import { signAccessToken } from '@/modules/auth/tokens.js';
 import { scheduleOnboardingEmail } from '@/modules/onboarding/onboardingEmail.service.js';
 import { settingsService } from '@/modules/settings/settings.service.js';
@@ -51,7 +53,8 @@ export const TenantAuthController = {
         email: user.username || 'admin@drnarendran.com',
         role,
         tokenVersion: 0,
-      });
+        tenantId: user.tenantId,
+      }, { expiresIn: env.WEB_SESSION_EXPIRES_IN });
 
       let settings: any = null;
       try {
@@ -114,7 +117,8 @@ export const TenantAuthController = {
         email: user.username || 'admin@drnarendran.com',
         role,
         tokenVersion: 0,
-      });
+        tenantId: await resolveHomeTenantId(),
+      }, { expiresIn: env.WEB_SESSION_EXPIRES_IN });
 
       let settings: any = null;
       try {
@@ -175,6 +179,7 @@ export const TenantAuthController = {
         email: user.username || 'patient@drnarendran.com',
         role: 'patient',
         tokenVersion: 0,
+        tenantId: await resolveHomeTenantId(),
       });
 
       let settings: any = null;

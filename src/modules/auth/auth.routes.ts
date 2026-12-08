@@ -53,14 +53,17 @@ authRouter.post(
 );
 authRouter.post(
   '/otp/send',
+  loginRateLimiter,
   ...handler({ body: sendOtpSchema }, authController.sendOtp),
 );
 authRouter.post(
   '/otp/resend',
+  loginRateLimiter,
   ...handler({ body: sendOtpSchema }, authController.sendOtp),
 );
 authRouter.post(
   '/otp/verify',
+  loginRateLimiter,
   ...handler({ body: verifyOtpSchema }, authController.verifyOtp),
 );
 

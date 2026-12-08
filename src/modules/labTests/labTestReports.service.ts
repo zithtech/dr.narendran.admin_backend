@@ -416,13 +416,12 @@ export async function uploadPrescribedLabReport(
   const sanitizedFileName = file.fileName.replace(/[^a-zA-Z0-9._-]/g, '_');
   const storageKey = `lab_reports/${primaryId}/${prescriptionLabTestId}/${Date.now()}_${sanitizedFileName}`;
 
-  let uploadResult: { fileUrl: string; key: string };
-  try {
-    uploadResult = await s3Service.uploadBuffer(storageKey, file.buffer, mimeType);
-  } catch (err) {
-    const fileUrl = `https://s3.local/${storageKey}`;
-    uploadResult = { fileUrl, key: storageKey };
-  }
+  // Object storage only: a failed upload throws (503) and no report row is created.
+  const uploadResult: { fileUrl: string; key: string } = await s3Service.uploadBuffer(
+    storageKey,
+    file.buffer,
+    mimeType,
+  );
 
   try {
     const insertSql = `
@@ -551,13 +550,12 @@ export async function uploadExternalLabReport(
   const sanitizedFileName = file.fileName.replace(/[^a-zA-Z0-9._-]/g, '_');
   const storageKey = `lab_reports/${primaryId}/external/${Date.now()}_${sanitizedFileName}`;
 
-  let uploadResult: { fileUrl: string; key: string };
-  try {
-    uploadResult = await s3Service.uploadBuffer(storageKey, file.buffer, mimeType);
-  } catch (err) {
-    const fileUrl = `https://s3.local/${storageKey}`;
-    uploadResult = { fileUrl, key: storageKey };
-  }
+  // Object storage only: a failed upload throws (503) and no report row is created.
+  const uploadResult: { fileUrl: string; key: string } = await s3Service.uploadBuffer(
+    storageKey,
+    file.buffer,
+    mimeType,
+  );
 
   try {
     const insertSql = `

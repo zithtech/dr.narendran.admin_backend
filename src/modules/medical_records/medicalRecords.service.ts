@@ -1,5 +1,3 @@
-import fs from 'node:fs';
-import path from 'node:path';
 import type { Readable } from 'node:stream';
 import { ConflictError, NotFoundError, ValidationError } from '@/http/errors.js';
 import { s3Service } from '@/modules/s3/s3.service.js';
@@ -124,24 +122,9 @@ export class MedicalRecordsService {
     const sanitizedFileName = (file.originalname || 'document').replace(/[^a-zA-Z0-9._-]/g, '_');
     const storageKey = `lab_reports/${patientId}/${prescriptionLabTestId || 'external'}/${Date.now()}_${sanitizedFileName}`;
 
-    // Always persist to local uploads directory first
-    const localUploadPath = path.resolve(process.cwd(), 'uploads', storageKey);
-    try {
-      await fs.promises.mkdir(path.dirname(localUploadPath), { recursive: true });
-      await fs.promises.writeFile(localUploadPath, file.buffer);
-    } catch (fsErr) {
-      console.warn('[MedicalRecordsService] Could not persist to local storage:', fsErr);
-    }
-
-    let uploadResult: { fileUrl: string; key: string };
-    try {
-      uploadResult = await s3Service.uploadBuffer(storageKey, file.buffer, mimeType);
-    } catch {
-      uploadResult = {
-        fileUrl: `/api/medical-records/storage/${encodeURIComponent(storageKey)}`,
-        key: storageKey,
-      };
-    }
+    // Object storage only. If the upload fails, uploadBuffer throws (503) and no
+    // record is created, so the caller sees the failure and can retry.
+    const uploadResult = await s3Service.uploadBuffer(storageKey, file.buffer, mimeType);
 
     try {
       const record = await medicalRecordsRepository.insertRecord({
@@ -250,17 +233,7 @@ export class MedicalRecordsService {
     const fileName = record.fileName || `${record.testName}.pdf`;
     const mimeType = record.fileType || 'application/pdf';
 
-    // 1. Check local file on disk
-    if (record.storageKey && s3Service.hasLocalFile(record.storageKey)) {
-      const localPath = s3Service.getLocalFilePath(record.storageKey);
-      return {
-        stream: fs.createReadStream(localPath),
-        mimeType,
-        fileName,
-      };
-    }
-
-    // 2. Try fetching from cloud storage (S3 / R2)
+    // 1. Fetch from object storage (S3 / R2)
     if (record.storageKey) {
       try {
         const { stream, contentType } = await s3Service.getObjectStream(decodeURIComponent(record.storageKey));
@@ -274,7 +247,7 @@ export class MedicalRecordsService {
       }
     }
 
-    // 3. Fallback: If cloud S3 fails (e.g. InvalidAccessKeyId) and local file is missing,
+    // 2. Fallback: if object storage fails (e.g. InvalidAccessKeyId),
     // generate an official clinical report PDF summary so the user is never stuck with an XML error
     try {
       const fallbackHtml = `

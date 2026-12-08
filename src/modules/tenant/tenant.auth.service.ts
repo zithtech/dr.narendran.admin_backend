@@ -67,7 +67,7 @@ export class TenantAuthService {
     try {
       const { rows } = await client.query(
         `
-        SELECT a.id, a.username, a.password_hash, a.role, a.status, t.database_name 
+        SELECT a.id, a.username, a.password_hash, a.role, a.status, t.database_name, a.tenant_id::text AS tenant_id
         FROM tenant_admin_master_login a
         JOIN tenants t ON a.tenant_id = t.id
         WHERE a.username = $1 AND t.tenant_code = $2
@@ -95,6 +95,7 @@ export class TenantAuthService {
         role: user.role,
         tenantCode,
         databaseName: user.database_name,
+        tenantId: user.tenant_id as string,
       };
     } finally {
       client.release();

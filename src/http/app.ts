@@ -1,6 +1,5 @@
 /* eslint-disable */
 // @ts-nocheck
-import path from 'node:path';
 
 import cors from 'cors';
 import express, { type Express } from 'express';
@@ -93,8 +92,8 @@ export function buildApp(): Express {
   app.use(express.json({ limit: '100kb' }));
   app.use(express.urlencoded({ extended: false, limit: '100kb' }));
 
-  /* Static serving for profile images and uploads */
-  app.use('/uploads', express.static(path.join(process.cwd(), 'uploads')));
+  /* No static /uploads mount: uploaded files live only in object storage (S3/R2)
+     and are read through authenticated routes or short-lived presigned URLs. */
 
   /* 6. Broad rate limit across the whole API. The tighter login-specific
         limiter is mounted on that route in auth.routes.ts. */

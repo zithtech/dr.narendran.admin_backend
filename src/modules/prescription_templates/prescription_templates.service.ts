@@ -1,6 +1,4 @@
-import fs from "node:fs";
 import net from "node:net";
-import path from "node:path";
 import puppeteer, { type Page } from "puppeteer";
 import { env } from "@/config/env.js";
 import { pool } from "@/db/pool.js";
@@ -15,83 +13,6 @@ const ALLOWED_IMAGE_MIME_TYPES = new Set([
   "image/gif",
   "image/svg+xml",
 ]);
-
-const ALLOWED_IMAGE_EXTENSIONS = new Set([
-  ".png",
-  ".jpg",
-  ".jpeg",
-  ".webp",
-  ".gif",
-  ".svg",
-]);
-
-function getImageMimeTypeForExtension(ext: string): string | null {
-  switch (ext.toLowerCase()) {
-    case ".png":
-      return "image/png";
-    case ".jpg":
-    case ".jpeg":
-      return "image/jpeg";
-    case ".webp":
-      return "image/webp";
-    case ".gif":
-      return "image/gif";
-    case ".svg":
-      return "image/svg+xml";
-    default:
-      return null;
-  }
-}
-
-function getUploadsRoot(): string {
-  return path.resolve(process.cwd(), "uploads");
-}
-
-function isContainedInDir(baseDir: string, targetPath: string): boolean {
-  const resolvedBase = path.resolve(baseDir);
-  const resolvedTarget = path.resolve(targetPath);
-  const rel = path.relative(resolvedBase, resolvedTarget);
-  return Boolean(rel && !rel.startsWith("..") && !path.isAbsolute(rel));
-}
-
-function resolveSafeUploadFilePath(candidateKey: string): string | null {
-  if (!candidateKey || candidateKey.includes("\0")) return null;
-  if (/^[a-zA-Z]:/.test(candidateKey) || candidateKey.startsWith("\\\\")) return null;
-
-  const normalized = candidateKey.replace(/\\/g, "/").replace(/^\/+/, "");
-  const segments = normalized.split("/").filter(Boolean);
-  if (segments.length === 0 || segments.some((seg) => seg === "." || seg === "..")) {
-    return null;
-  }
-
-  const stripped = normalized.replace(/^uploads\//i, "");
-  if (!stripped) return null;
-
-  const uploadsRoot = getUploadsRoot();
-  const candidates = [
-    path.resolve(uploadsRoot, stripped),
-    path.resolve(uploadsRoot, "uploads", stripped),
-  ];
-
-  for (const cand of candidates) {
-    if (!isContainedInDir(uploadsRoot, cand)) continue;
-    const ext = path.extname(cand).toLowerCase();
-    if (!ALLOWED_IMAGE_EXTENSIONS.has(ext)) continue;
-    if (!fs.existsSync(cand)) continue;
-    try {
-      const realRoot = fs.realpathSync(uploadsRoot);
-      const realFile = fs.realpathSync(cand);
-      if (!isContainedInDir(realRoot, realFile)) continue;
-      if (fs.statSync(realFile).isFile()) {
-        return realFile;
-      }
-    } catch {
-      continue;
-    }
-  }
-
-  return null;
-}
 
 function isPrivateOrLocalHostname(hostname: string): boolean {
   const lower = hostname.toLowerCase().replace(/^\[|\]$/g, "");
@@ -1123,40 +1044,7 @@ export class PrescriptionTemplatesService {
       return null;
     }
 
-    // 4. Read strictly from contained uploads directory (images only, no traversal or symlinks outside uploads)
-    try {
-      const uploadsRoot = getUploadsRoot();
-      if (s3Service && typeof (s3Service as any).getLocalFilePath === "function") {
-        const localPath = (s3Service as any).getLocalFilePath(cleanKey);
-        if (
-          typeof localPath === "string" &&
-          isContainedInDir(uploadsRoot, localPath) &&
-          ALLOWED_IMAGE_EXTENSIONS.has(path.extname(localPath).toLowerCase()) &&
-          fs.existsSync(localPath)
-        ) {
-          const realRoot = fs.realpathSync(uploadsRoot);
-          const realPath = fs.realpathSync(localPath);
-          if (isContainedInDir(realRoot, realPath) && fs.statSync(realPath).isFile()) {
-            const mimeType = getImageMimeTypeForExtension(path.extname(realPath));
-            if (mimeType) {
-              const buffer = await fs.promises.readFile(realPath);
-              return { buffer, mimeType };
-            }
-          }
-        }
-      }
-    } catch {}
-
-    const safeLocalPath = resolveSafeUploadFilePath(cleanKey);
-    if (safeLocalPath) {
-      const mimeType = getImageMimeTypeForExtension(path.extname(safeLocalPath));
-      if (mimeType) {
-        const buffer = await fs.promises.readFile(safeLocalPath);
-        return { buffer, mimeType };
-      }
-    }
-
-    // 5. Try S3 getObjectStream if available
+    // 4. Read from object storage (S3 / R2). Files are never read from the container disk.
     if (!/^[a-zA-Z]:/.test(cleanKey) && !target.startsWith("http://") && !target.startsWith("https://")) {
       try {
         if (s3Service && typeof (s3Service as any).getObjectStream === "function") {
@@ -1172,7 +1060,7 @@ export class PrescriptionTemplatesService {
       } catch {}
     }
 
-    // 6. Restricted remote fetch fallback (only HTTPS object storage URLs, no local/private SSRF)
+    // 5. Restricted remote fetch fallback (only HTTPS object storage URLs, no local/private SSRF)
     if (isAllowedRemoteImageUrl(cleanSrc)) {
       try {
         const res = await fetch(cleanSrc, { signal: AbortSignal.timeout(5000) });

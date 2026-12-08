@@ -1,6 +1,7 @@
 import jwt from 'jsonwebtoken';
 
 import { env } from '@/config/env.js';
+import { isTenantId } from '@/db/tenantContext.js';
 import { UnauthorizedError } from '@/http/errors.js';
 import {
   MASTER_ADMIN_ROLE,
@@ -32,11 +33,31 @@ export interface AccessTokenPayload {
    * which is what makes revocation possible for an otherwise stateless JWT.
    */
   tokenVersion: number;
+  /**
+   * The tenant this session belongs to (claim `tid`). It is the ONLY source of
+   * tenant scope for row-level security: requests never choose their tenant via
+   * body, query or headers. Absent on tokens issued before this claim existed;
+   * those resolve to the primary tenant.
+   */
+  tenantId?: string | null | undefined;
 }
 
-export function signAccessToken(payload: AccessTokenPayload): string {
+export interface SignAccessTokenOptions {
+  /** Overrides JWT_EXPIRES_IN, e.g. env.WEB_SESSION_EXPIRES_IN for browser logins. */
+  expiresIn?: string;
+}
+
+export function signAccessToken(
+  payload: AccessTokenPayload,
+  options: SignAccessTokenOptions = {},
+): string {
   return jwt.sign(
-    { email: payload.email, role: payload.role, tv: payload.tokenVersion },
+    {
+      email: payload.email,
+      role: payload.role,
+      tv: payload.tokenVersion,
+      ...(isTenantId(payload.tenantId) ? { tid: payload.tenantId } : {}),
+    },
     env.JWT_SECRET,
     {
       subject: payload.sub,
@@ -46,7 +67,7 @@ export function signAccessToken(payload: AccessTokenPayload): string {
          cast narrows `string` to that union rather than asserting anything.
          NonNullable is needed because exactOptionalPropertyTypes makes the
          bare property type include `undefined`, which the overload rejects. */
-      expiresIn: env.JWT_EXPIRES_IN as NonNullable<
+      expiresIn: (options.expiresIn ?? env.JWT_EXPIRES_IN) as NonNullable<
         jwt.SignOptions['expiresIn']
       >,
       algorithm: 'HS256',
@@ -97,13 +118,15 @@ export function verifyAccessToken(token: string): AccessTokenPayload {
     email?: unknown;
     role?: unknown;
     tv?: unknown;
+    tid?: unknown;
   };
 
   if (
     typeof payload.email !== 'string' ||
     typeof payload.role !== 'string' ||
     !(TOKEN_ROLES as readonly string[]).includes(payload.role) ||
-    typeof payload.tv !== 'number'
+    typeof payload.tv !== 'number' ||
+    (payload.tid !== undefined && !isTenantId(payload.tid))
   ) {
     throw new UnauthorizedError('Invalid authentication token.');
   }
@@ -113,5 +136,6 @@ export function verifyAccessToken(token: string): AccessTokenPayload {
     email: payload.email,
     role: payload.role as TokenRole,
     tokenVersion: payload.tv,
+    ...(isTenantId(payload.tid) ? { tenantId: payload.tid } : {}),
   };
 }

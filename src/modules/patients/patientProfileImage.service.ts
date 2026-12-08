@@ -1,9 +1,8 @@
 import { randomUUID } from 'node:crypto';
-import fs from 'node:fs';
 import path from 'node:path';
 
 import { pool } from '@/db/pool.js';
-import { ServiceUnavailableError, ValidationError } from '@/http/errors.js';
+import { ValidationError } from '@/http/errors.js';
 import { logger } from '@/lib/logger.js';
 import { s3Service } from '@/modules/s3/s3.service.js';
 
@@ -11,16 +10,9 @@ import { s3Service } from '@/modules/s3/s3.service.js';
  * Patient profile image storage.
  *
  * Every patient profile photo (admin Create/Edit Patient, and the patient's own
- * avatar upload) goes through here, and from here through the existing
- * `s3Service.uploadBuffer` - which is used as-is.
- *
- * `uploadBuffer` always persists a local copy under `uploads/` before the cloud
- * PUT, and when the PUT fails it returns a `/api/proxy/image?key=` URL that only
- * resolves on the server that happens to hold that local copy. For profile
- * photos neither is wanted, so this module:
- *   - removes the local copy once `uploadBuffer` returns, and
- *   - treats a non-absolute `fileUrl` as a failed cloud upload and rejects it,
- *     so no server-local reference is ever stored on a patient record.
+ * avatar upload) goes through here, and from here through `s3Service.uploadBuffer`,
+ * which stores the object in S3/R2 only and throws (503) when it cannot, so no
+ * server-local reference is ever stored on a patient record.
  */
 
 export const PATIENT_PROFILE_IMAGE_PREFIX = 'uploads/patient-profiles/';
@@ -90,20 +82,6 @@ function buildKey(type: ImageType, originalName?: string | null, subfolder?: str
   return `${PATIENT_PROFILE_IMAGE_PREFIX}${folder}${Date.now()}_${randomUUID().slice(0, 8)}_${base}.${type.ext}`;
 }
 
-/** Remove the local safety copy `uploadBuffer` writes, without touching the cloud object. */
-async function removeLocalCopy(key: string): Promise<void> {
-  try {
-    const localPath = s3Service.getLocalFilePath(key);
-    // Keys are unique (timestamp + random), so only ever remove the file this upload created.
-    if (path.basename(localPath) !== path.basename(key)) return;
-    await fs.promises.unlink(localPath);
-  } catch (err: unknown) {
-    if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') {
-      logger.warn({ err, key }, 'Could not remove local copy of patient profile image');
-    }
-  }
-}
-
 export interface UploadedProfileImage {
   /** The S3 object URL, as returned by the existing S3 service. This is what gets stored. */
   url: string;
@@ -125,15 +103,8 @@ export async function uploadPatientProfileImage(params: {
   const type = validatePatientProfileImage(params.buffer, params.mimeType);
   const key = buildKey(type, params.originalName, params.subfolder);
 
+  // Throws ServiceUnavailableError (503) if the object could not be stored.
   const result = await s3Service.uploadBuffer(key, params.buffer, type.mime);
-  await removeLocalCopy(result.key || key);
-
-  if (!/^https?:\/\//i.test(result.fileUrl)) {
-    // uploadBuffer swallowed a cloud failure and fell back to local disk.
-    throw new ServiceUnavailableError(
-      'Could not upload the profile image to storage. Please try again.',
-    );
-  }
 
   return { url: result.fileUrl, key: result.key || key, mimeType: type.mime, size: params.buffer.length };
 }

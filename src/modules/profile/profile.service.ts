@@ -1,9 +1,11 @@
-import fs from 'node:fs';
-import path from 'node:path';
+import { NotFoundError, ValidationError } from '@/http/errors.js';
 
-import {NotFoundError} from '@/http/errors.js';
-
-import {s3Service} from '../s3/s3.service.js';
+import {
+  deletePatientProfileImage,
+  uploadPatientProfileImage,
+} from '../patients/patientProfileImage.service.js';
+import { validatePatientAndEmergencyPhones } from '../patients/phoneValidation.utils.js';
+import { s3Service } from '../s3/s3.service.js';
 import * as profileRepository from './profile.repository.js';
 import type {
   PatientMedicalInfo,
@@ -42,6 +44,15 @@ export async function updateProfile(
   userId: string,
   data: UpdateProfileData,
 ): Promise<PatientProfile> {
+  if (data.emergencyContacts && data.mobileNumber) {
+    validatePatientAndEmergencyPhones(data.mobileNumber, data.emergencyContacts);
+  } else if (data.emergencyContacts) {
+    const existing = await profileRepository.findByUserId(userId);
+    if (existing?.mobileNumber) {
+      validatePatientAndEmergencyPhones(existing.mobileNumber, data.emergencyContacts);
+    }
+  }
+
   const updated = await profileRepository.upsertProfile(userId, data);
   if (updated.profileImageUrl?.includes('amazonaws.com')) {
     try {
@@ -128,30 +139,34 @@ export async function uploadAvatar(
 
   if (options.base64Image) {
     const base64Data = options.base64Image.replace(
-      /^data:image\/\w+;base64,/,
+      /^data:image\/[\w+.-]+;base64,/,
       '',
     );
     const buffer = Buffer.from(base64Data, 'base64');
-    const mimeType = options.mimeType ?? 'image/jpeg';
-    const extension = mimeType.includes('png')
-      ? 'png'
-      : mimeType.includes('webp')
-        ? 'webp'
-        : 'jpg';
-    const fileName = `avatar_${userId}_${Date.now()}.${extension}`;
 
-    const uploadsDir = path.join(process.cwd(), 'uploads', 'avatars');
-    if (!fs.existsSync(uploadsDir)) {
-      fs.mkdirSync(uploadsDir, {recursive: true});
+    // Stored in S3 via the existing S3 service, never the local uploads folder.
+    const uploaded = await uploadPatientProfileImage({
+      buffer,
+      mimeType: options.mimeType ?? null,
+      originalName: 'avatar',
+      subfolder: userId,
+    });
+
+    try {
+      await profileRepository.updateAvatarUrl(userId, uploaded.url);
+    } catch (dbErr) {
+      // Don't leave an orphaned object in the bucket if the record can't point at it.
+      await deletePatientProfileImage(uploaded.key);
+      throw dbErr;
     }
 
-    const filePath = path.join(uploadsDir, fileName);
-    fs.writeFileSync(filePath, buffer);
-
-    const avatarUrl = `/uploads/avatars/${fileName}`;
-    await profileRepository.updateAvatarUrl(userId, avatarUrl);
-
-    return {avatarUrl};
+    let signedAvatarUrl = uploaded.url;
+    try {
+      signedAvatarUrl = await s3Service.getReadUrl(uploaded.key, 86400);
+    } catch {
+      // Keep un-signed URL if signing fails
+    }
+    return {avatarUrl: signedAvatarUrl};
   }
 
   throw new Error('Invalid avatar data provided.');

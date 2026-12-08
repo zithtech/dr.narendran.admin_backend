@@ -7,6 +7,7 @@ import {
 } from '@/http/middleware/rbac.middleware.js';
 import { handler } from '@/http/middleware/validate.js';
 
+import { restrictDoctorToOwnAppointments } from './appointmentAccess.js';
 import * as controller from './appointments.controller.js';
 import {
   AddBlockedDateSchema,
@@ -30,6 +31,8 @@ import {
 export const appointmentsRouter: Router = Router();
 
 appointmentsRouter.use(requireAuth);
+// Doctors: /:id routes only for their own appointments.
+appointmentsRouter.use(restrictDoctorToOwnAppointments);
 
 appointmentsRouter.get(
   '/',

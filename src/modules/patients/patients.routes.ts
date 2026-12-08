@@ -4,10 +4,14 @@ import multer from 'multer';
 import {requireAuth} from '@/http/middleware/authenticate.js';
 import {requirePermission} from '@/http/middleware/rbac.middleware.js';
 import {proxyImage} from '@/modules/proxy/proxy.controller.js';
-import {uploadImage} from '@/modules/upload/upload.controller.js';
 
 import {MedicalTimelineController} from './medicalTimeline.controller.js';
 import {PatientMedicalHistoryController} from './patientMedicalHistory.controller.js';
+import {
+  discardProfileImage,
+  parseProfileImage,
+  uploadProfileImage,
+} from './patientProfileImage.controller.js';
 import {PatientsController} from './patients.controller.js';
 import {ExistingPatientsController} from './existingPatients.controller.js';
 
@@ -18,8 +22,10 @@ const upload = multer({
 
 export const patientsRouter = Router();
 
-// Image upload and unauthenticated proxy for patient images
-patientsRouter.post('/upload-image', requireAuth, upload.single('file'), uploadImage);
+// Patient profile images are stored in S3 only (see patientProfileImage.service.ts).
+patientsRouter.post('/upload-image', requireAuth, parseProfileImage, uploadProfileImage);
+patientsRouter.delete('/upload-image', requireAuth, discardProfileImage);
+// Unauthenticated proxy for patient images
 patientsRouter.get('/proxy-image', proxyImage);
 
 // Authenticated Patient Medical History, Timeline & Summary (Must be defined before /:id)
@@ -34,11 +40,24 @@ patientsRouter.get('/me/medical-timeline', requireAuth, MedicalTimelineControlle
 patientsRouter.get('/me/medical-summary', requireAuth, MedicalTimelineController.getMedicalSummary);
 patientsRouter.post('/me/medical-summary', requireAuth, MedicalTimelineController.getMedicalSummary);
 
+// Patient Code Settings Endpoints (Must be defined before /:id)
+patientsRouter.get(
+  '/settings',
+  requirePermission('PATIENTS', 'read', ['SETTINGS']),
+  PatientsController.getSettings,
+);
+patientsRouter.put(
+  '/settings',
+  requirePermission('PATIENTS', 'update', ['SETTINGS']),
+  PatientsController.updateSettings,
+);
+
 patientsRouter.get(
   '/',
   requirePermission('PATIENTS', 'read', ['APPOINTMENTS', 'TODAYS_SCHEDULE', 'PRESCRIPTIONS']),
   PatientsController.getAll,
 );
+
 // Patient Medical History Endpoints
 patientsRouter.get(
   '/:patientId/medical-histories',
@@ -149,6 +168,12 @@ patientsRouter.delete(
 );
 
 patientsRouter.get(
+  '/check-phone',
+  requirePermission('PATIENTS', 'read', ['APPOINTMENTS', 'TODAYS_SCHEDULE', 'PRESCRIPTIONS']),
+  PatientsController.checkPhone,
+);
+
+patientsRouter.get(
   '/:id',
   requirePermission('PATIENTS', 'read', ['APPOINTMENTS', 'TODAYS_SCHEDULE', 'PRESCRIPTIONS']),
   PatientsController.getById,
@@ -156,4 +181,3 @@ patientsRouter.get(
 patientsRouter.post('/', requirePermission('PATIENTS', 'create'), PatientsController.create);
 patientsRouter.put('/:id', requirePermission('PATIENTS', 'update'), PatientsController.update);
 patientsRouter.delete('/:id', requirePermission('PATIENTS', 'delete'), PatientsController.delete);
-

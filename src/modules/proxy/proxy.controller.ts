@@ -19,6 +19,21 @@ export async function proxyImage(req: Request, res: Response): Promise<void> {
     return;
   }
 
+  // Links saved by older builds can wrap one proxy URL inside another
+  // (…/api/proxy/image?url=https://<api>/api/proxy/image?url=…). Unwrap them so
+  // the image is read from storage instead of the API calling itself.
+  for (let depth = 0; depth < 5 && /\/api\/proxy\/image\?/i.test(rawUrl); depth++) {
+    let inner: string | null;
+    try {
+      const parsed = new URL(rawUrl, 'http://localhost');
+      inner = parsed.searchParams.get('url') || parsed.searchParams.get('key');
+    } catch {
+      inner = null;
+    }
+    if (!inner || inner === rawUrl) break;
+    rawUrl = inner.trim();
+  }
+
   // A. Check if raw parameter is a direct local file or storage key
   const cleanKey = decodeURIComponent(rawUrl)
     .replace(/^\/api\/[a-z0-9_-]+\/storage\//i, '')

@@ -1,5 +1,6 @@
 import type { PoolClient } from 'pg';
 import { pool } from '@/db/pool.js';
+import { ValidationError } from '@/http/errors.js';
 import { logger } from '@/lib/logger.js';
 import * as repo from '../appointments/appointments.repository.js';
 import { notificationService } from '../notifications/notification.service.js';
@@ -80,7 +81,7 @@ export interface FormattedPrescription {
   patient_phone?: string | undefined;
   patient_gender?: string | undefined;
   patient_dob?: string | undefined;
-  appointment_id?: string | undefined;
+  appointment_id?: string | null | undefined;
   prescription_date: string;
   status: "active" | "completed" | "expired" | "cancelled";
   additional_notes?: string | undefined;
@@ -180,6 +181,41 @@ export interface UpdatePrescriptionInput {
   labTests?: CreatePrescriptionLabTestInput[] | undefined;
   vitals?: PrescriptionVitalsInput | undefined;
 }
+
+/**
+ * Required-field rules for the medicines and lab tests of a prescription, on
+ * create and on update. Throws a ValidationError whose message the client can
+ * show as is.
+ */
+function validatePrescriptionItems(input: {
+  medicines?: unknown;
+  labTests?: unknown;
+}): void {
+  if (input.medicines !== undefined && !Array.isArray(input.medicines)) {
+    throw new ValidationError('Medicines must be a list', { details: { field: 'medicines' } });
+  }
+  if (input.labTests !== undefined && !Array.isArray(input.labTests)) {
+    throw new ValidationError('Lab tests must be a list', { details: { field: 'labTests' } });
+  }
+  const medicines = (input.medicines ?? []) as Partial<CreatePrescriptionMedicineInput>[];
+  const labTests = (input.labTests ?? []) as Partial<CreatePrescriptionLabTestInput>[];
+  const text = (v: unknown) => (typeof v === 'string' ? v.trim() : '');
+
+  if (medicines.some((m) => !text(m?.name))) {
+    throw new ValidationError('Every medicine needs a name', { details: { field: 'medicines' } });
+  }
+  const missingFrequency = medicines.find((m) => !text(m.frequency));
+  if (missingFrequency) {
+    throw new ValidationError(`Please select the frequency for "${text(missingFrequency.name)}"`, {
+      details: { field: 'frequency' },
+    });
+  }
+  if (labTests.some((l) => !text(l?.testName))) {
+    throw new ValidationError('Every lab test needs a test name', { details: { field: 'labTests' } });
+  }
+}
+
+const NO_ITEMS_MESSAGE = 'At least one medicine or lab test is required for prescription';
 
 async function signS3DocumentUrl(rawUrl?: string | null): Promise<string | undefined> {
   if (!rawUrl) return undefined;
@@ -309,6 +345,7 @@ export class PrescriptionsService {
   async getPrescriptions(filters?: {
     user_id?: string | undefined;
     patient_id?: string | undefined;
+    patient_ids?: string[] | undefined;
     appointment_id?: string | undefined;
     doctor_id?: string | undefined;
     status?: string | undefined;
@@ -322,7 +359,11 @@ export class PrescriptionsService {
       const hasRxCol = await hasPrescriptionNumberColumn(client);
       const rxColSelect = hasRxCol ? 'p.prescription_number' : 'NULL::varchar as prescription_number';
 
-      const inputId = (filters?.patient_id || filters?.user_id)?.trim();
+      const explicitPatientIds = Array.isArray(filters?.patient_ids)
+        ? Array.from(new Set(filters.patient_ids.map((v) => String(v || '').trim()).filter(Boolean)))
+        : [];
+
+      const inputId = explicitPatientIds.length === 0 ? (filters?.patient_id || filters?.user_id)?.trim() : undefined;
       let targetPatientId = inputId;
       let targetUserId = inputId;
 
@@ -344,7 +385,13 @@ export class PrescriptionsService {
       const params: any[] = [];
       let paramIdx = 1;
 
-      if (targetPatientId || targetUserId) {
+      if (explicitPatientIds.length > 0) {
+        whereClauses.push(
+          `(p.patient_id::text = ANY($${paramIdx}::text[]) OR appt.patient_id::text = ANY($${paramIdx}::text[]) OR pat.user_account_id::text = ANY($${paramIdx}::text[]) OR pat.user_id::text = ANY($${paramIdx}::text[]))`
+        );
+        params.push(explicitPatientIds);
+        paramIdx += 1;
+      } else if (targetPatientId || targetUserId) {
         whereClauses.push(
           "(p.patient_id::text = $" + paramIdx + " OR p.patient_id::text = $" + (paramIdx + 1) + " OR pat.user_account_id::text = $" + paramIdx + " OR pat.user_id::text = $" + paramIdx + ")"
         );
@@ -596,7 +643,7 @@ export class PrescriptionsService {
           patient_phone: r.patient_phone || undefined,
           patient_gender: r.patient_gender || undefined,
           patient_dob: r.patient_dob ? new Date(r.patient_dob).toISOString().split('T')[0] : undefined,
-          appointment_id: r.appointment_id || undefined,
+          appointment_id: r.appointment_id ?? null,
           prescription_date: dateStr,
           status: (r.status || "active").toLowerCase() as any,
           additional_notes: r.additional_notes || undefined,
@@ -826,7 +873,7 @@ export class PrescriptionsService {
         patient_phone: r.patient_phone || undefined,
         patient_gender: r.patient_gender || undefined,
         patient_dob: r.patient_dob ? new Date(r.patient_dob).toISOString().split('T')[0] : undefined,
-        appointment_id: r.appointment_id || undefined,
+        appointment_id: r.appointment_id ?? null,
         prescription_date: dateStr,
         status: (r.status || "active").toLowerCase() as any,
         additional_notes: r.additional_notes || undefined,
@@ -877,11 +924,15 @@ export class PrescriptionsService {
   ): Promise<FormattedPrescription> {
     const isUpload = input.prescriptionType === 'upload';
 
+    validatePrescriptionItems(input);
     if (!isUpload && !input.medicines?.length && !input.labTests?.length) {
-      throw new Error('At least one medicine or lab test is required for prescription');
+      throw new ValidationError(NO_ITEMS_MESSAGE, { details: { field: 'items' } });
+    }
+    if (!input.patientId?.trim() && !input.appointmentId?.trim()) {
+      throw new ValidationError('Patient ID is required', { details: { field: 'patientId' } });
     }
     if (isUpload && !input.imageUrl) {
-      throw new Error('Image URL is required for upload prescriptions');
+      throw new ValidationError('Image URL is required for upload prescriptions', { details: { field: 'imageUrl' } });
     }
 
     const client = await pool.connect();
@@ -899,7 +950,7 @@ export class PrescriptionsService {
       }
 
       if (!resolvedPatientId) {
-        throw new Error('Patient ID is required');
+        throw new ValidationError('Patient ID is required', { details: { field: 'patientId' } });
       }
 
       // Check patient exists
@@ -988,8 +1039,9 @@ export class PrescriptionsService {
         resolvedDoctorId = await repo.getDoctorIdByUserId(actorUserId);
       }
       if (!resolvedDoctorId) {
-        const defaultDocRes = await client.query('SELECT id FROM doctors WHERE is_active = true LIMIT 1');
-        resolvedDoctorId = defaultDocRes.rows[0]?.id ?? null;
+        // No doctor chosen, none on the appointment and the user is not a doctor:
+        // refuse instead of attaching the prescription to an arbitrary doctor.
+        throw new ValidationError('Prescribing doctor is required', { details: { field: 'doctorId' } });
       }
 
       // 3. Follow-up calculations
@@ -1010,7 +1062,7 @@ export class PrescriptionsService {
       // 4. Query Doctor, Hospital, Branch metadata
       const docRes = await client.query(
         `SELECT d.id, d.name, d.qualification, d.specialization, d.medical_registration_number,
-                d.phone, d.email, d.clinic_address,
+                d.phone, d.email, d.clinic_address, d.hospital_id, d.branch_id,
                 h.name as hospital_name, h.address as hospital_address, h.phone as hospital_phone, h.email as hospital_email,
                 b.name as branch_name, b.address as branch_address, b.phone as branch_phone
          FROM doctors d
@@ -1031,7 +1083,13 @@ export class PrescriptionsService {
 
       if (!isUpload && !finalPrescriptionUrl) {
         try {
-          const activeTemplate = await PrescriptionTemplatesService.getActiveTemplate();
+          const activeTemplate = await PrescriptionTemplatesService.getActiveTemplate(docMeta.hospital_id, docMeta.branch_id);
+
+          const headerSection = (activeTemplate.layout_config?.sections || []).find(
+            (s: any) => s.id === 'sec_header' || s.type === 'HEADER_LETTERHEAD'
+          );
+          const templateCustomLogo = headerSection?.props?.customLogoUrl || null;
+          const resolvedHospitalLogo = templateCustomLogo || docMeta.hospital_logo || null;
 
           let labDetailsMap: Record<string, any> = {};
           const labIds = (input.labTests || []).map((l) => l.labId || l.lab_id).filter(Boolean);
@@ -1053,6 +1111,7 @@ export class PrescriptionsService {
               address: docMeta.hospital_address || '',
               phone: docMeta.hospital_phone || '+91 44 2829 0000',
               email: docMeta.hospital_email || '',
+              logo_url: resolvedHospitalLogo,
             },
             branch: {
               name: docMeta.branch_name || '',
@@ -1076,6 +1135,7 @@ export class PrescriptionsService {
               phone: patientMeta.phone || '',
               gender: patientMeta.gender || '',
               date_of_birth: patientMeta.date_of_birth ? new Date(patientMeta.date_of_birth).toLocaleDateString('en-GB') : '',
+              dob: patientMeta.date_of_birth ?? null, // raw date, for the age
               blood_pressure: patientMeta.blood_pressure || '',
               blood_sugar: patientMeta.blood_sugar || '',
               body_temperature: patientMeta.body_temperature || '',
@@ -1276,6 +1336,7 @@ export class PrescriptionsService {
     id: string,
     input: UpdatePrescriptionInput
   ): Promise<FormattedPrescription> {
+    validatePrescriptionItems(input);
     const client = await pool.connect();
     try {
       await client.query('BEGIN');
@@ -1285,6 +1346,21 @@ export class PrescriptionsService {
         throw new Error('Prescription not found');
       }
       const current = existing.rows[0];
+
+      // The same rule as on create: a system prescription keeps at least one
+      // medicine or lab test. Lists not sent are left as they are.
+      if (current.prescription_type !== 'upload' && (input.medicines !== undefined || input.labTests !== undefined)) {
+        const countOf = async (sql: string) => Number((await client.query(sql, [id])).rows[0]?.n ?? 0);
+        const medicineCount =
+          input.medicines?.length ??
+          (await countOf('SELECT COUNT(*)::int AS n FROM prescription_medicines WHERE prescription_id = $1'));
+        const labTestCount =
+          input.labTests?.length ??
+          (await countOf('SELECT COUNT(*)::int AS n FROM prescription_lab_tests WHERE prescription_id = $1'));
+        if (medicineCount === 0 && labTestCount === 0) {
+          throw new ValidationError(NO_ITEMS_MESSAGE, { details: { field: 'items' } });
+        }
+      }
 
       // Update follow up if passed
       let calculatedFollowUpDate = current.follow_up_date;
@@ -1416,7 +1492,13 @@ export class PrescriptionsService {
         docMeta.branch_name
       );
 
-      const activeTemplate = await PrescriptionTemplatesService.getActiveTemplate();
+      const activeTemplate = await PrescriptionTemplatesService.getActiveTemplate(docMeta.hospital_id, docMeta.branch_id);
+
+      const headerSection = (activeTemplate.layout_config?.sections || []).find(
+        (s: any) => s.id === 'sec_header' || s.type === 'HEADER_LETTERHEAD'
+      );
+      const templateCustomLogo = headerSection?.props?.customLogoUrl || null;
+      const resolvedHospitalLogo = templateCustomLogo || docMeta.hospital_logo || null;
 
       const dataContext = {
         hospital: {
@@ -1424,6 +1506,7 @@ export class PrescriptionsService {
           address: docMeta.hospital_address || '',
           phone: docMeta.hospital_phone || '+91 44 2829 0000',
           email: docMeta.hospital_email || '',
+          logo_url: resolvedHospitalLogo,
         },
         branch: {
           name: docMeta.branch_name || '',
@@ -1447,6 +1530,7 @@ export class PrescriptionsService {
           phone: rx.patient_phone || '',
           gender: rx.patient_gender || '',
           date_of_birth: rx.patient_dob ? new Date(rx.patient_dob).toLocaleDateString('en-GB') : '',
+          dob: rx.patient_dob ?? null, // raw date, for the age
           blood_pressure: rx.patient_blood_pressure || rx.vitals?.blood_pressure || '',
           blood_sugar: rx.patient_blood_sugar || rx.vitals?.blood_sugar || '',
           body_temperature: rx.patient_body_temperature || rx.vitals?.body_temperature || '',
@@ -1458,6 +1542,7 @@ export class PrescriptionsService {
         prescription: {
           prescription_id: rx.id ? String(rx.id).slice(0, 8).toUpperCase() : '',
           prescription_date: rx.prescription_date,
+          appointment_id: rx.appointment_id || '',
           diagnosis: rx.diagnosis || rx.additional_notes || '',
           additional_notes: rx.additional_notes || '',
           follow_up_days: rx.follow_up_days,
@@ -1484,7 +1569,8 @@ export class PrescriptionsService {
         },
       };
 
-      return PrescriptionTemplatesService.resolveTemplate(activeTemplate.html_content, dataContext);
+      const resolvedHtml = PrescriptionTemplatesService.resolveTemplate(activeTemplate.html_content, dataContext);
+      return await PrescriptionTemplatesService.inlineImagesForPdf(resolvedHtml);
     } finally {
       client.release();
     }
@@ -1520,6 +1606,9 @@ export class PrescriptionsService {
       return true;
     }
     if (!prescription.patient_id) return false;
+    if (String(prescription.patient_id) === String(userId)) {
+      return true;
+    }
     const client = await pool.connect();
     try {
       const { rows } = await client.query(
@@ -1529,7 +1618,38 @@ export class PrescriptionsService {
           LIMIT 1`,
         [prescription.patient_id, userId],
       );
-      return rows.length > 0;
+      if (rows.length > 0) return true;
+
+      // Fallback: match unlinked patient profile created in Admin/Create Prescription by email or phone
+      const patMatch = await client.query(
+        `SELECT 1
+         FROM patients pat
+         WHERE pat.id::text = $1
+           AND pat.user_account_id IS NULL
+           AND (
+             EXISTS (
+               SELECT 1 FROM user_accounts ua
+               WHERE ua.id::text = $2
+                 AND (
+                   (pat.email IS NOT NULL AND TRIM(pat.email) <> '' AND LOWER(pat.email) = LOWER(ua.username))
+                   OR (pat.phone IS NOT NULL AND REGEXP_REPLACE(pat.phone, '\\D', '', 'g') <> ''
+                       AND REGEXP_REPLACE(pat.phone, '\\D', '', 'g') = REGEXP_REPLACE(ua.username, '\\D', '', 'g'))
+                 )
+             )
+             OR EXISTS (
+               SELECT 1 FROM users u
+               WHERE u.id::text = $2 AND u.deleted_at IS NULL
+                 AND (
+                   (pat.email IS NOT NULL AND u.email IS NOT NULL AND TRIM(pat.email) <> '' AND LOWER(pat.email) = LOWER(u.email))
+                   OR (pat.phone IS NOT NULL AND u.phone IS NOT NULL AND REGEXP_REPLACE(pat.phone, '\\D', '', 'g') <> ''
+                       AND REGEXP_REPLACE(pat.phone, '\\D', '', 'g') = REGEXP_REPLACE(u.phone, '\\D', '', 'g'))
+                 )
+             )
+           )
+         LIMIT 1`,
+        [prescription.patient_id, userId],
+      );
+      return patMatch.rows.length > 0;
     } finally {
       client.release();
     }

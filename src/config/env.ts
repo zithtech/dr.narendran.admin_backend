@@ -58,6 +58,20 @@ const envSchema = z.object({
      allowed", which is the correct default for an API whose only clients are
      native apps. */
   CORS_ORIGINS: z.string().default(''),
+  CLIENT_PORTAL_BASE_URL: z
+    .string()
+    .trim()
+    .url()
+    .optional()
+    .or(z.literal(''))
+    .transform(v => v || undefined),
+  CLIENT_APP_URL: z
+    .string()
+    .trim()
+    .url()
+    .optional()
+    .or(z.literal(''))
+    .transform(v => v || undefined),
 
   TRUST_PROXY_HOPS: z.coerce.number().int().min(0).max(10).default(0),
 
@@ -85,6 +99,17 @@ const envSchema = z.object({
   SYSTEM_HOST: z.string().default('smtp.example.com'),
   SYSTEM_PORT: z.coerce.number().int().positive().default(465),
   SYSTEM_SECURE: booleanFromEnv.default(true),
+
+  /* Onboarding (first-login welcome) email. HMS_PORTAL_URL is the sign-in
+     address the email links to; when empty, the requesting web origin is used
+     if it is an allowed CORS origin. SUPPORT_EMAIL is shown as the help
+     contact; when empty, the email points users to their administrator. */
+  HMS_PORTAL_URL: z.string().default(''),
+  SUPPORT_EMAIL: z.string().default(''),
+  /* Key that encrypts an account's initial password between account creation
+     and its onboarding email (AES-256-GCM): 32 bytes as 64 hex chars or
+     base64. When empty, a key is derived from JWT_SECRET. */
+  ONBOARDING_CREDENTIAL_KEY: z.string().default(''),
   GEMINI_API_KEY: z.string().default(""),
 
   /* Internal Service-to-Service Communication (Patient/Doctor Backend) */

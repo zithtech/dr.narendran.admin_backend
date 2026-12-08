@@ -5,7 +5,7 @@ import { z } from 'zod';
 import { pool } from '@/db/pool.js';
 import { logger } from '@/lib/logger.js';
 
-import { doctorSchema } from './doctors.schema.js';
+import { doctorSchema, doctorSettingsUpdateSchema } from './doctors.schema.js';
 import { doctorsService, signProfileUrl } from './doctors.service.js';
 
 export const CURRENT_TERMS_VERSION = 'v1.0';
@@ -527,6 +527,10 @@ export const DoctorsController = {
       res.status(400).json({ error: 'Location name is required' });
       return;
     }
+    if (!/^[A-Za-z0-9\s.,'\-()/]+$/.test(location_name.trim())) {
+      res.status(400).json({ error: 'Location / Clinic name cannot contain special characters such as @, #, $, %, &, or *' });
+      return;
+    }
     const client = await pool.connect();
     try {
       await client.query('BEGIN');
@@ -558,6 +562,20 @@ export const DoctorsController = {
           [targetDoctorId]
         );
       }
+
+      const duplicateCheck = await client.query(
+        `SELECT id FROM doctor_locations
+         WHERE (doctor_id::text = $1 OR doctor_id = (SELECT user_account_id FROM doctors WHERE id::text = $1) OR doctor_id = (SELECT id FROM doctors WHERE user_account_id::text = $1))
+           AND LOWER(TRIM(location_name)) = LOWER($2)
+         LIMIT 1`,
+        [targetDoctorId, location_name.trim()]
+      );
+      if (duplicateCheck.rows.length > 0) {
+        await client.query('ROLLBACK');
+        res.status(409).json({ error: 'A location with this name already exists for this doctor.' });
+        return;
+      }
+
       const { rows } = await client.query(
         `INSERT INTO doctor_locations (doctor_id, location_name, address, map_link, is_primary, status)
          VALUES ($1, $2, $3, $4, $5, $6) RETURNING *`,
@@ -600,6 +618,10 @@ export const DoctorsController = {
       res.status(400).json({ error: 'Location name cannot be empty' });
       return;
     }
+    if (location_name !== undefined && !/^[A-Za-z0-9\s.,'\-()/]+$/.test(location_name.trim())) {
+      res.status(400).json({ error: 'Location / Clinic name cannot contain special characters such as @, #, $, %, &, or *' });
+      return;
+    }
     const client = await pool.connect();
     try {
       await client.query('BEGIN');
@@ -611,6 +633,22 @@ export const DoctorsController = {
         return;
       }
       const targetDoctorId = existingLoc.rows[0].doctor_id;
+
+      if (location_name !== undefined) {
+        const duplicateCheck = await client.query(
+          `SELECT id FROM doctor_locations
+           WHERE (doctor_id::text = $1 OR doctor_id = (SELECT user_account_id FROM doctors WHERE id::text = $1) OR doctor_id = (SELECT id FROM doctors WHERE user_account_id::text = $1))
+             AND LOWER(TRIM(location_name)) = LOWER($2)
+             AND id::text != $3
+           LIMIT 1`,
+          [targetDoctorId, location_name.trim(), locationId]
+        );
+        if (duplicateCheck.rows.length > 0) {
+          await client.query('ROLLBACK');
+          res.status(409).json({ error: 'A location with this name already exists for this doctor.' });
+          return;
+        }
+      }
 
       if (is_primary) {
         await client.query(
@@ -775,6 +813,32 @@ export const DoctorsController = {
       res.json({ status: 'success', data: doctor });
     } catch (err: any) {
       res.status(500).json({ error: 'Failed to fetch doctor details' });
+    }
+  },
+
+  async getSettings(req: Request, res: Response) {
+    try {
+      const hospitalIdParam = req.query['hospital_id'];
+      const hospitalId = typeof hospitalIdParam === 'string' && hospitalIdParam.trim() ? hospitalIdParam.trim() : undefined;
+      const settings = await doctorsService.getDoctorSettings(hospitalId);
+      res.json(settings);
+    } catch (err: any) {
+      res.status(500).json({ error: err?.message || 'Failed to fetch doctor settings' });
+    }
+  },
+
+  async updateSettings(req: Request, res: Response) {
+    try {
+      const parsed = doctorSettingsUpdateSchema.parse(req.body);
+      const settings = await doctorsService.updateDoctorSettings(parsed.hospital_id, parsed.prefix);
+      res.json(settings);
+    } catch (err: unknown) {
+      if (err instanceof z.ZodError) {
+        res.status(400).json({ error: (err as any).issues[0]?.message || 'Invalid input data' });
+        return;
+      }
+      const message = (err as any)?.message || 'Failed to update doctor settings';
+      res.status(400).json({ error: message });
     }
   },
 

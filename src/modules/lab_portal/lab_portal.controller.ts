@@ -1,5 +1,6 @@
 import type { Request, Response } from 'express';
 
+import { extractRequestOrigin } from '@/utils/portalUrl.js';
 import { labPortalService } from './lab_portal.service.js';
 import type { AuthenticatedLabRequest } from './lab_portal.types.js';
 
@@ -8,25 +9,38 @@ export const labPortalController = {
 
   async createPortalAccount(req: Request, res: Response) {
     const labId = Array.isArray(req.params['id']) ? req.params['id'][0] : req.params['id'];
-    const result = await labPortalService.createPortalAccount(labId as string, req.body);
+    const result = await labPortalService.createPortalAccount(labId as string, req.body, {
+      requestOrigin: extractRequestOrigin(req),
+    });
     res.status(201).json(result);
   },
 
   async getPortalAccount(req: Request, res: Response) {
     const labId = Array.isArray(req.params['id']) ? req.params['id'][0] : req.params['id'];
-    const result = await labPortalService.getPortalAccountByLab(labId as string);
+    const result = await labPortalService.getPortalAccountByLab(labId as string, {
+      requestOrigin: extractRequestOrigin(req),
+    });
     res.status(200).json(result);
   },
 
   async resetPortalPassword(req: Request, res: Response) {
     const labId = Array.isArray(req.params['id']) ? req.params['id'][0] : req.params['id'];
-    const result = await labPortalService.resetPortalPassword(labId as string, req.body);
+    const result = await labPortalService.resetPortalPassword(labId as string, req.body, {
+      requestOrigin: extractRequestOrigin(req),
+    });
     res.status(200).json(result);
   },
 
   async resendPortalInvite(req: Request, res: Response) {
     const labId = Array.isArray(req.params['id']) ? req.params['id'][0] : req.params['id'];
-    const result = await labPortalService.resendPortalInvite(labId as string);
+    const portalBaseUrl =
+      typeof (req.body as Record<string, unknown> | undefined)?.['portalBaseUrl'] === 'string'
+        ? ((req.body as Record<string, unknown>)['portalBaseUrl'] as string)
+        : undefined;
+    const result = await labPortalService.resendPortalInvite(labId as string, {
+      requestOrigin: extractRequestOrigin(req),
+      portalBaseUrl,
+    });
     res.status(200).json(result);
   },
 

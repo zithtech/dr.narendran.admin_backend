@@ -13,7 +13,11 @@ export const userAccountPasswordSchema = z
   .min(6, 'Password must be at least 6 characters')
   .max(100, 'Password cannot exceed 100 characters');
 
-export const userAccountRoleSchema = z.enum(['ADMIN', 'DOCTOR', 'PATIENT']);
+export const userAccountRoleSchema = z
+  .string()
+  .trim()
+  .min(1, 'Role is required')
+  .max(50, 'Role cannot exceed 50 characters');
 
 export const userAccountStatusSchema = z.enum(['ACTIVE', 'INACTIVE']);
 

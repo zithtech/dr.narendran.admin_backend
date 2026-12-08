@@ -105,6 +105,13 @@ export const PatientMedicalHistoryController = {
     const title = body.title || file?.originalname || 'Medical Document';
     const notes = body.notes || null;
     const medicalHistoryId = body.medical_history_id || null;
+    const previousVisitId =
+      typeof body.previous_visit_id === 'string' && body.previous_visit_id.trim() !== ''
+        ? body.previous_visit_id.trim()
+        : null;
+    if (previousVisitId && !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(previousVisitId)) {
+      throw new ValidationError('previous_visit_id must be a valid visit ID');
+    }
     const documentDate = body.document_date || null;
     const fileUrl = body.file_url || null;
 
@@ -120,6 +127,7 @@ export const PatientMedicalHistoryController = {
         title,
         notes,
         medical_history_id: medicalHistoryId,
+        previous_visit_id: previousVisitId,
         document_date: documentDate,
         file_url: fileUrl,
       },

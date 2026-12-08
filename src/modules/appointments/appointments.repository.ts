@@ -51,6 +51,11 @@ export function getKolkataDateAndTime(dateInput: string | Date): { dateStr: stri
 import crypto from 'crypto';
 
 import { pool } from '@/db/pool.js';
+import {
+  blockCoversTimeSql,
+  blockedDateExpr,
+  isAllDayBlock,
+} from '@/modules/doctor_availability/blockedDateRules.js';
 
 import { formatAppointmentDateTime } from './appointments.formatter.js';
 import type {
@@ -588,15 +593,9 @@ export async function getSlotsForDoctor(
       return bDate === dateStr;
     });
 
-    const isFullDayBlocked = dayBlocks.some(b => {
-      const startT = (b.start_time || '00:00:00').slice(0, 5);
-      const endT = (b.end_time || '23:59:00').slice(0, 5);
-      return (
-        (startT <= '00:00' && endT >= '23:59') ||
-        (startT <= '09:00' && endT >= '17:00') ||
-        (startT <= '08:00' && endT >= '18:00')
-      );
-    });
+    // Only a real whole-day block hides the day; partial blocks are removed
+    // slot by slot below (isTimeBlocked).
+    const isFullDayBlocked = dayBlocks.some(b => isAllDayBlock(b.start_time, b.end_time));
 
     const blockedReason = dayBlocks.find(b => b.reason && b.reason.trim().length > 0)?.reason ||
       (dayBlocks.length > 0 ? 'Doctor unavailable (Date Blocked)' : null);
@@ -901,32 +900,16 @@ export async function createAppointmentTx(params: {
       ? params.scheduledStart.split('T')[0]!
       : apptDateStr;
 
-    let blockedCheck = { rows: [] as { reason: string | null }[] };
-    try {
-      blockedCheck = await client.query<{ reason: string | null }>(
-        `SELECT reason FROM doctor_blocked_dates
-         WHERE doctor_id = $1
-           AND (to_char(COALESCE(blocked_date, start_date::date), 'YYYY-MM-DD') = $2 OR to_char(COALESCE(blocked_date, start_date::date), 'YYYY-MM-DD') = $3)
-           AND (
-             (start_time <= '00:00:00' AND end_time >= '23:59:00')
-             OR (start_time <= '09:00:00' AND end_time >= '17:00:00')
-             OR (start_time < $5::time AND end_time > $4::time)
-           )`,
-        [params.doctorId, apptDateStr, isoDateStr, apptStartTimeStr, apptEndTimeStr],
-      );
-    } catch {
-      blockedCheck = await client.query<{ reason: string | null }>(
-        `SELECT reason FROM doctor_blocked_dates
-         WHERE doctor_id = $1
-           AND (to_char(blocked_date, 'YYYY-MM-DD') = $2 OR to_char(blocked_date, 'YYYY-MM-DD') = $3)
-           AND (
-             (start_time <= '00:00:00' AND end_time >= '23:59:00')
-             OR (start_time <= '09:00:00' AND end_time >= '17:00:00')
-             OR (start_time < $5::time AND end_time > $4::time)
-           )`,
-        [params.doctorId, apptDateStr, isoDateStr, apptStartTimeStr, apptEndTimeStr],
-      );
-    }
+    // Detect the schema first: a failed query inside this transaction would
+    // abort it, so the old "try start_date, catch, retry" could never succeed.
+    const blockDateCol = await blockedDateExpr(client);
+    const blockedCheck = await client.query<{ reason: string | null }>(
+      `SELECT reason FROM doctor_blocked_dates
+       WHERE doctor_id = $1
+         AND (to_char(${blockDateCol}, 'YYYY-MM-DD') = $2 OR to_char(${blockDateCol}, 'YYYY-MM-DD') = $3)
+         AND ${blockCoversTimeSql('$4', '$5')}`,
+      [params.doctorId, apptDateStr, isoDateStr, apptStartTimeStr, apptEndTimeStr],
+    );
 
     if (blockedCheck.rows.length > 0) {
       await client.query('ROLLBACK');
@@ -1473,32 +1456,14 @@ export async function rescheduleAppointmentTx(params: {
     const { dateStr: reschedDateStr, timeStr: reschedStartTimeStr } = getKolkataDateAndTime(newStart);
     const { timeStr: reschedEndTimeStr } = getKolkataDateAndTime(newEnd);
 
-    let reschedBlockedCheck = { rows: [] as { reason: string | null }[] };
-    try {
-      reschedBlockedCheck = await client.query<{ reason: string | null }>(
-        `SELECT reason FROM doctor_blocked_dates
-         WHERE doctor_id = $1
-           AND to_char(COALESCE(blocked_date, start_date::date), 'YYYY-MM-DD') = $2
-           AND (
-             (start_time <= '00:00:00' AND end_time >= '23:59:00')
-             OR (start_time <= '09:00:00' AND end_time >= '17:00:00')
-             OR (start_time < $4::time AND end_time > $3::time)
-           )`,
-        [newSlot.doctorId || currentAppt.doctor_id, reschedDateStr, reschedStartTimeStr, reschedEndTimeStr],
-      );
-    } catch {
-      reschedBlockedCheck = await client.query<{ reason: string | null }>(
-        `SELECT reason FROM doctor_blocked_dates
-         WHERE doctor_id = $1
-           AND to_char(blocked_date, 'YYYY-MM-DD') = $2
-           AND (
-             (start_time <= '00:00:00' AND end_time >= '23:59:00')
-             OR (start_time <= '09:00:00' AND end_time >= '17:00:00')
-             OR (start_time < $4::time AND end_time > $3::time)
-           )`,
-        [newSlot.doctorId || currentAppt.doctor_id, reschedDateStr, reschedStartTimeStr, reschedEndTimeStr],
-      );
-    }
+    const reschedDateCol = await blockedDateExpr(client);
+    const reschedBlockedCheck = await client.query<{ reason: string | null }>(
+      `SELECT reason FROM doctor_blocked_dates
+       WHERE doctor_id = $1
+         AND to_char(${reschedDateCol}, 'YYYY-MM-DD') = $2
+         AND ${blockCoversTimeSql('$3', '$4')}`,
+      [newSlot.doctorId || currentAppt.doctor_id, reschedDateStr, reschedStartTimeStr, reschedEndTimeStr],
+    );
 
     if (reschedBlockedCheck.rows.length > 0) {
       await client.query('ROLLBACK');

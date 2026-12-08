@@ -1,4 +1,5 @@
 import {pool} from '@/db/pool.js';
+import { isAllDayBlock } from './blockedDateRules.js';
 import { getDoctorAvailability as getDoctorAvailabilityRepo } from '@/modules/appointments/appointments.repository.js';
 
 function formatLocalDate(date: Date): string {
@@ -28,9 +29,7 @@ function formatBlockedDateRow<
   const bDate = normalizeDateString(row.blocked_date ?? row.start_date, todayStr);
   const sTime = (row.start_time || '00:00:00').slice(0, 5);
   const eTime = (row.end_time || '23:59:00').slice(0, 5);
-  const isAllDay =
-    (sTime <= '00:00' && eTime >= '23:59') ||
-    (sTime <= '09:00' && eTime >= '17:00');
+  const isAllDay = isAllDayBlock(sTime, eTime);
 
   let status: 'UPCOMING' | 'TODAY' | 'PAST' = 'UPCOMING';
   if (bDate === todayStr) {
@@ -506,16 +505,12 @@ export class DoctorAvailabilityService {
         [data.doctor_id, normalizedDate],
       );
 
-      const isNewAllDay =
-        (startTime <= '00:00:00' && endTime >= '23:59:00') ||
-        (startTime <= '09:00:00' && endTime >= '17:00:00');
+      const isNewAllDay = isAllDayBlock(startTime, endTime);
 
       for (const ex of existingBlocks) {
         const exStart = String(ex.start_time || '00:00:00').slice(0, 8);
         const exEnd = String(ex.end_time || '23:59:59').slice(0, 8);
-        const isExAllDay =
-          (exStart <= '00:00:00' && exEnd >= '23:59:00') ||
-          (exStart <= '09:00:00' && exEnd >= '17:00:00');
+        const isExAllDay = isAllDayBlock(exStart, exEnd);
 
         if (isExAllDay || isNewAllDay) {
           throw new Error(
@@ -614,16 +609,12 @@ export class DoctorAvailabilityService {
             [docId, targetDate, id]
           );
 
-          const isNewAllDay =
-            (targetStart <= '00:00:00' && targetEnd >= '23:59:00') ||
-            (targetStart <= '09:00:00' && targetEnd >= '17:00:00');
+          const isNewAllDay = isAllDayBlock(targetStart, targetEnd);
 
           for (const ex of conflicts) {
             const exStart = String(ex.start_time || '00:00:00').slice(0, 8);
             const exEnd = String(ex.end_time || '23:59:59').slice(0, 8);
-            const isExAllDay =
-              (exStart <= '00:00:00' && exEnd >= '23:59:00') ||
-              (exStart <= '09:00:00' && exEnd >= '17:00:00');
+            const isExAllDay = isAllDayBlock(exStart, exEnd);
 
             if (isExAllDay || isNewAllDay) {
               throw new Error(

@@ -52,14 +52,16 @@ export const ExistingPatientsController = {
   },
 
   async updateVisit(req: Request, res: Response): Promise<void> {
+    const patientId = getParam(req.params['patientId'] || req.params['id']);
     const visitId = getParam(req.params['visitId']);
-    const result = await existingPatientsService.updatePreviousVisit(visitId, req.body);
+    const result = await existingPatientsService.updatePreviousVisit(patientId, visitId, req.body);
     res.json(result);
   },
 
   async deleteVisit(req: Request, res: Response): Promise<void> {
+    const patientId = getParam(req.params['patientId'] || req.params['id']);
     const visitId = getParam(req.params['visitId']);
-    const success = await existingPatientsService.deletePreviousVisit(visitId);
+    const success = await existingPatientsService.deletePreviousVisit(patientId, visitId);
     res.json({ success });
   },
 

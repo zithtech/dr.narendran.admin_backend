@@ -65,6 +65,10 @@ export class ExistingPatientsService {
     if (!patientId) {
       throw new ValidationError('Patient ID is required');
     }
+    // Optional fields may be cleared with null / ''. Name cannot be cleared.
+    if (data.name !== undefined && (typeof data.name !== 'string' || !data.name.trim())) {
+      throw new ValidationError('Patient name is required');
+    }
     const existing = await existingPatientsRepository.getExistingPatientById(patientId);
     if (!existing) {
       throw new NotFoundError('Patient not found');
@@ -83,28 +87,33 @@ export class ExistingPatientsService {
     if (!visit.visit_date) {
       throw new ValidationError('Previous visit date is required');
     }
-    return existingPatientsRepository.addPreviousVisit(patientId, visit, user);
+    const created = await existingPatientsRepository.addPreviousVisit(patientId, visit, user);
+    if (!created) {
+      throw new NotFoundError('Patient not found');
+    }
+    return created;
   }
 
   async updatePreviousVisit(
+    patientId: string,
     visitId: string,
     visit: Partial<CreatePreviousVisitInput>,
   ): Promise<PatientPreviousVisit> {
     if (!visitId) {
       throw new ValidationError('Visit ID is required');
     }
-    const updated = await existingPatientsRepository.updatePreviousVisit(visitId, visit);
+    const updated = await existingPatientsRepository.updatePreviousVisit(patientId, visitId, visit);
     if (!updated) {
       throw new NotFoundError('Previous visit record not found');
     }
     return updated;
   }
 
-  async deletePreviousVisit(visitId: string): Promise<boolean> {
+  async deletePreviousVisit(patientId: string, visitId: string): Promise<boolean> {
     if (!visitId) {
       throw new ValidationError('Visit ID is required');
     }
-    const success = await existingPatientsRepository.deletePreviousVisit(visitId);
+    const success = await existingPatientsRepository.deletePreviousVisit(patientId, visitId);
     if (!success) {
       throw new NotFoundError('Previous visit record not found');
     }

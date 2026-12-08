@@ -71,6 +71,12 @@ export const AVAILABLE_MODULES: ModuleDefinition[] = [
     description: 'Live daily queue, token callouts, and doctor consultation tracking',
   },
   {
+    slug: 'DOCTOR_ATTENDANCE',
+    name: 'Doctor Attendance',
+    category: 'Clinical & Consultations',
+    description: 'Doctor personal shift, check-in/out and duty history',
+  },
+  {
     slug: 'PATIENTS',
     name: 'Patients',
     category: 'Clinical & Consultations',
@@ -461,6 +467,15 @@ async function upsertRolePermissions(
          ON CONFLICT (slug) DO NOTHING`,
         [modDef.slug, modDef.name, modDef.description]
       );
+    } else {
+      // A slug the backend does not define (for example a module added only to
+      // the frontend navigation) would break the rbac_modules foreign key and
+      // fail the whole role save. Skip it unless it is already in rbac_modules.
+      const { rows: known } = await client.query(`SELECT 1 FROM rbac_modules WHERE slug = $1`, [slug]);
+      if (known.length === 0) {
+        console.warn(`[rbac] Skipping permission for unknown module "${slug}"`);
+        continue;
+      }
     }
 
     const p = normalizePermissionRow({ ...rawPerm, module_slug: slug });

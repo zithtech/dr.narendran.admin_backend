@@ -1,4 +1,8 @@
+import crypto from 'node:crypto';
+
 import { pool } from '@/db/pool.js';
+
+import { ensurePreviousVisitsSchema } from './previousVisitsSchema.js';
 import type {
   CreateExistingPatientInput,
   CreatePreviousVisitInput,
@@ -8,7 +12,29 @@ import type {
 } from './existingPatients.types.js';
 import type { PatientMedicalDocument } from './patientMedicalHistory.types.js';
 
+/**
+ * Previous visits are stored on the patient row, in patients.previous_visits
+ * (a JSONB array - see migration 1803200000000). There is no visits table.
+ * Every visit carries its own `id`, which patient_medical_documents.previous_visit_id
+ * points at.
+ *
+ * Writes lock the patient row (SELECT ... FOR UPDATE) and rewrite the array
+ * inside one transaction, so two concurrent edits cannot lose each other.
+ */
+
 const DEFAULT_TENANT_ID = process.env['DEFAULT_TENANT_ID'] || '7718145a-20fb-4c27-89eb-8f1bebf1ab28';
+
+/** Fields stored per visit inside patients.previous_visits. */
+type StoredVisit = Omit<PatientPreviousVisit, 'patient_id' | 'tenant_id' | 'documents'>;
+
+const VISIT_FIELDS = [
+  'doctor_name',
+  'department',
+  'diagnosis',
+  'symptoms',
+  'treatment_details',
+  'consultation_notes',
+] as const;
 
 async function resolvePatientUuid(client: any, patientIdOrCode: string): Promise<string> {
   if (!patientIdOrCode) return patientIdOrCode;
@@ -29,17 +55,75 @@ async function resolvePatientUuid(client: any, patientIdOrCode: string): Promise
   return patientIdOrCode;
 }
 
+function dateOnly(value: unknown): string {
+  if (value instanceof Date) return value.toISOString().slice(0, 10);
+  return String(value ?? '').slice(0, 10);
+}
+
+/** Newest visit first, as the API has always returned them. */
+function sortVisits(visits: StoredVisit[]): StoredVisit[] {
+  return [...visits].sort(
+    (a, b) =>
+      dateOnly(b.visit_date).localeCompare(dateOnly(a.visit_date)) ||
+      String(b.created_at).localeCompare(String(a.created_at)),
+  );
+}
+
+function readVisits(raw: unknown): StoredVisit[] {
+  return Array.isArray(raw) ? (raw as StoredVisit[]) : [];
+}
+
+/** API shape: the stored visit plus the owning patient's ids. */
+function toApiVisit(visit: StoredVisit, patient: { id: string; tenant_id?: string }): PatientPreviousVisit {
+  return {
+    ...visit,
+    visit_date: dateOnly(visit.visit_date),
+    patient_id: patient.id,
+    ...(patient.tenant_id ? { tenant_id: patient.tenant_id } : {}),
+  };
+}
+
+function newVisit(
+  input: CreatePreviousVisitInput,
+  user?: { id?: string; email?: string; fullName?: string },
+): StoredVisit {
+  const now = new Date().toISOString();
+  return {
+    id: crypto.randomUUID(),
+    visit_date: dateOnly(input.visit_date),
+    doctor_name: input.doctor_name || null,
+    department: input.department || null,
+    diagnosis: input.diagnosis || null,
+    symptoms: input.symptoms || null,
+    treatment_details: input.treatment_details || null,
+    consultation_notes: input.consultation_notes || null,
+    created_by_id: user?.id || null,
+    created_by_name: user?.fullName || user?.email || 'Staff',
+    created_at: now,
+    updated_at: now,
+  };
+}
+
+/** Strips the stored array from a patient row returned to the API. */
+function withoutVisitsColumn<T extends Record<string, unknown>>(row: T): Omit<T, 'previous_visits'> {
+  const { previous_visits: _visits, ...rest } = row;
+  return rest;
+}
+
 export class ExistingPatientsRepository {
   async listExistingPatients(
     options: ListExistingPatientsOptions,
   ): Promise<{ items: ExistingPatientListingItem[]; total: number }> {
     const client = await pool.connect();
+    await ensurePreviousVisitsSchema(client);
     try {
       const page = Math.max(1, Number(options.page) || 1);
       const limit = Math.max(1, Math.min(100, Number(options.limit) || 20));
       const offset = (page - 1) * limit;
 
-      const conditions: string[] = ['(p.is_existing_patient = TRUE OR pv.id IS NOT NULL)'];
+      const conditions: string[] = [
+        `(p.is_existing_patient = TRUE OR jsonb_array_length(p.previous_visits) > 0)`,
+      ];
       const params: any[] = [];
       let pIdx = 1;
 
@@ -61,7 +145,13 @@ export class ExistingPatientsRepository {
       if (options.search && options.search.trim()) {
         const term = `%${options.search.trim()}%`;
         conditions.push(
-          `(p.name ILIKE $${pIdx} OR p.patient_id ILIKE $${pIdx} OR p.phone ILIKE $${pIdx} OR p.email ILIKE $${pIdx} OR pv.diagnosis ILIKE $${pIdx} OR pv.doctor_name ILIKE $${pIdx} OR pv.department ILIKE $${pIdx})`,
+          `(p.name ILIKE $${pIdx} OR p.patient_id ILIKE $${pIdx} OR p.phone ILIKE $${pIdx} OR p.email ILIKE $${pIdx}
+            OR EXISTS (
+              SELECT 1 FROM jsonb_array_elements(p.previous_visits) v
+               WHERE v->>'diagnosis' ILIKE $${pIdx}
+                  OR v->>'doctor_name' ILIKE $${pIdx}
+                  OR v->>'department' ILIKE $${pIdx}
+            ))`,
         );
         params.push(term);
         pIdx++;
@@ -69,19 +159,14 @@ export class ExistingPatientsRepository {
 
       const whereClause = conditions.join(' AND ');
 
-      // Count query using subquery of distinct patients
-      const countSql = `
-        SELECT COUNT(DISTINCT p.id)::int AS total
-        FROM patients p
-        LEFT JOIN patient_previous_visits pv ON pv.patient_id = p.id
-        WHERE ${whereClause}
-      `;
-      const countRes = await client.query(countSql, params);
+      const countRes = await client.query(
+        `SELECT COUNT(*)::int AS total FROM patients p WHERE ${whereClause}`,
+        params,
+      );
       const total = countRes.rows[0]?.total ?? 0;
 
-      // Data query
       const dataSql = `
-        SELECT 
+        SELECT
           p.id,
           p.patient_id,
           p.name,
@@ -99,17 +184,18 @@ export class ExistingPatientsRepository {
           p.status,
           p.created_at,
           p.updated_at,
-          COUNT(pv.id)::int AS total_previous_visits,
-          MAX(pv.visit_date)::text AS last_visit_date
+          jsonb_array_length(p.previous_visits)::int AS total_previous_visits,
+          (SELECT MAX((v->>'visit_date')::date)::text
+             FROM jsonb_array_elements(p.previous_visits) v) AS last_visit_date
         FROM patients p
-        LEFT JOIN patient_previous_visits pv ON pv.patient_id = p.id
         WHERE ${whereClause}
-        GROUP BY p.id
-        ORDER BY COALESCE(MAX(pv.visit_date)::timestamp, p.created_at) DESC
+        ORDER BY COALESCE(
+          (SELECT MAX((v->>'visit_date')::date) FROM jsonb_array_elements(p.previous_visits) v)::timestamp,
+          p.created_at
+        ) DESC
         LIMIT $${pIdx++} OFFSET $${pIdx++}
       `;
-      const dataParams = [...params, limit, offset];
-      const dataRes = await client.query(dataSql, dataParams);
+      const dataRes = await client.query(dataSql, [...params, limit, offset]);
 
       return {
         items: dataRes.rows,
@@ -126,38 +212,46 @@ export class ExistingPatientsRepository {
     medical_documents: PatientMedicalDocument[];
   } | null> {
     const client = await pool.connect();
+    await ensurePreviousVisitsSchema(client);
     try {
       const resolvedId = await resolvePatientUuid(client, patientId);
       const { rows: patientRows } = await client.query(
         `SELECT * FROM patients WHERE id = $1 LIMIT 1`,
         [resolvedId],
       );
-      if (!patientRows[0]) return null;
+      const patient = patientRows[0];
+      if (!patient) return null;
 
-      const { rows: visitRows } = await client.query(
-        `SELECT * FROM patient_previous_visits 
-         WHERE patient_id = $1 
-         ORDER BY visit_date DESC, created_at DESC`,
-        [resolvedId],
-      );
+      const visits = sortVisits(readVisits(patient.previous_visits)).map((v) => toApiVisit(v, patient));
 
       const { rows: docRows } = await client.query(
-        `SELECT * FROM patient_medical_documents 
-         WHERE patient_id = $1 
+        `SELECT * FROM patient_medical_documents
+         WHERE patient_id = $1
          ORDER BY created_at DESC`,
         [resolvedId],
       );
 
-      // Attach documents to their matching previous visits if linked
-      const visitsWithDocs = visitRows.map((visit) => ({
+      // A document belongs to the visit it was uploaded for (previous_visit_id).
+      // Documents uploaded before that link was stored have no visit id; those
+      // fall back to the visit date, but only when exactly one visit has that
+      // date, so a document is never shown under several same-day visits.
+      const visitsPerDate = new Map<string, number>();
+      for (const v of visits) {
+        visitsPerDate.set(v.visit_date, (visitsPerDate.get(v.visit_date) ?? 0) + 1);
+      }
+      const visitsWithDocs = visits.map((visit) => ({
         ...visit,
-        documents: docRows.filter(
-          (d) => d.previous_visit_id === visit.id || (d.document_date && d.document_date === visit.visit_date),
+        documents: docRows.filter((d) =>
+          d.previous_visit_id
+            ? d.previous_visit_id === visit.id
+            : Boolean(d.document_date) &&
+              dateOnly(d.document_date) === visit.visit_date &&
+              visitsPerDate.get(visit.visit_date) === 1,
         ),
       }));
 
       return {
-        patient: patientRows[0],
+        patient: withoutVisitsColumn(patient),
         previous_visits: visitsWithDocs,
         medical_documents: docRows,
       };
@@ -174,6 +268,7 @@ export class ExistingPatientsRepository {
     previous_visits: PatientPreviousVisit[];
   }> {
     const client = await pool.connect();
+    await ensurePreviousVisitsSchema(client);
     try {
       await client.query('BEGIN');
 
@@ -186,81 +281,52 @@ export class ExistingPatientsRepository {
 
       const tenantId = user?.tenant_id || DEFAULT_TENANT_ID;
 
-      // 2. Insert patient record
-      const insertPatientSql = `
-        INSERT INTO patients (
+      // 2. Build the visits. Kept in the order they were sent, so the caller can
+      //    match each returned visit (and its new id) to what it submitted.
+      const createdVisits: StoredVisit[] = (Array.isArray(data.previous_visits) ? data.previous_visits : [])
+        .filter((v) => Boolean(v?.visit_date))
+        .map((v) => newVisit(v, user));
+
+      // 3. Insert the patient together with its visits
+      const { rows: pRows } = await client.query(
+        `INSERT INTO patients (
           name, phone, email, date_of_birth, gender, blood_group,
           address, address_line_1, address_line_2, city, state, pincode,
           hospital_id, branch_id, status, is_existing_patient, tenant_id,
-          created_at, updated_at
+          previous_visits, created_at, updated_at
         ) VALUES (
           $1, $2, $3, $4, $5, $6,
           $7, $8, $9, $10, $11, $12,
           $13, $14, $15, TRUE, $16::uuid,
-          NOW(), NOW()
+          $17::jsonb, NOW(), NOW()
         )
-        RETURNING *
-      `;
-      const patientParams = [
-        data.name.trim(),
-        data.phone?.trim() || null,
-        data.email?.trim() || null,
-        data.date_of_birth || null,
-        data.gender || null,
-        data.blood_group || null,
-        data.address || null,
-        data.address_line_1 || null,
-        data.address_line_2 || null,
-        data.city || null,
-        data.state || null,
-        data.pincode || null,
-        hospitalId,
-        data.branch_id || null,
-        data.status || 'ACTIVE',
-        tenantId,
-      ];
-
-      const { rows: pRows } = await client.query(insertPatientSql, patientParams);
+        RETURNING *`,
+        [
+          data.name.trim(),
+          data.phone?.trim() || null,
+          data.email?.trim() || null,
+          data.date_of_birth || null,
+          data.gender || null,
+          data.blood_group || null,
+          data.address || null,
+          data.address_line_1 || null,
+          data.address_line_2 || null,
+          data.city || null,
+          data.state || null,
+          data.pincode || null,
+          hospitalId,
+          data.branch_id || null,
+          data.status || 'ACTIVE',
+          tenantId,
+          JSON.stringify(createdVisits),
+        ],
+      );
       const newPatient = pRows[0];
-
-      // 3. Insert previous visits if provided
-      const createdVisits: PatientPreviousVisit[] = [];
-      if (Array.isArray(data.previous_visits) && data.previous_visits.length > 0) {
-        for (const v of data.previous_visits) {
-          if (!v.visit_date) continue;
-          const { rows: vRows } = await client.query(
-            `INSERT INTO patient_previous_visits (
-              patient_id, tenant_id, visit_date, doctor_name, department,
-              diagnosis, symptoms, treatment_details, consultation_notes,
-              created_by_id, created_by_name, created_at, updated_at
-            ) VALUES (
-              $1, $2::uuid, $3, $4, $5, $6, $7, $8, $9, $10, $11, NOW(), NOW()
-            )
-            RETURNING *`,
-            [
-              newPatient.id,
-              tenantId,
-              v.visit_date,
-              v.doctor_name || null,
-              v.department || null,
-              v.diagnosis || null,
-              v.symptoms || null,
-              v.treatment_details || null,
-              v.consultation_notes || null,
-              user?.id || null,
-              user?.fullName || user?.email || 'Staff',
-            ],
-          );
-          if (vRows[0]) {
-            createdVisits.push(vRows[0]);
-          }
-        }
-      }
 
       await client.query('COMMIT');
       return {
-        patient: newPatient,
-        previous_visits: createdVisits,
+        patient: withoutVisitsColumn(newPatient),
+        previous_visits: createdVisits.map((v) => toApiVisit(v, newPatient)),
       };
     } catch (err) {
       await client.query('ROLLBACK');
@@ -275,6 +341,7 @@ export class ExistingPatientsRepository {
     data: Partial<CreateExistingPatientInput>,
   ): Promise<any> {
     const client = await pool.connect();
+    await ensurePreviousVisitsSchema(client);
     try {
       const resolvedId = await resolvePatientUuid(client, patientId);
       const updates: string[] = ['is_existing_patient = TRUE', 'updated_at = NOW()'];
@@ -337,7 +404,60 @@ export class ExistingPatientsRepository {
       params.push(resolvedId);
       const sql = `UPDATE patients SET ${updates.join(', ')} WHERE id = $${pIdx} RETURNING *`;
       const { rows } = await client.query(sql, params);
-      return rows[0] || null;
+      return rows[0] ? withoutVisitsColumn(rows[0]) : null;
+    } finally {
+      client.release();
+    }
+  }
+
+  /**
+   * Runs `change` on the patient's visits inside a transaction holding the
+   * patient row lock, and saves the result. Returns null if there is no such
+   * patient, or whatever `change` returns.
+   */
+  private async mutateVisits<T>(
+    patientId: string,
+    change: (
+      visits: StoredVisit[],
+      patient: { id: string; tenant_id?: string },
+    ) => { visits: StoredVisit[]; result: T; markExisting?: boolean } | null,
+    afterSave?: (client: any, patient: { id: string }) => Promise<void>,
+  ): Promise<T | null> {
+    const client = await pool.connect();
+    await ensurePreviousVisitsSchema(client);
+    try {
+      await client.query('BEGIN');
+      const resolvedId = await resolvePatientUuid(client, patientId);
+      const { rows } = await client.query(
+        `SELECT id, tenant_id, previous_visits FROM patients WHERE id = $1 FOR UPDATE`,
+        [resolvedId],
+      );
+      const patient = rows[0];
+      if (!patient) {
+        await client.query('ROLLBACK');
+        return null;
+      }
+
+      const outcome = change(readVisits(patient.previous_visits), patient);
+      if (!outcome) {
+        await client.query('ROLLBACK');
+        return null;
+      }
+
+      await client.query(
+        `UPDATE patients
+            SET previous_visits = $2::jsonb,
+                ${outcome.markExisting ? 'is_existing_patient = TRUE,' : ''}
+                updated_at = NOW()
+          WHERE id = $1`,
+        [patient.id, JSON.stringify(sortVisits(outcome.visits))],
+      );
+      if (afterSave) await afterSave(client, patient);
+      await client.query('COMMIT');
+      return outcome.result;
+    } catch (err) {
+      await client.query('ROLLBACK');
+      throw err;
     } finally {
       client.release();
     }
@@ -347,120 +467,67 @@ export class ExistingPatientsRepository {
     patientId: string,
     visit: CreatePreviousVisitInput,
     user?: { id?: string; email?: string; fullName?: string; tenant_id?: string },
-  ): Promise<PatientPreviousVisit> {
-    const client = await pool.connect();
-    try {
-      const resolvedId = await resolvePatientUuid(client, patientId);
-      const tenantId = user?.tenant_id || DEFAULT_TENANT_ID;
-
-      const { rows } = await client.query(
-        `INSERT INTO patient_previous_visits (
-          patient_id, tenant_id, visit_date, doctor_name, department,
-          diagnosis, symptoms, treatment_details, consultation_notes,
-          created_by_id, created_by_name, created_at, updated_at
-        ) VALUES (
-          $1, $2::uuid, $3, $4, $5, $6, $7, $8, $9, $10, $11, NOW(), NOW()
-        )
-        RETURNING *`,
-        [
-          resolvedId,
-          tenantId,
-          visit.visit_date,
-          visit.doctor_name || null,
-          visit.department || null,
-          visit.diagnosis || null,
-          visit.symptoms || null,
-          visit.treatment_details || null,
-          visit.consultation_notes || null,
-          user?.id || null,
-          user?.fullName || user?.email || 'Staff',
-        ],
-      );
-
-      // Flag patient as existing patient
-      await client.query(
-        `UPDATE patients SET is_existing_patient = TRUE, updated_at = NOW() WHERE id = $1`,
-        [resolvedId],
-      );
-
-      return rows[0];
-    } finally {
-      client.release();
-    }
+  ): Promise<PatientPreviousVisit | null> {
+    return this.mutateVisits(patientId, (visits, patient) => {
+      const created = newVisit(visit, user);
+      return { visits: [...visits, created], result: toApiVisit(created, patient), markExisting: true };
+    });
   }
 
   async updatePreviousVisit(
+    patientId: string,
     visitId: string,
     visit: Partial<CreatePreviousVisitInput>,
   ): Promise<PatientPreviousVisit | null> {
-    const client = await pool.connect();
-    try {
-      const updates: string[] = ['updated_at = NOW()'];
-      const params: any[] = [];
-      let pIdx = 1;
+    return this.mutateVisits(patientId, (visits, patient) => {
+      const index = visits.findIndex((v) => v.id === visitId);
+      const current = visits[index];
+      if (!current) return null;
 
-      if (visit.visit_date !== undefined) {
-        updates.push(`visit_date = $${pIdx++}`);
-        params.push(visit.visit_date);
-      }
-      if (visit.doctor_name !== undefined) {
-        updates.push(`doctor_name = $${pIdx++}`);
-        params.push(visit.doctor_name);
-      }
-      if (visit.department !== undefined) {
-        updates.push(`department = $${pIdx++}`);
-        params.push(visit.department);
-      }
-      if (visit.diagnosis !== undefined) {
-        updates.push(`diagnosis = $${pIdx++}`);
-        params.push(visit.diagnosis);
-      }
-      if (visit.symptoms !== undefined) {
-        updates.push(`symptoms = $${pIdx++}`);
-        params.push(visit.symptoms);
-      }
-      if (visit.treatment_details !== undefined) {
-        updates.push(`treatment_details = $${pIdx++}`);
-        params.push(visit.treatment_details);
-      }
-      if (visit.consultation_notes !== undefined) {
-        updates.push(`consultation_notes = $${pIdx++}`);
-        params.push(visit.consultation_notes);
+      const updated: StoredVisit = { ...current, updated_at: new Date().toISOString() };
+      if (visit.visit_date !== undefined) updated.visit_date = dateOnly(visit.visit_date);
+      for (const field of VISIT_FIELDS) {
+        if (visit[field] !== undefined) updated[field] = visit[field] ?? null;
       }
 
-      params.push(visitId);
-      const sql = `UPDATE patient_previous_visits SET ${updates.join(', ')} WHERE id = $${pIdx} RETURNING *`;
-      const { rows } = await client.query(sql, params);
-      return rows[0] || null;
-    } finally {
-      client.release();
-    }
+      const next = [...visits];
+      next[index] = updated;
+      return { visits: next, result: toApiVisit(updated, patient) };
+    });
   }
 
-  async deletePreviousVisit(visitId: string): Promise<boolean> {
-    const client = await pool.connect();
-    try {
-      const { rowCount } = await client.query(
-        `DELETE FROM patient_previous_visits WHERE id = $1`,
-        [visitId],
-      );
-      return (rowCount ?? 0) > 0;
-    } finally {
-      client.release();
-    }
+  async deletePreviousVisit(patientId: string, visitId: string): Promise<boolean> {
+    const deleted = await this.mutateVisits(
+      patientId,
+      (visits) => {
+        if (!visits.some((v) => v.id === visitId)) return null;
+        return { visits: visits.filter((v) => v.id !== visitId), result: true };
+      },
+      // No foreign key can point into the JSON array, so unlink the visit's
+      // documents here (they are kept, as before, just no longer tied to it).
+      async (client, patient) => {
+        await client.query(
+          `UPDATE patient_medical_documents SET previous_visit_id = NULL
+            WHERE patient_id = $1 AND previous_visit_id = $2`,
+          [patient.id, visitId],
+        );
+      },
+    );
+    return deleted === true;
   }
 
   async getPreviousVisits(patientId: string): Promise<PatientPreviousVisit[]> {
     const client = await pool.connect();
+    await ensurePreviousVisitsSchema(client);
     try {
       const resolvedId = await resolvePatientUuid(client, patientId);
       const { rows } = await client.query(
-        `SELECT * FROM patient_previous_visits 
-         WHERE patient_id = $1 
-         ORDER BY visit_date DESC, created_at DESC`,
+        `SELECT id, tenant_id, previous_visits FROM patients WHERE id = $1 LIMIT 1`,
         [resolvedId],
       );
-      return rows;
+      const patient = rows[0];
+      if (!patient) return [];
+      return sortVisits(readVisits(patient.previous_visits)).map((v) => toApiVisit(v, patient));
     } finally {
       client.release();
     }

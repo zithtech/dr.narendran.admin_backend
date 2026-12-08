@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 
 import { pool } from '@/db/pool.js';
+import { ValidationError } from '@/http/errors.js';
 
 import { ensurePreviousVisitsSchema } from './previousVisitsSchema.js';
 import type {
@@ -60,6 +61,46 @@ function dateOnly(value: unknown): string {
   return String(value ?? '').slice(0, 10);
 }
 
+/**
+ * A real calendar date as 'YYYY-MM-DD', or null. Accepts a Date or an ISO
+ * string (a time part is ignored). Rejects anything else, including
+ * impossible dates such as 2024-02-31, which PostgreSQL would refuse to cast.
+ */
+export function toCalendarDate(value: unknown): string | null {
+  if (value instanceof Date) {
+    return Number.isNaN(value.getTime()) ? null : value.toISOString().slice(0, 10);
+  }
+  if (typeof value !== 'string') return null;
+  const match = /^(\d{4})-(\d{2})-(\d{2})(?:$|T)/.exec(value.trim());
+  if (!match) return null;
+  const [year, month, day] = [Number(match[1]), Number(match[2]), Number(match[3])];
+  const date = new Date(Date.UTC(year, month - 1, day));
+  const isReal =
+    year >= 1 &&
+    date.getUTCFullYear() === year &&
+    date.getUTCMonth() === month - 1 &&
+    date.getUTCDate() === day;
+  return isReal ? `${match[1]}-${match[2]}-${match[3]}` : null;
+}
+
+/** The visit date to store; a 400 if it is not a real calendar date. */
+function requireVisitDate(value: unknown): string {
+  const date = toCalendarDate(value);
+  if (!date) {
+    throw new ValidationError(`Invalid visit date "${String(value)}". Use a real date in YYYY-MM-DD format.`);
+  }
+  return date;
+}
+
+/**
+ * Latest visit date of a patient row `p`, as 'YYYY-MM-DD' text. Compares the
+ * ISO strings instead of casting to date (they sort the same way), and skips
+ * values not shaped like a date, so one bad stored value cannot fail the list.
+ */
+const LAST_VISIT_DATE_SQL = `SELECT MAX(v->>'visit_date')
+    FROM jsonb_array_elements(p.previous_visits) v
+   WHERE v->>'visit_date' ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}$'`;
+
 /** Newest visit first, as the API has always returned them. */
 function sortVisits(visits: StoredVisit[]): StoredVisit[] {
   return [...visits].sort(
@@ -90,7 +131,7 @@ function newVisit(
   const now = new Date().toISOString();
   return {
     id: crypto.randomUUID(),
-    visit_date: dateOnly(input.visit_date),
+    visit_date: requireVisitDate(input.visit_date),
     doctor_name: input.doctor_name || null,
     department: input.department || null,
     diagnosis: input.diagnosis || null,
@@ -115,8 +156,8 @@ export class ExistingPatientsRepository {
     options: ListExistingPatientsOptions,
   ): Promise<{ items: ExistingPatientListingItem[]; total: number }> {
     const client = await pool.connect();
-    await ensurePreviousVisitsSchema(client);
     try {
+      await ensurePreviousVisitsSchema(client);
       const page = Math.max(1, Number(options.page) || 1);
       const limit = Math.max(1, Math.min(100, Number(options.limit) || 20));
       const offset = (page - 1) * limit;
@@ -185,14 +226,11 @@ export class ExistingPatientsRepository {
           p.created_at,
           p.updated_at,
           jsonb_array_length(p.previous_visits)::int AS total_previous_visits,
-          (SELECT MAX((v->>'visit_date')::date)::text
-             FROM jsonb_array_elements(p.previous_visits) v) AS last_visit_date
+          (${LAST_VISIT_DATE_SQL}) AS last_visit_date
         FROM patients p
         WHERE ${whereClause}
-        ORDER BY COALESCE(
-          (SELECT MAX((v->>'visit_date')::date) FROM jsonb_array_elements(p.previous_visits) v)::timestamp,
-          p.created_at
-        ) DESC
+        ORDER BY COALESCE((${LAST_VISIT_DATE_SQL}), to_char(p.created_at, 'YYYY-MM-DD')) DESC,
+                 p.created_at DESC
         LIMIT $${pIdx++} OFFSET $${pIdx++}
       `;
       const dataRes = await client.query(dataSql, [...params, limit, offset]);
@@ -212,8 +250,8 @@ export class ExistingPatientsRepository {
     medical_documents: PatientMedicalDocument[];
   } | null> {
     const client = await pool.connect();
-    await ensurePreviousVisitsSchema(client);
     try {
+      await ensurePreviousVisitsSchema(client);
       const resolvedId = await resolvePatientUuid(client, patientId);
       const { rows: patientRows } = await client.query(
         `SELECT * FROM patients WHERE id = $1 LIMIT 1`,
@@ -232,9 +270,11 @@ export class ExistingPatientsRepository {
       );
 
       // A document belongs to the visit it was uploaded for (previous_visit_id).
-      // Documents uploaded before that link was stored have no visit id; those
-      // fall back to the visit date, but only when exactly one visit has that
-      // date, so a document is never shown under several same-day visits.
+      // - Linked to a visit that no longer exists (it was deleted): shown under
+      //   no visit. It must not be re-attached by date to a remaining visit.
+      // - No visit id at all: uploaded before the link was stored. Those fall
+      //   back to the visit date, but only when exactly one visit has that
+      //   date, so a document is never shown under several same-day visits.
       const visitsPerDate = new Map<string, number>();
       for (const v of visits) {
         visitsPerDate.set(v.visit_date, (visitsPerDate.get(v.visit_date) ?? 0) + 1);
@@ -267,9 +307,16 @@ export class ExistingPatientsRepository {
     patient: any;
     previous_visits: PatientPreviousVisit[];
   }> {
+    // Build (and validate) the visits before touching the database. Kept in
+    // the order they were sent, so the caller can match each returned visit
+    // (and its new id) to what it submitted.
+    const createdVisits: StoredVisit[] = (Array.isArray(data.previous_visits) ? data.previous_visits : [])
+      .filter((v) => Boolean(v?.visit_date))
+      .map((v) => newVisit(v, user));
+
     const client = await pool.connect();
-    await ensurePreviousVisitsSchema(client);
     try {
+      await ensurePreviousVisitsSchema(client);
       await client.query('BEGIN');
 
       // 1. Resolve default hospital ID if not provided
@@ -281,13 +328,7 @@ export class ExistingPatientsRepository {
 
       const tenantId = user?.tenant_id || DEFAULT_TENANT_ID;
 
-      // 2. Build the visits. Kept in the order they were sent, so the caller can
-      //    match each returned visit (and its new id) to what it submitted.
-      const createdVisits: StoredVisit[] = (Array.isArray(data.previous_visits) ? data.previous_visits : [])
-        .filter((v) => Boolean(v?.visit_date))
-        .map((v) => newVisit(v, user));
-
-      // 3. Insert the patient together with its visits
+      // 2. Insert the patient together with its visits
       const { rows: pRows } = await client.query(
         `INSERT INTO patients (
           name, phone, email, date_of_birth, gender, blood_group,
@@ -341,8 +382,8 @@ export class ExistingPatientsRepository {
     data: Partial<CreateExistingPatientInput>,
   ): Promise<any> {
     const client = await pool.connect();
-    await ensurePreviousVisitsSchema(client);
     try {
+      await ensurePreviousVisitsSchema(client);
       const resolvedId = await resolvePatientUuid(client, patientId);
       const updates: string[] = ['is_existing_patient = TRUE', 'updated_at = NOW()'];
       const params: any[] = [];
@@ -421,11 +462,10 @@ export class ExistingPatientsRepository {
       visits: StoredVisit[],
       patient: { id: string; tenant_id?: string },
     ) => { visits: StoredVisit[]; result: T; markExisting?: boolean } | null,
-    afterSave?: (client: any, patient: { id: string }) => Promise<void>,
   ): Promise<T | null> {
     const client = await pool.connect();
-    await ensurePreviousVisitsSchema(client);
     try {
+      await ensurePreviousVisitsSchema(client);
       await client.query('BEGIN');
       const resolvedId = await resolvePatientUuid(client, patientId);
       const { rows } = await client.query(
@@ -452,7 +492,6 @@ export class ExistingPatientsRepository {
           WHERE id = $1`,
         [patient.id, JSON.stringify(sortVisits(outcome.visits))],
       );
-      if (afterSave) await afterSave(client, patient);
       await client.query('COMMIT');
       return outcome.result;
     } catch (err) {
@@ -485,7 +524,7 @@ export class ExistingPatientsRepository {
       if (!current) return null;
 
       const updated: StoredVisit = { ...current, updated_at: new Date().toISOString() };
-      if (visit.visit_date !== undefined) updated.visit_date = dateOnly(visit.visit_date);
+      if (visit.visit_date !== undefined) updated.visit_date = requireVisitDate(visit.visit_date);
       for (const field of VISIT_FIELDS) {
         if (visit[field] !== undefined) updated[field] = visit[field] ?? null;
       }
@@ -503,23 +542,19 @@ export class ExistingPatientsRepository {
         if (!visits.some((v) => v.id === visitId)) return null;
         return { visits: visits.filter((v) => v.id !== visitId), result: true };
       },
-      // No foreign key can point into the JSON array, so unlink the visit's
-      // documents here (they are kept, as before, just no longer tied to it).
-      async (client, patient) => {
-        await client.query(
-          `UPDATE patient_medical_documents SET previous_visit_id = NULL
-            WHERE patient_id = $1 AND previous_visit_id = $2`,
-          [patient.id, visitId],
-        );
-      },
     );
+    // The visit's documents are kept and keep pointing at the deleted visit's
+    // id (no foreign key can point into the JSON array). That id matches no
+    // visit, so they are shown under none; clearing it would make them look
+    // like legacy unlinked documents and the date fallback would move them to
+    // another visit on the same day.
     return deleted === true;
   }
 
   async getPreviousVisits(patientId: string): Promise<PatientPreviousVisit[]> {
     const client = await pool.connect();
-    await ensurePreviousVisitsSchema(client);
     try {
+      await ensurePreviousVisitsSchema(client);
       const resolvedId = await resolvePatientUuid(client, patientId);
       const { rows } = await client.query(
         `SELECT id, tenant_id, previous_visits FROM patients WHERE id = $1 LIMIT 1`,

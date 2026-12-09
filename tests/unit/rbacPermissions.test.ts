@@ -16,7 +16,7 @@ vi.mock('@/db/pool.js', () => ({
 
 import { ForbiddenError } from '@/http/errors.js';
 import { requirePermission } from '@/http/middleware/rbac.middleware.js';
-import { rbacService } from '@/modules/rbac/rbac.service.js';
+import { invalidateEffectiveAccessCache, rbacService } from '@/modules/rbac/rbac.service.js';
 
 describe('RBAC Service & Middleware Permission Enforcement', () => {
   beforeEach(() => {
@@ -24,6 +24,7 @@ describe('RBAC Service & Middleware Permission Enforcement', () => {
     mockQuery.mockReset();
     mockRelease.mockReset();
     mockConnect.mockReset();
+    invalidateEffectiveAccessCache();
     mockConnect.mockResolvedValue({
       query: mockQuery,
       release: mockRelease,
@@ -139,6 +140,7 @@ describe('RBAC Service & Middleware Permission Enforcement', () => {
       fullAccess: false,
       modules: [],
       knownModules: [],
+      disabledModules: [],
       permissions: [
         {
           module_slug: 'AVAILABILITY',
@@ -183,6 +185,7 @@ describe('RBAC Service & Middleware Permission Enforcement', () => {
       fullAccess: false,
       modules: [],
       knownModules: [],
+      disabledModules: [],
       permissions: [
         {
           module_slug: 'DOCTORS',
@@ -232,15 +235,19 @@ describe('RBAC Service & Middleware Permission Enforcement', () => {
     await expect(rbacService.hasPermission('Doctor', 'PRESCRIPTIONS', 'create')).resolves.toBe(false);
   });
 
-  describe('Default Modules merged with RBAC permissions', () => {
-    /** Mocks the three reads getEffectiveAccess performs (role, RBAC rows, portal config). */
+  describe('Common Modules + Default Package + RBAC permissions', () => {
+    type ConfigRow = { module_slug: string; is_mandatory: boolean; is_enabled: boolean };
+    /** Mocks the reads getEffectiveAccess performs (role, RBAC rows, Common + portal config). */
     function mockAccessQueries(opts: {
       role: { name: string; is_system_role: boolean } | null;
       allRoles?: Array<{ name: string; is_system_role: boolean }>;
       rbacRows?: Array<Record<string, unknown>>;
-      portalRows?: Array<{ module_slug: string; is_mandatory: boolean; is_enabled: boolean }>;
+      /** The role's own Default Package rows. */
+      portalRows?: ConfigRow[];
+      /** Common Modules rows (a module with no row counts as on). */
+      commonRows?: Array<{ module_slug: string; is_enabled: boolean }>;
     }) {
-      mockQuery.mockImplementation((sql: string) => {
+      mockQuery.mockImplementation((sql: string, params?: unknown[]) => {
         if (sql.includes('FROM rbac_roles WHERE LOWER(name)')) {
           return Promise.resolve({ rows: opts.role ? [opts.role] : [] });
         }
@@ -250,11 +257,14 @@ describe('RBAC Service & Middleware Permission Enforcement', () => {
         if (sql.includes('FROM rbac_role_permissions WHERE LOWER(role_name)')) {
           return Promise.resolve({ rows: opts.rbacRows ?? [] });
         }
-        if (sql.includes('FROM portal_module_configs WHERE portal_type')) {
-          return Promise.resolve({ rows: opts.portalRows ?? [] });
-        }
-        if (sql.includes('SELECT slug FROM rbac_modules')) {
-          return Promise.resolve({ rows: [] });
+        if (sql.includes("WHERE portal_type = 'COMMON' OR portal_type = $1")) {
+          const portal = String(params?.[0]);
+          return Promise.resolve({
+            rows: [
+              ...(opts.commonRows ?? []).map((r) => ({ ...r, is_mandatory: false, portal_type: 'COMMON' })),
+              ...(opts.portalRows ?? []).map((r) => ({ ...r, portal_type: portal })),
+            ],
+          });
         }
         return Promise.resolve({ rows: [] });
       });
@@ -269,13 +279,21 @@ describe('RBAC Service & Middleware Permission Enforcement', () => {
       can_delete: false,
       can_manage: false,
     });
+    const readOnly = (slug: string) => ({ ...allFalse(slug), can_read: true });
+    const visibleOf = async (role: string) =>
+      (await rbacService.getEffectiveAccess(role)).permissions
+        .filter((p) => p.can_read)
+        .map((p) => p.module_slug)
+        .sort();
 
-    it('shows only enabled default modules for a doctor whose RBAC rows are all unchecked', async () => {
+    it('needs both the Default Package and an RBAC grant (mandatory modules need no grant)', async () => {
       mockAccessQueries({
         role: { name: 'DOCTOR_ONLY_DEFAULTS', is_system_role: false },
         rbacRows: ['APPOINTMENTS', 'PRESCRIPTIONS', 'PHARMACY'].map(allFalse),
         portalRows: [
+          // On in the package but no permission: hidden
           { module_slug: 'APPOINTMENTS', is_mandatory: false, is_enabled: true },
+          // Mandatory: shown with the built-in doctor template
           { module_slug: 'AVAILABILITY', is_mandatory: true, is_enabled: true },
           { module_slug: 'PRESCRIPTIONS', is_mandatory: false, is_enabled: false },
           // Enabled in the DB but not a Doctor-configurable module: must be ignored
@@ -288,20 +306,20 @@ describe('RBAC Service & Middleware Permission Enforcement', () => {
 
       expect(access.portalType).toBe('DOCTOR');
       expect(access.fullAccess).toBe(false);
-      expect(visible).toEqual(['APPOINTMENTS', 'AVAILABILITY']);
-      // Default module with no RBAC grant falls back to the built-in doctor action template
-      const appts = access.permissions.find((p) => p.module_slug === 'APPOINTMENTS');
-      expect(appts).toMatchObject({ can_read: true, can_create: true, can_update: true });
+      expect(visible).toEqual(['AVAILABILITY']);
+      expect(access.permissions.find((p) => p.module_slug === 'AVAILABILITY')).toMatchObject({ can_read: true });
+      expect(access.disabledModules).toContain('PRESCRIPTIONS');
+      expect(access.disabledModules).not.toContain('APPOINTMENTS');
     });
 
-    it('RBAC grants add modules and control actions on top of the defaults', async () => {
+    it('RBAC grants control actions; modules outside the portal package stay RBAC-only', async () => {
       mockAccessQueries({
         role: { name: 'DOCTOR_WITH_RBAC', is_system_role: false },
         rbacRows: [
-          // Extra module beyond the defaults, read + create only
+          // Module the Doctor package cannot configure, read + create only
           { ...allFalse('PHARMACY'), can_read: true, can_create: true },
-          // Restricts actions on an enabled default module to read-only
-          { ...allFalse('APPOINTMENTS'), can_read: true },
+          // Restricts actions on an enabled package module to read-only
+          readOnly('APPOINTMENTS'),
         ],
         portalRows: [{ module_slug: 'APPOINTMENTS', is_mandatory: false, is_enabled: true }],
       });
@@ -332,11 +350,121 @@ describe('RBAC Service & Middleware Permission Enforcement', () => {
       expect(access.permissions.map((p) => p.module_slug)).toEqual(['DASHBOARD']);
     });
 
+    // The spec example: Medical Records on in Common and in the Patient package,
+    // off in the Doctor and Admin packages. All three roles hold an RBAC grant.
+    describe('Medical Records on for Patient only', () => {
+      const common = [{ module_slug: 'MEDICAL_RECORDS', is_enabled: true }];
+      const pkg = (on: boolean) => [{ module_slug: 'MEDICAL_RECORDS', is_mandatory: false, is_enabled: on }];
+
+      it('Patient sees it and can read it', async () => {
+        mockAccessQueries({
+          role: { name: 'PATIENT', is_system_role: false },
+          rbacRows: [readOnly('MEDICAL_RECORDS')],
+          portalRows: pkg(true),
+          commonRows: common,
+        });
+        expect(await visibleOf('PATIENT')).toEqual(['MEDICAL_RECORDS']);
+        await expect(rbacService.hasPermission('PATIENT', 'MEDICAL_RECORDS', 'read')).resolves.toBe(true);
+      });
+
+      it('Doctor does not see it, and the doctor read fallback does not reopen it', async () => {
+        mockAccessQueries({
+          role: { name: 'DOCTOR', is_system_role: false },
+          rbacRows: [readOnly('MEDICAL_RECORDS')],
+          portalRows: pkg(false),
+          commonRows: common,
+        });
+        expect(await visibleOf('DOCTOR')).toEqual([]);
+        await expect(rbacService.hasPermission('DOCTOR', 'MEDICAL_RECORDS', 'read')).resolves.toBe(false);
+      });
+
+      it('Admin does not see it', async () => {
+        mockAccessQueries({
+          role: { name: 'ADMIN', is_system_role: false },
+          rbacRows: [readOnly('MEDICAL_RECORDS')],
+          portalRows: pkg(false),
+          commonRows: common,
+        });
+        expect(await visibleOf('ADMIN')).toEqual([]);
+        await expect(rbacService.hasPermission('ADMIN', 'MEDICAL_RECORDS', 'read')).resolves.toBe(false);
+      });
+
+      it('nobody sees it when Common Modules has it off', async () => {
+        mockAccessQueries({
+          role: { name: 'PATIENT', is_system_role: false },
+          rbacRows: [readOnly('MEDICAL_RECORDS'), readOnly('CHAT')],
+          portalRows: [{ module_slug: 'MEDICAL_RECORDS', is_mandatory: true, is_enabled: true }],
+          commonRows: [
+            { module_slug: 'MEDICAL_RECORDS', is_enabled: false },
+            { module_slug: 'CHAT', is_enabled: false },
+          ],
+        });
+        expect(await visibleOf('PATIENT')).toEqual([]);
+        await expect(rbacService.hasPermission('PATIENT', 'CHAT', 'read')).resolves.toBe(false);
+      });
+    });
+
+    it('a doctor keeps the read fallback for lookups that stay enabled', async () => {
+      mockAccessQueries({
+        role: { name: 'DOCTOR', is_system_role: false },
+        portalRows: [{ module_slug: 'PATIENTS', is_mandatory: false, is_enabled: true }],
+      });
+      // DOCTORS is not in the Doctor package and Common has it on (no row).
+      await expect(rbacService.hasPermission('DOCTOR', 'DOCTORS', 'read')).resolves.toBe(true);
+      await expect(rbacService.hasPermission('DOCTOR', 'PATIENTS', 'read')).resolves.toBe(true);
+    });
+
     it('gives super admin full access regardless of default modules', async () => {
       mockAccessQueries({ role: { name: 'Super admin', is_system_role: false } });
       const access = await rbacService.getEffectiveAccess('Super admin');
       expect(access.fullAccess).toBe(true);
       await expect(rbacService.hasPermission('Super admin', 'ROLES', 'delete')).resolves.toBe(true);
+    });
+  });
+
+  describe('saving Common Modules and Default Packages', () => {
+    function recordQueries(blocking: Array<{ portal_type: string; module_slug: string }> = []) {
+      const sqls: Array<{ sql: string; params: unknown[] | undefined }> = [];
+      mockQuery.mockImplementation((sql: string, params?: unknown[]) => {
+        sqls.push({ sql, params });
+        if (sql.includes('WHERE c.is_mandatory')) return Promise.resolve({ rows: blocking });
+        return Promise.resolve({ rows: [] });
+      });
+      return sqls;
+    }
+
+    it('a Default Package save turns the same modules on in Common Modules', async () => {
+      const sqls = recordQueries();
+      await rbacService.updatePortalModuleConfigs('PATIENT', [
+        { module_slug: 'medical_records', is_enabled: true },
+      ]);
+      const upsert = sqls.find((q) => q.params?.[0] === 'PATIENT' && q.sql.includes('VALUES ($1, $2, $3, $4'));
+      expect(upsert?.params).toEqual(['PATIENT', 'MEDICAL_RECORDS', false, true]);
+      const sync = sqls.filter((q) => q.sql.includes('SELECT DISTINCT $1, c.module_slug'));
+      // Once from ensurePortalModuleConfigs, once inside the save transaction.
+      expect(sync.length).toBeGreaterThanOrEqual(1);
+      expect(sync.every((q) => q.params?.[0] === 'COMMON')).toBe(true);
+      expect(sqls.some((q) => q.sql === 'COMMIT')).toBe(true);
+    });
+
+    it('turning a module off in Common Modules turns it off in the Default Packages', async () => {
+      const sqls = recordQueries();
+      await rbacService.updatePortalModuleConfigs('COMMON', [
+        { module_slug: 'MEDICAL_RECORDS', is_enabled: false },
+        { module_slug: 'DOCTORS', is_enabled: true },
+      ]);
+      const cascade = sqls.find((q) => q.sql.includes('SET is_enabled = false'));
+      expect(cascade?.params?.[2]).toEqual(['MEDICAL_RECORDS']);
+      expect(sqls.some((q) => q.sql === 'COMMIT')).toBe(true);
+    });
+
+    it('refuses to turn off a module that is mandatory in a Default Package', async () => {
+      const sqls = recordQueries([{ portal_type: 'PATIENT', module_slug: 'MEDICAL_RECORDS' }]);
+      await expect(
+        rbacService.updatePortalModuleConfigs('COMMON', [{ module_slug: 'MEDICAL_RECORDS', is_enabled: false }]),
+      ).rejects.toThrow(/MEDICAL_RECORDS \(PATIENT\)/);
+      expect(sqls.some((q) => q.sql === 'ROLLBACK')).toBe(true);
+      expect(sqls.some((q) => q.sql.includes('SET is_enabled = false'))).toBe(false);
     });
   });
 

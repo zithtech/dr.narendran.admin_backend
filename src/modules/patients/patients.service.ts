@@ -458,6 +458,20 @@ export class PatientsService {
             .filter(Boolean)
             .join(', ') || null;
 
+      if (data.referred_by === 'DOCTOR' && data.referral_doctor_id) {
+        const docCheck = await client.query<{ status: string | null; is_active: boolean | null }>(
+          `SELECT status, is_active FROM doctors WHERE id = $1 OR user_account_id = $1 LIMIT 1`,
+          [data.referral_doctor_id],
+        );
+        if (docCheck.rows.length > 0) {
+          const doc = docCheck.rows[0]!;
+          const isDocActive = (!doc.status || String(doc.status).toUpperCase() === 'ACTIVE') && doc.is_active !== false;
+          if (!isDocActive) {
+            throw new Error('Selected referring doctor is inactive and cannot be assigned.');
+          }
+        }
+      }
+
       const { rows } = await client.query(
         `INSERT INTO patients (
           user_account_id, hospital_id, branch_id, name, phone, email, date_of_birth, gender, occupation, 
@@ -560,8 +574,42 @@ export class PatientsService {
             .filter(Boolean)
             .join(', ') || null;
 
+      if (data.referred_by === 'DOCTOR' && data.referral_doctor_id) {
+        const docCheck = await client.query<{
+          id: string;
+          user_account_id: string | null;
+          status: string | null;
+          is_active: boolean | null;
+        }>(
+          `SELECT id, user_account_id, status, is_active FROM doctors WHERE id = $1 OR user_account_id = $1 LIMIT 1`,
+          [data.referral_doctor_id],
+        );
+        if (docCheck.rows.length > 0) {
+          const doc = docCheck.rows[0]!;
+          const isDocActive = (!doc.status || String(doc.status).toUpperCase() === 'ACTIVE') && doc.is_active !== false;
+          if (!isDocActive) {
+            // Only a new or changed referrer has to be active. The patient's
+            // existing referrer is kept as history even after that doctor is
+            // deactivated, so unrelated edits (phone, address, ...) still save.
+            const { rows: current } = await client.query<{
+              referred_by: string | null;
+              referral_doctor_id: string | null;
+            }>(`SELECT referred_by, referral_doctor_id FROM patients WHERE id = $1`, [data.id]);
+            const prev = current[0];
+            const prevDoctorId = prev?.referral_doctor_id ? String(prev.referral_doctor_id) : '';
+            const unchangedReferrer =
+              !!prevDoctorId &&
+              String(prev?.referred_by ?? '').toUpperCase() !== 'ALLIANCE' &&
+              [String(doc.id), String(doc.user_account_id ?? ''), data.referral_doctor_id].includes(prevDoctorId);
+            if (!unchangedReferrer) {
+              throw new Error('Selected referring doctor is inactive and cannot be assigned.');
+            }
+          }
+        }
+      }
+
       const { rows } = await client.query(
-        `UPDATE patients 
+        `UPDATE patients
          SET user_account_id = $1, hospital_id = $2, branch_id = $3, name = $4, phone = $5, email = $6, 
              date_of_birth = $7, gender = $8, occupation = $9, address = $10, address_line_1 = $11, address_line_2 = $12, 
              city = $13, state = $14, pincode = $15, status = $16, height_cm = $17, weight_kg = $18, 

@@ -1,4 +1,5 @@
 import { pool } from '@/db/pool.js';
+import { ConflictError } from '@/http/errors.js';
 import { s3Service } from '@/modules/s3/s3.service.js';
 
 export async function signProfileUrl(url?: string | null): Promise<string | null> {
@@ -351,8 +352,15 @@ export class DoctorsService {
       const params: any[] = [];
 
       if (filters?.status && filters.status.trim().length > 0 && filters.status.toLowerCase() !== 'all') {
-        params.push(filters.status.trim().toUpperCase());
-        query += ` AND UPPER(d.status) = $${params.length}`;
+        const statusVal = filters.status.trim().toUpperCase();
+        if (statusVal === 'ACTIVE') {
+          query += ` AND UPPER(COALESCE(d.status, 'ACTIVE')) = 'ACTIVE' AND COALESCE(d.is_active, true) = true`;
+        } else if (statusVal === 'INACTIVE') {
+          query += ` AND (UPPER(COALESCE(d.status, 'ACTIVE')) = 'INACTIVE' OR d.is_active = false)`;
+        } else {
+          params.push(statusVal);
+          query += ` AND UPPER(d.status) = $${params.length}`;
+        }
       }
 
       if (filters?.speciality && filters.speciality.trim().length > 0) {
@@ -649,6 +657,17 @@ export class DoctorsService {
           .join(', ') ||
         null;
 
+      const cleanEmail = data.email?.trim().toLowerCase() || null;
+      if (cleanEmail) {
+        const existingEmail = await client.query(
+          `SELECT id, name FROM doctors WHERE LOWER(TRIM(email)) = $1 LIMIT 1`,
+          [cleanEmail],
+        );
+        if (existingEmail.rows.length > 0) {
+          throw new ConflictError(`A doctor with email address "${cleanEmail}" already exists.`);
+        }
+      }
+
       const { rows } = await client.query(
         `INSERT INTO doctors (
           user_account_id, hospital_id, branch_id, name, phone, email, specialization, status, 
@@ -722,6 +741,17 @@ export class DoctorsService {
           : [data.address_line_1, data.address_line_2, data.city, data.state, data.pincode]
               .filter(Boolean)
               .join(', ') || null;
+
+      const cleanEmail = data.email?.trim().toLowerCase() || null;
+      if (cleanEmail) {
+        const existingEmail = await client.query(
+          `SELECT id, name FROM doctors WHERE LOWER(TRIM(email)) = $1 AND id != $2 LIMIT 1`,
+          [cleanEmail, data.id],
+        );
+        if (existingEmail.rows.length > 0) {
+          throw new ConflictError(`A doctor with email address "${cleanEmail}" already exists.`);
+        }
+      }
 
       const { rows } = await client.query(
         `UPDATE doctors 

@@ -3,6 +3,7 @@ import type { Request, Response } from 'express';
 import { z } from 'zod';
 
 import { pool } from '@/db/pool.js';
+import { AppError } from '@/http/errors.js';
 import { logger } from '@/lib/logger.js';
 
 import { doctorSchema, doctorSettingsUpdateSchema } from './doctors.schema.js';
@@ -871,7 +872,15 @@ export const DoctorsController = {
       res.status(201).json({ status: 'success', data: doctor });
     } catch (err: unknown) {
       if (err instanceof z.ZodError) {
-        res.status(400).json({ error: (err as any).issues[0].message });
+        res.status(400).json({ error: (err as any).issues[0].message, message: (err as any).issues[0].message });
+        return;
+      }
+      if (err instanceof AppError) {
+        res.status(err.statusCode).json({ error: err.message, message: err.message });
+        return;
+      }
+      if (err instanceof Error) {
+        res.status(400).json({ error: err.message, message: err.message });
         return;
       }
       res.status(500).json({ error: 'Failed to create doctor' });
@@ -916,7 +925,15 @@ export const DoctorsController = {
       res.json({ status: 'success', data: doctor });
     } catch (err: unknown) {
       if (err instanceof z.ZodError) {
-        res.status(400).json({ error: (err as any).issues[0].message });
+        res.status(400).json({ error: (err as any).issues[0].message, message: (err as any).issues[0].message });
+        return;
+      }
+      if (err instanceof AppError) {
+        res.status(err.statusCode).json({ error: err.message, message: err.message });
+        return;
+      }
+      if (err instanceof Error) {
+        res.status(400).json({ error: err.message, message: err.message });
         return;
       }
       res.status(500).json({ error: 'Failed to update doctor' });

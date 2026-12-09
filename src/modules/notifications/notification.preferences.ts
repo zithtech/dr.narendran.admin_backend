@@ -45,22 +45,39 @@ export const notificationPreferences = {
     return fromDisabled(row?.disabled_categories ?? []);
   },
 
-  /** Merge the given switches into the stored ones. `system` cannot be turned off. */
+  /**
+   * Merge the given switches into the stored ones. `system` cannot be turned off.
+   *
+   * Done in one upsert so the merge happens in the database against the row's
+   * current value: two overlapping requests (quick toggles) each apply their
+   * own change instead of the later one overwriting the earlier one with a
+   * stale read. ON CONFLICT also serializes two first-time inserts.
+   */
   async update(userId: string, changes: Partial<Record<string, unknown>>): Promise<NotificationPreferences> {
-    const current = await this.get(userId);
+    const disable: string[] = [];
+    const enable: string[] = [];
     for (const category of OPTIONAL_CATEGORIES) {
       const value = changes[category];
-      if (typeof value === 'boolean') current[category] = value;
+      if (value === false) disable.push(category);
+      else if (value === true) enable.push(category);
     }
-    const disabled = OPTIONAL_CATEGORIES.filter(category => !current[category]);
-    await query(
+    const row = await queryOne<{ disabled_categories: string[] | null }>(
       `INSERT INTO notification_preferences (user_id, disabled_categories, updated_at)
        VALUES ($1::uuid, $2::text[], now())
        ON CONFLICT (user_id) DO UPDATE
-       SET disabled_categories = EXCLUDED.disabled_categories, updated_at = now()`,
-      [userId, disabled],
+       SET disabled_categories = ARRAY(
+             SELECT DISTINCT category
+             FROM unnest(
+               COALESCE(notification_preferences.disabled_categories, '{}'::text[]) || $2::text[]
+             ) AS category
+             WHERE NOT (category = ANY($3::text[]))
+             ORDER BY category
+           ),
+           updated_at = now()
+       RETURNING disabled_categories`,
+      [userId, disable, enable],
     );
-    return current;
+    return fromDisabled(row?.disabled_categories ?? disable);
   },
 
   /**

@@ -121,68 +121,10 @@ export interface HospitalPatientSettingsResponse {
   message: string | null;
 }
 
-let patientColumnsEnsured = false;
-async function ensurePatientColumns(client: any): Promise<void> {
-  if (patientColumnsEnsured) return;
-  try {
-    await client.query(`
-      CREATE SEQUENCE IF NOT EXISTS patient_id_seq START WITH 1;
-
-      CREATE TABLE IF NOT EXISTS hospital_patient_settings (
-        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-        hospital_id UUID NOT NULL REFERENCES hospitals(id) ON DELETE CASCADE,
-        prefix VARCHAR(3) NOT NULL DEFAULT 'PAT',
-        next_sequence INTEGER NOT NULL DEFAULT 1,
-        numeric_length INTEGER NOT NULL DEFAULT 6,
-        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-        CONSTRAINT uq_hospital_patient_settings_hospital UNIQUE (hospital_id)
-      );
-
-      ALTER TABLE patients 
-        ADD COLUMN IF NOT EXISTS patient_id VARCHAR(50),
-        ADD COLUMN IF NOT EXISTS patient_code VARCHAR(50),
-        ADD COLUMN IF NOT EXISTS legacy_patient_code VARCHAR(50),
-        ADD COLUMN IF NOT EXISTS occupation VARCHAR(150),
-        ADD COLUMN IF NOT EXISTS address_line_1 VARCHAR(255),
-        ADD COLUMN IF NOT EXISTS address_line_2 VARCHAR(255),
-        ADD COLUMN IF NOT EXISTS city VARCHAR(100),
-        ADD COLUMN IF NOT EXISTS state VARCHAR(100),
-        ADD COLUMN IF NOT EXISTS pincode VARCHAR(20),
-        ADD COLUMN IF NOT EXISTS blood_pressure VARCHAR(50),
-        ADD COLUMN IF NOT EXISTS blood_sugar VARCHAR(50),
-        ADD COLUMN IF NOT EXISTS body_temperature VARCHAR(50),
-        ADD COLUMN IF NOT EXISTS custom_vitals JSONB DEFAULT '[]'::jsonb;
-         ADD COLUMN IF NOT EXISTS referred_by VARCHAR(50),
-        ADD COLUMN IF NOT EXISTS referral_id VARCHAR(100),
-        ADD COLUMN IF NOT EXISTS referral_doctor_id VARCHAR(100),
-        ADD COLUMN IF NOT EXISTS alliance_doctor_id VARCHAR(100);
-
-      CREATE INDEX IF NOT EXISTS idx_patients_legacy_patient_code ON patients(legacy_patient_code);
-
-      UPDATE patients
-        SET patient_code = patient_id
-        WHERE patient_code IS NULL AND patient_id IS NOT NULL;
-
-      CREATE UNIQUE INDEX IF NOT EXISTS idx_patients_patient_id ON patients(patient_id);
-      CREATE UNIQUE INDEX IF NOT EXISTS idx_patients_patient_code ON patients(patient_code);
-
-      INSERT INTO hospital_patient_settings (hospital_id, prefix, next_sequence, numeric_length)
-      SELECT h.id, 'PAT', 19, 6
-      FROM hospitals h
-      ON CONFLICT (hospital_id) DO NOTHING;
-    `);
-    patientColumnsEnsured = true;
-  } catch (err) {
-    console.error('Failed to ensure patient address, vitals, patient_id, and patient_code settings:', err);
-  }
-}
-
 export class PatientsService {
   async getAllPatients(search?: string) {
     const client = await pool.connect();
     try {
-      await ensurePatientColumns(client);
       let query = `
         SELECT p.*, 
                COALESCE(p.patient_code, p.patient_id) as patient_code,
@@ -215,7 +157,6 @@ export class PatientsService {
   async getPatientById(id: string) {
     const client = await pool.connect();
     try {
-      await ensurePatientColumns(client);
       const { rows } = await client.query(
         `SELECT p.*, 
                 COALESCE(p.patient_code, p.patient_id) as patient_code,
@@ -241,7 +182,6 @@ export class PatientsService {
   async getPatientSettings(requestedHospitalId?: string): Promise<HospitalPatientSettingsResponse> {
     const client = await pool.connect();
     try {
-      await ensurePatientColumns(client);
 
       const hospitalsRes = await client.query(`
         SELECT id, name FROM hospitals ORDER BY created_at ASC
@@ -327,7 +267,6 @@ export class PatientsService {
 
     const client = await pool.connect();
     try {
-      await ensurePatientColumns(client);
 
       const countRes = await client.query(`
         SELECT COUNT(*)::int AS count
@@ -381,7 +320,6 @@ export class PatientsService {
 
     const client = await pool.connect();
     try {
-      await ensurePatientColumns(client);
       await client.query('BEGIN');
 
       if (data.phone) {
@@ -554,7 +492,6 @@ export class PatientsService {
 
     const client = await pool.connect();
     try {
-      await ensurePatientColumns(client);
 
       if (data.phone) {
         const normalizedPhone = normalizePhoneNumber(data.phone);

@@ -16,188 +16,13 @@ import type {
   UserType,
 } from './attendance.types.js';
 
-let tablesEnsured = false;
 export const DEFAULT_TENANT_ID = process.env['DEFAULT_TENANT_ID'] || '7718145a-20fb-4c27-89eb-8f1bebf1ab28';
-
-export async function ensureAttendanceTables(): Promise<void> {
-  if (tablesEnsured) return;
-
-  const client = await pool.connect();
-  try {
-    await client.query(`
-      -- 1. Shifts Table
-      CREATE TABLE IF NOT EXISTS attendance_shifts (
-        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-        tenant_id UUID NOT NULL DEFAULT '${DEFAULT_TENANT_ID}'::uuid,
-        hospital_id VARCHAR(100) NOT NULL DEFAULT 'default',
-        branch_id VARCHAR(100) NULL,
-        name VARCHAR(100) NOT NULL,
-        code VARCHAR(30) NOT NULL,
-        shift_type VARCHAR(30) NOT NULL DEFAULT 'REGULAR',
-        applicable_for VARCHAR(20) NOT NULL DEFAULT 'ALL',
-        start_time TIME NOT NULL,
-        end_time TIME NOT NULL,
-        grace_period_minutes INT NOT NULL DEFAULT 15,
-        half_day_threshold_hours NUMERIC(4,2) NOT NULL DEFAULT 4.0,
-        full_day_threshold_hours NUMERIC(4,2) NOT NULL DEFAULT 8.0,
-        color_code VARCHAR(20) NOT NULL DEFAULT '#2563eb',
-        is_active BOOLEAN NOT NULL DEFAULT true,
-        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-      );
-      CREATE INDEX IF NOT EXISTS idx_att_shifts_tenant ON attendance_shifts(tenant_id, is_active);
-
-      -- 2. User Shift Assignments
-      CREATE TABLE IF NOT EXISTS user_shift_assignments (
-        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-        tenant_id UUID NOT NULL DEFAULT '${DEFAULT_TENANT_ID}'::uuid,
-        user_id UUID NOT NULL,
-        shift_id UUID NOT NULL REFERENCES attendance_shifts(id) ON DELETE RESTRICT,
-        user_type VARCHAR(20) NOT NULL DEFAULT 'STAFF',
-        day_of_week INT NULL,
-        specific_date DATE NULL,
-        effective_from DATE NOT NULL DEFAULT CURRENT_DATE,
-        effective_to DATE NULL,
-        assigned_by UUID NULL,
-        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-      );
-      CREATE INDEX IF NOT EXISTS idx_user_shift_assign ON user_shift_assignments(tenant_id, user_id, effective_from);
-
-      -- 3. Daily Attendance Records
-      CREATE TABLE IF NOT EXISTS attendance_records (
-        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-        tenant_id UUID NOT NULL DEFAULT '${DEFAULT_TENANT_ID}'::uuid,
-        hospital_id VARCHAR(100) NOT NULL DEFAULT 'default',
-        branch_id VARCHAR(100) NULL,
-        user_id UUID NOT NULL,
-        user_type VARCHAR(20) NOT NULL DEFAULT 'STAFF',
-        date DATE NOT NULL,
-        shift_id UUID REFERENCES attendance_shifts(id) ON DELETE SET NULL,
-        check_in_time TIMESTAMPTZ NULL,
-        check_out_time TIMESTAMPTZ NULL,
-        total_working_minutes INT NOT NULL DEFAULT 0,
-        total_break_minutes INT NOT NULL DEFAULT 0,
-        overtime_minutes INT NOT NULL DEFAULT 0,
-        status VARCHAR(30) NOT NULL DEFAULT 'ABSENT',
-        check_in_method VARCHAR(30) NOT NULL DEFAULT 'WEB_PORTAL',
-        check_in_ip VARCHAR(50) NULL,
-        check_in_device VARCHAR(255) NULL,
-        check_in_location JSONB NULL,
-        check_out_location JSONB NULL,
-        is_manual_entry BOOLEAN NOT NULL DEFAULT false,
-        manual_reason TEXT NULL,
-        approved_by UUID NULL,
-        remarks TEXT NULL,
-        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-        CONSTRAINT uq_user_att_date UNIQUE (tenant_id, user_id, date)
-      );
-      CREATE INDEX IF NOT EXISTS idx_att_rec_tenant_date ON attendance_records(tenant_id, date);
-      CREATE INDEX IF NOT EXISTS idx_att_rec_user_date ON attendance_records(user_id, date);
-      CREATE INDEX IF NOT EXISTS idx_att_rec_status ON attendance_records(status);
-
-      -- 4. Audit Trail for All In/Out Punches
-      CREATE TABLE IF NOT EXISTS attendance_punches (
-        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-        tenant_id UUID NOT NULL DEFAULT '${DEFAULT_TENANT_ID}'::uuid,
-        attendance_record_id UUID NOT NULL REFERENCES attendance_records(id) ON DELETE CASCADE,
-        punch_type VARCHAR(20) NOT NULL,
-        punched_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-        ip_address VARCHAR(50) NULL,
-        device_info VARCHAR(255) NULL,
-        location JSONB NULL,
-        verification_status VARCHAR(20) NOT NULL DEFAULT 'VERIFIED',
-        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-      );
-      CREATE INDEX IF NOT EXISTS idx_att_punches_rec ON attendance_punches(attendance_record_id, punched_at);
-
-      -- 5. Attendance Regularization Requests
-      CREATE TABLE IF NOT EXISTS attendance_regularizations (
-        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-        tenant_id UUID NOT NULL DEFAULT '${DEFAULT_TENANT_ID}'::uuid,
-        user_id UUID NOT NULL,
-        attendance_record_id UUID REFERENCES attendance_records(id) ON DELETE SET NULL,
-        date DATE NOT NULL,
-        request_type VARCHAR(30) NOT NULL,
-        requested_check_in TIMESTAMPTZ NULL,
-        requested_check_out TIMESTAMPTZ NULL,
-        reason TEXT NOT NULL,
-        status VARCHAR(20) NOT NULL DEFAULT 'PENDING',
-        reviewed_by UUID NULL,
-        reviewed_at TIMESTAMPTZ NULL,
-        rejection_reason TEXT NULL,
-        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-      );
-      CREATE INDEX IF NOT EXISTS idx_att_reg_tenant_status ON attendance_regularizations(tenant_id, status);
-    `);
-
-    // Seed default hospital shifts if table is empty
-    const { rows: existingShifts } = await client.query('SELECT COUNT(*) FROM attendance_shifts');
-    if (parseInt(existingShifts[0]?.count || '0', 10) === 0) {
-      await client.query(`
-        INSERT INTO attendance_shifts (name, code, shift_type, applicable_for, start_time, end_time, grace_period_minutes, color_code)
-        VALUES
-          ('General Hospital Shift', 'SH-GEN', 'REGULAR', 'ALL', '09:00:00', '17:00:00', 15, '#2563eb'),
-          ('Morning Clinical Shift', 'SH-MORN', 'REGULAR', 'DOCTOR', '08:00:00', '14:00:00', 15, '#059669'),
-          ('Evening Consultation Shift', 'SH-EVE', 'REGULAR', 'DOCTOR', '15:00:00', '21:00:00', 15, '#d97706'),
-          ('Day Nursing & Operational', 'SH-STAFF-DAY', 'REGULAR', 'STAFF', '07:00:00', '15:30:00', 15, '#0891b2'),
-          ('Night ICU & Emergency Duty', 'SH-NIGHT', 'NIGHT', 'ALL', '21:30:00', '07:30:00', 15, '#7c3aed')
-      `);
-    }
-
-    // Retroactively fix any records that were checked in but incorrectly marked as ABSENT
-    await client.query(`
-      UPDATE attendance_records
-      SET status = 'PRESENT'
-      WHERE check_in_time IS NOT NULL AND status = 'ABSENT'
-    `);
-
-    // Retroactively fix admin attendance records that were mistakenly recorded as STAFF
-    try {
-      await client.query(`
-        UPDATE attendance_records
-        SET user_type = 'ADMIN'
-        WHERE user_type = 'STAFF'
-          AND (
-            user_id IN (SELECT id FROM user_accounts WHERE lower(role) LIKE '%admin%')
-            OR user_id IN (SELECT id FROM users WHERE lower(role::text) LIKE '%admin%')
-          )
-      `);
-    } catch (_e) {}
-    try {
-      await client.query(`
-        UPDATE attendance_records
-        SET user_type = 'ADMIN'
-        WHERE user_type = 'STAFF'
-          AND (
-            user_id IN (SELECT id FROM admin_users)
-            OR user_id IN (SELECT id FROM master_admin_users)
-          )
-      `);
-    } catch (_e) {}
-    try {
-      await client.query(`
-        UPDATE attendance_records
-        SET user_type = 'ADMIN'
-        WHERE user_type = 'STAFF'
-          AND user_id IN (SELECT id FROM tenant_admin_master_login)
-      `);
-    } catch (_e) {}
-
-    tablesEnsured = true;
-  } finally {
-    client.release();
-  }
-}
 
 // ----------------------------------------------------
 // Shift Repository Queries
 // ----------------------------------------------------
 
 export async function getAllShifts(tenantId = DEFAULT_TENANT_ID): Promise<AttendanceShift[]> {
-  await ensureAttendanceTables();
   const query = `
     SELECT * FROM attendance_shifts 
     WHERE tenant_id = $1 
@@ -208,14 +33,12 @@ export async function getAllShifts(tenantId = DEFAULT_TENANT_ID): Promise<Attend
 }
 
 export async function getShiftById(shiftId: string): Promise<AttendanceShift | null> {
-  await ensureAttendanceTables();
   const query = 'SELECT * FROM attendance_shifts WHERE id = $1';
   const { rows } = await pool.query(query, [shiftId]);
   return rows[0] || null;
 }
 
 export async function createShift(data: Partial<AttendanceShift>): Promise<AttendanceShift> {
-  await ensureAttendanceTables();
   const query = `
     INSERT INTO attendance_shifts (
       tenant_id, hospital_id, branch_id, name, code, shift_type, applicable_for,
@@ -249,7 +72,6 @@ export async function createShift(data: Partial<AttendanceShift>): Promise<Atten
 }
 
 export async function updateShift(shiftId: string, data: Partial<AttendanceShift>): Promise<AttendanceShift | null> {
-  await ensureAttendanceTables();
   const query = `
     UPDATE attendance_shifts SET
       name = COALESCE($2, name),
@@ -542,7 +364,6 @@ export async function getUserShiftForDate(
   dateStr: string,
   userType: UserType = 'STAFF'
 ): Promise<AttendanceShift | null> {
-  await ensureAttendanceTables();
   const dayOfWeek = new Date(dateStr).getDay();
 
   // 1. Check specific date assignment
@@ -592,7 +413,6 @@ export async function assignUserShift(data: {
   assignedBy?: string | null | undefined;
   tenantId?: string | undefined;
 }): Promise<UserShiftAssignment> {
-  await ensureAttendanceTables();
   const query = `
     INSERT INTO user_shift_assignments (
       tenant_id, user_id, shift_id, user_type, day_of_week, specific_date,
@@ -625,7 +445,6 @@ export async function findAttendanceRecord(
   dateStr: string,
   tenantId = DEFAULT_TENANT_ID
 ): Promise<AttendanceRecord | null> {
-  await ensureAttendanceTables();
   const query = `
     SELECT r.*, s.name as shift_name, s.start_time as shift_start, s.end_time as shift_end
     FROM attendance_records r
@@ -637,7 +456,6 @@ export async function findAttendanceRecord(
 }
 
 export async function getPunchesForRecord(recordId: string): Promise<AttendancePunch[]> {
-  await ensureAttendanceTables();
   const query = `
     SELECT * FROM attendance_punches
     WHERE attendance_record_id = $1
@@ -657,7 +475,6 @@ export async function insertPunch(
   tenantId = DEFAULT_TENANT_ID,
   punchedAt?: string | Date | null
 ): Promise<AttendancePunch> {
-  await ensureAttendanceTables();
   const query = `
     INSERT INTO attendance_punches (
       tenant_id, attendance_record_id, punch_type, punched_at,
@@ -686,7 +503,6 @@ export async function clearPunchesForRecord(recordId: string): Promise<void> {
 export async function upsertAttendanceRecord(
   data: Partial<AttendanceRecord> & { userId: string; date: string }
 ): Promise<AttendanceRecord> {
-  await ensureAttendanceTables();
 
   const effectiveStatus = data.status || (data.check_in_time ? 'PRESENT' : 'ABSENT');
 
@@ -799,7 +615,6 @@ export async function getUserAttendanceHistory(
   endDate: string,
   tenantId = DEFAULT_TENANT_ID
 ): Promise<AttendanceRecord[]> {
-  await ensureAttendanceTables();
   const query = `
     SELECT r.*, s.name as shift_name, s.start_time as shift_start, s.end_time as shift_end, s.color_code
     FROM attendance_records r
@@ -825,7 +640,6 @@ export async function getAdminDashboardStats(
   dateStr: string,
   tenantId = DEFAULT_TENANT_ID
 ): Promise<AttendanceDashboardSummary> {
-  await ensureAttendanceTables();
 
   // 1. Total counts of Doctors and Staff
   let totalDoctors = 0;
@@ -998,7 +812,6 @@ export async function getAdminAttendanceRecords(
   filters: AttendanceFilterParams,
   tenantId = DEFAULT_TENANT_ID
 ): Promise<{ records: AttendanceRecord[]; total: number }> {
-  await ensureAttendanceTables();
 
   const whereClauses: string[] = ['r.tenant_id = $1'];
   const values: any[] = [tenantId];
@@ -1170,7 +983,6 @@ export async function getAdminAttendanceRecords(
 }
 
 export async function deleteAttendanceRecord(recordId: string, tenantId = DEFAULT_TENANT_ID): Promise<boolean> {
-  await ensureAttendanceTables();
   await pool.query('DELETE FROM attendance_punches WHERE attendance_record_id = $1::uuid', [recordId]);
   const res = await pool.query('DELETE FROM attendance_records WHERE id = $1::uuid AND tenant_id = $2', [recordId, tenantId]);
   return (res.rowCount ?? 0) > 0;
@@ -1190,7 +1002,6 @@ export async function createRegularizationRequest(data: {
   reason: string;
   tenantId?: string | undefined;
 }): Promise<AttendanceRegularization> {
-  await ensureAttendanceTables();
   const query = `
     INSERT INTO attendance_regularizations (
       tenant_id, user_id, attendance_record_id, date, request_type,
@@ -1217,7 +1028,6 @@ export async function getUserRegularizations(
   userId: string,
   tenantId = DEFAULT_TENANT_ID
 ): Promise<AttendanceRegularization[]> {
-  await ensureAttendanceTables();
   const query = `
     SELECT reg.*, COALESCE(rev.full_name, 'Administrator') as reviewed_by_name
     FROM attendance_regularizations reg
@@ -1233,7 +1043,6 @@ export async function getAllRegularizations(
   statusFilter?: RegularizationStatus | 'ALL',
   tenantId = DEFAULT_TENANT_ID
 ): Promise<AttendanceRegularization[]> {
-  await ensureAttendanceTables();
   const whereClauses: string[] = ['reg.tenant_id = $1'];
   const values: any[] = [tenantId];
 
@@ -1266,7 +1075,6 @@ export async function updateRegularizationStatus(
   reviewerId: string,
   rejectionReason?: string
 ): Promise<AttendanceRegularization | null> {
-  await ensureAttendanceTables();
   const query = `
     UPDATE attendance_regularizations SET
       status = $2,

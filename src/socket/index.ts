@@ -19,8 +19,10 @@ let ioInstance: Server | null = null;
 export function initSocket(httpServer: HttpServer): Server {
   if (ioInstance) return ioInstance;
 
-  const allowedOrigins =
-    env.CORS_ORIGIN_LIST.length > 0 ? env.CORS_ORIGIN_LIST : '*';
+  // Same rule as the HTTP CORS policy in http/app.ts: allowlist or nothing.
+  // Never '*' — combined with credentials it would let any site use a user's session.
+  const allowedOrigins: string[] | false =
+    env.CORS_ORIGIN_LIST.length > 0 ? env.CORS_ORIGIN_LIST : false;
 
   const io = new Server(httpServer, {
     cors: {

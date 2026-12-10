@@ -202,41 +202,6 @@ export function formatDoctorInfo(row: any, hospitals: DoctorHospitalInfo[] = [])
   };
 }
 
-let columnsEnsured = false;
-async function ensureDoctorColumns(client: any): Promise<void> {
-  if (columnsEnsured) return;
-  try {
-    await client.query(`
-      CREATE TABLE IF NOT EXISTS hospital_doctor_settings (
-        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-        hospital_id UUID NOT NULL REFERENCES hospitals(id) ON DELETE CASCADE,
-        prefix VARCHAR(3) NOT NULL DEFAULT 'DOC',
-        next_sequence INTEGER NOT NULL DEFAULT 1,
-        numeric_length INTEGER NOT NULL DEFAULT 6,
-        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-        CONSTRAINT uq_hospital_doctor_settings_hospital UNIQUE (hospital_id)
-      );
-
-      ALTER TABLE doctors 
-        ADD COLUMN IF NOT EXISTS address_line_1 VARCHAR(255),
-        ADD COLUMN IF NOT EXISTS address_line_2 VARCHAR(255),
-        ADD COLUMN IF NOT EXISTS city VARCHAR(100),
-        ADD COLUMN IF NOT EXISTS state VARCHAR(100),
-        ADD COLUMN IF NOT EXISTS pincode VARCHAR(20),
-        ADD COLUMN IF NOT EXISTS profile_image_url TEXT,
-        ADD COLUMN IF NOT EXISTS podcast_url TEXT,
-        ADD COLUMN IF NOT EXISTS gender VARCHAR(20),
-        ADD COLUMN IF NOT EXISTS doctor_code VARCHAR(50);
-
-      CREATE UNIQUE INDEX IF NOT EXISTS idx_doctors_doctor_code ON doctors(doctor_code);
-    `);
-    columnsEnsured = true;
-  } catch (err) {
-    console.error('Failed to ensure doctor address columns and settings:', err);
-  }
-}
-
 export class DoctorsService {
   private async fetchHospitalsForDoctors(client: any, doctorIds: string[]): Promise<Map<string, DoctorHospitalInfo[]>> {
     const resultMap = new Map<string, DoctorHospitalInfo[]>();
@@ -295,7 +260,6 @@ export class DoctorsService {
   async getAllDoctors(filters?: { speciality?: string; search?: string; clinic?: string; status?: string }): Promise<FormattedDoctorInfo[]> {
     const client = await pool.connect();
     try {
-      await ensureDoctorColumns(client);
       let query = `
         SELECT 
           d.id,
@@ -398,7 +362,6 @@ export class DoctorsService {
   async getDoctorById(id: string): Promise<FormattedDoctorInfo | null> {
     const client = await pool.connect();
     try {
-      await ensureDoctorColumns(client);
       const { rows } = await client.query(`
         SELECT 
           d.id,
@@ -478,7 +441,6 @@ export class DoctorsService {
   async getDoctorSettings(requestedHospitalId?: string): Promise<HospitalDoctorSettingsResponse> {
     const client = await pool.connect();
     try {
-      await ensureDoctorColumns(client);
 
       const hospitalsRes = await client.query(`
         SELECT id, name FROM hospitals ORDER BY created_at ASC
@@ -564,7 +526,6 @@ export class DoctorsService {
 
     const client = await pool.connect();
     try {
-      await ensureDoctorColumns(client);
 
       const countRes = await client.query(`
         SELECT COUNT(*)::int AS count
@@ -595,7 +556,6 @@ export class DoctorsService {
   async createDoctor(data: CreateDoctorInput) {
     const client = await pool.connect();
     try {
-      await ensureDoctorColumns(client);
       await client.query('BEGIN');
 
       let targetHospitalId = data.hospital_id;
@@ -734,7 +694,6 @@ export class DoctorsService {
   async updateDoctor(data: UpdateDoctorInput) {
     const client = await pool.connect();
     try {
-      await ensureDoctorColumns(client);
       const clinicAddress =
         data.clinic_address !== undefined
           ? data.clinic_address

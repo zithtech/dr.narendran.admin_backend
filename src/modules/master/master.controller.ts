@@ -4,7 +4,7 @@ import type { Request, Response } from 'express';
 import { z } from 'zod';
 import { pool } from '@/db/pool.js';
 import { extractRequestOrigin } from '@/utils/portalUrl.js';
-import { masterService } from './master.service.js';
+import { masterService, seedDefaultMasterAdmins } from './master.service.js';
 import { env } from '@/config/env.js';
 
 const loginSchema = z.object({
@@ -23,70 +23,6 @@ const updateTenantSchema = z.object({
   status: z.enum(['ACTIVE', 'INACTIVE']).optional(),
 });
 
-let masterTablesEnsured = false;
-
-async function ensureMasterTables(client: any): Promise<void> {
-  if (masterTablesEnsured) return;
-  try {
-    await client.query(`
-      CREATE TABLE IF NOT EXISTS tenants (
-        id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
-        tenant_code varchar(50) NOT NULL UNIQUE,
-        tenant_name varchar(255) NOT NULL,
-        database_name varchar(255) NOT NULL UNIQUE,
-        status varchar(50) NOT NULL DEFAULT 'ACTIVE',
-        created_at timestamp with time zone NOT NULL DEFAULT current_timestamp,
-        updated_at timestamp with time zone NOT NULL DEFAULT current_timestamp
-      );
-
-      CREATE TABLE IF NOT EXISTS tenant_admin_master_login (
-        id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
-        tenant_id uuid REFERENCES tenants(id) ON DELETE CASCADE,
-        name varchar(255) DEFAULT 'Admin',
-        username varchar(255) NOT NULL UNIQUE,
-        password_hash text NOT NULL,
-        phone varchar(50),
-        role varchar(50) NOT NULL DEFAULT 'SUPER_ADMIN',
-        status varchar(50) NOT NULL DEFAULT 'ACTIVE',
-        created_at timestamp with time zone NOT NULL DEFAULT current_timestamp,
-        updated_at timestamp with time zone NOT NULL DEFAULT current_timestamp
-      );
-
-      ALTER TABLE tenant_admin_master_login ADD COLUMN IF NOT EXISTS name varchar(255) DEFAULT 'Admin';
-
-      CREATE TABLE IF NOT EXISTS master_admin_users (
-        id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
-        name varchar(255) NOT NULL,
-        email varchar(255) NOT NULL UNIQUE,
-        password_hash text NOT NULL,
-        role varchar(50) NOT NULL DEFAULT 'Super Admin',
-        status varchar(50) NOT NULL DEFAULT 'ACTIVE',
-        reset_token varchar(255),
-        reset_token_expires_at timestamp with time zone,
-        created_at timestamp with time zone NOT NULL DEFAULT current_timestamp,
-        updated_at timestamp with time zone NOT NULL DEFAULT current_timestamp
-      );
-    `);
-
-    // Check if master_admin_users has any users; if not, seed default admin
-    const countRes = await client.query('SELECT COUNT(*) as count FROM master_admin_users');
-    if (parseInt(countRes.rows[0]?.count || '0', 10) === 0) {
-      const { hash } = await import('argon2');
-      const pwdHash = await hash('admin');
-      await client.query(`
-        INSERT INTO master_admin_users (name, email, password_hash, role, status)
-        VALUES 
-          ('Master Admin', 'master@drnarendran.com', $1, 'Super Admin', 'ACTIVE'),
-          ('Admin', 'admin', $1, 'Super Admin', 'ACTIVE')
-        ON CONFLICT DO NOTHING
-      `, [pwdHash]);
-    }
-    masterTablesEnsured = true;
-  } catch (err) {
-    console.error('Error auto-creating master tables:', err);
-  }
-}
-
 export const MasterController = {
   async login(req: Request, res: Response) {
     try {
@@ -94,7 +30,7 @@ export const MasterController = {
 
       const client = await pool.connect();
       try {
-        await ensureMasterTables(client);
+        await seedDefaultMasterAdmins(client);
 
         let { rows } = await client.query(
           `SELECT id, name, email, role, status, password_hash
@@ -227,7 +163,7 @@ export const MasterController = {
   async listTenants(req: Request, res: Response) {
     const client = await pool.connect();
     try {
-      await ensureMasterTables(client);
+      await seedDefaultMasterAdmins(client);
       const { rows } = await client.query(
         'SELECT id, tenant_code, tenant_name, database_name, status, created_at FROM tenants ORDER BY created_at DESC',
       );
@@ -243,7 +179,7 @@ export const MasterController = {
     const { id } = req.params;
     const client = await pool.connect();
     try {
-      await ensureMasterTables(client);
+      await seedDefaultMasterAdmins(client);
       const { rows } = await client.query(
         'SELECT id, tenant_code, tenant_name, database_name, status, created_at FROM tenants WHERE id = $1',
         [id],

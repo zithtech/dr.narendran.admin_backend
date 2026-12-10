@@ -420,28 +420,9 @@ export class TenantAuthService {
     }
   }
 
-  async initResetTokensTable(client: any): Promise<void> {
-    await client.query(`
-      CREATE TABLE IF NOT EXISTS password_reset_tokens (
-        id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
-        email varchar(255) NOT NULL,
-        token varchar(255) NOT NULL UNIQUE,
-        user_id uuid,
-        account_table varchar(50),
-        expires_at timestamp with time zone NOT NULL,
-        used boolean NOT NULL DEFAULT false,
-        created_at timestamp with time zone NOT NULL DEFAULT NOW()
-      );
-      CREATE INDEX IF NOT EXISTS idx_password_reset_tokens_token ON password_reset_tokens(token);
-      CREATE INDEX IF NOT EXISTS idx_password_reset_tokens_email ON password_reset_tokens(lower(email));
-    `);
-  }
-
   async requestPasswordReset(identifier: string, origin?: string): Promise<{ message: string }> {
     const client = await pool.connect();
     try {
-      await this.initResetTokensTable(client);
-
       const cleanIdentifier = (identifier || '').trim().toLowerCase();
       if (!cleanIdentifier) {
         return { message: 'If an account exists with this email, you will receive a password reset link.' };
@@ -637,8 +618,6 @@ export class TenantAuthService {
 
     const client = await pool.connect();
     try {
-      await this.initResetTokensTable(client);
-
       const { rows } = await client.query(
         `SELECT id, email, user_id, account_table, expires_at, used
          FROM password_reset_tokens
@@ -681,8 +660,6 @@ export class TenantAuthService {
 
     const client = await pool.connect();
     try {
-      await this.initResetTokensTable(client);
-
       const { rows } = await client.query(
         `SELECT id, email, user_id, account_table, expires_at, used
          FROM password_reset_tokens

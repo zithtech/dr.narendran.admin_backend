@@ -132,68 +132,6 @@ async function sendPortalInvitationEmail(params: {
   }
 }
 
-/**
- * Copies client-portal accounts created before the switch away from `admin_users`
- * (rows that carry a `portal_token`) into `client_portals`, keeping their id,
- * password hash, status and portal token. Existing credentials, invitation links and
- * already-issued portal sessions (whose JWT carries the id) therefore keep working.
- * Administrator / system roles are never copied. Idempotent: rows already present
- * (same id, username or token) are skipped.
- */
-export const LEGACY_CLIENT_PORTAL_COPY_SQL = `
-  INSERT INTO client_portals (id, username, password_hash, role, status, portal_token, created_at, updated_at)
-  SELECT CASE
-           WHEN au.id::text ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
-             THEN au.id::text::uuid
-           ELSE gen_random_uuid()
-         END,
-         au.username,
-         COALESCE(au.password_hash, ''),
-         COALESCE(NULLIF(TRIM(au.role), ''), 'Client'),
-         COALESCE(NULLIF(UPPER(TRIM(au.status::text)), ''), 'ACTIVE'),
-         au.portal_token,
-         now(),
-         now()
-  FROM admin_users au
-  LEFT JOIN rbac_roles r ON LOWER(r.name) = LOWER(au.role)
-  WHERE au.portal_token IS NOT NULL
-    AND au.username IS NOT NULL
-    AND UPPER(COALESCE(au.role, '')) NOT IN ('SUPER_ADMIN', 'SUPER ADMIN', 'SYSTEM ADMINISTRATOR')
-    AND COALESCE(r.is_system_role, false) = false
-  ON CONFLICT DO NOTHING
-`;
-
-let clientPortalsReady: Promise<void> | null = null;
-
-async function ensureClientPortalsTable(): Promise<void> {
-  if (!clientPortalsReady) {
-    clientPortalsReady = (async () => {
-      await pool.query(`
-        CREATE TABLE IF NOT EXISTS client_portals (
-          id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-          username TEXT NOT NULL UNIQUE,
-          password_hash TEXT NOT NULL DEFAULT '',
-          role TEXT NOT NULL,
-          status TEXT NOT NULL DEFAULT 'ACTIVE',
-          portal_token TEXT UNIQUE,
-          created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
-          updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
-        )
-      `);
-      try {
-        await pool.query(LEGACY_CLIENT_PORTAL_COPY_SQL);
-      } catch (err) {
-        // admin_users / portal_token may not exist on fresh installs: nothing to carry over.
-        console.warn('[client_portals] legacy account copy skipped:', (err as Error).message);
-      }
-    })().catch((err) => {
-      clientPortalsReady = null; // retry on the next call
-      throw err;
-    });
-  }
-  return clientPortalsReady;
-}
-
 async function updateLegacyAccount(
   client: { query: (sql: string, params?: unknown[]) => Promise<{ rows: any[] }> },
   id: string,
@@ -250,7 +188,6 @@ async function retireLegacySourceAccount(
 
 export const clientPortalsService = {
   async getAll(urlContext?: PortalUrlContext) {
-    await ensureClientPortalsTable();
     const client = await pool.connect();
     try {
       const { rows } = await client.query(`
@@ -341,7 +278,6 @@ export const clientPortalsService = {
   },
 
   async update(id: string, data: ClientPortalInput, urlContext?: PortalUrlContext) {
-    await ensureClientPortalsTable();
     const client = await pool.connect();
     try {
       const cleanUsername = data.username.trim().toLowerCase();
@@ -395,16 +331,14 @@ export const clientPortalsService = {
   },
 
   async delete(id: string) {
-    await ensureClientPortalsTable();
     const client = await pool.connect();
     try {
       const labRes = await client.query(`DELETE FROM lab_portal_users WHERE id = $1 RETURNING id`, [id]);
       if ((labRes.rowCount ?? 0) > 0) return true;
 
       // Legacy account: delete the copy AND retire its admin_users source in one
-      // transaction. Otherwise LEGACY_CLIENT_PORTAL_COPY_SQL (which copies every
-      // admin_users row that still has a portal_token) would bring it back, with its
-      // old status, password and invitation link, on the next startup / first use.
+      // transaction, so the admin_users row (which still has a portal_token) can never
+      // be copied back by the legacy copy in migration 1803500000000.
       await client.query('BEGIN');
       try {
         const res = await client.query(
@@ -450,7 +384,6 @@ export const clientPortalsService = {
     }
 
     // Legacy (not lab-linked) client-portal account: re-send its own invitation link.
-    await ensureClientPortalsTable();
     const { rows: legacyRows } = await pool.query(
       `UPDATE client_portals
        SET portal_token = COALESCE(portal_token, $2), updated_at = now()
@@ -479,7 +412,6 @@ export const clientPortalsService = {
   },
 
   async verifyPortalToken(token: string) {
-    await ensureClientPortalsTable();
     const client = await pool.connect();
     try {
       const { rows } = await client.query(
@@ -514,7 +446,6 @@ export const clientPortalsService = {
   },
 
   async clientLogin(params: { username?: string | undefined; passwordPlain: string; portalToken?: string | undefined }) {
-    await ensureClientPortalsTable();
     const { username, passwordPlain, portalToken } = params;
     const client = await pool.connect();
     try {

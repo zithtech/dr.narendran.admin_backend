@@ -237,39 +237,6 @@ async function signS3DocumentUrl(rawUrl?: string | null): Promise<string | undef
 
 const signPrescriptionImageUrl = signS3DocumentUrl;
 
-let prescriptionColumnsEnsured = false;
-async function ensurePrescriptionColumns(client: PoolClient): Promise<boolean> {
-  if (prescriptionColumnsEnsured) return true;
-  try {
-    await client.query(`
-      ALTER TABLE prescriptions
-      ADD COLUMN IF NOT EXISTS prescription_number VARCHAR(64);
-
-      CREATE INDEX IF NOT EXISTS idx_prescriptions_prescription_number ON prescriptions (prescription_number);
-    `);
-    prescriptionColumnsEnsured = true;
-    return true;
-  } catch (err) {
-    logger.warn({ err }, 'Failed to auto-ensure prescription_number column on prescriptions table');
-    return false;
-  }
-}
-
-async function hasPrescriptionNumberColumn(client: PoolClient): Promise<boolean> {
-  const ensured = await ensurePrescriptionColumns(client);
-  if (ensured) return true;
-  try {
-    const res = await client.query(`
-      SELECT 1 FROM information_schema.columns 
-      WHERE table_name = 'prescriptions' AND column_name = 'prescription_number'
-      LIMIT 1
-    `);
-    return res.rows.length > 0;
-  } catch {
-    return false;
-  }
-}
-
 export class PrescriptionsService {
   private extractTwoLetterCode(name?: string | null, fallback: string = 'AN'): string {
     if (!name) return fallback;
@@ -310,11 +277,6 @@ export class PrescriptionsService {
     const prefix = `${hosp}-${branch}-`;
 
     try {
-      const hasRxCol = await hasPrescriptionNumberColumn(client);
-      if (!hasRxCol) {
-        return `${prefix}001`;
-      }
-
       const { rows } = await client.query(
         `SELECT prescription_number 
          FROM prescriptions 
@@ -356,9 +318,6 @@ export class PrescriptionsService {
   }): Promise<FormattedPrescription[]> {
     const client = await pool.connect();
     try {
-      const hasRxCol = await hasPrescriptionNumberColumn(client);
-      const rxColSelect = hasRxCol ? 'p.prescription_number' : 'NULL::varchar as prescription_number';
-
       const explicitPatientIds = Array.isArray(filters?.patient_ids)
         ? Array.from(new Set(filters.patient_ids.map((v) => String(v || '').trim()).filter(Boolean)))
         : [];
@@ -423,9 +382,8 @@ export class PrescriptionsService {
 
       if (filters?.search && filters.search.trim().length > 0) {
         const term = `%${filters.search.trim()}%`;
-        const rxColFilter = hasRxCol ? ` OR p.prescription_number ILIKE $${paramIdx}` : '';
         whereClauses.push(
-          `(COALESCE(pat.name, appt.patient_name, '') ILIKE $${paramIdx} OR COALESCE(pat.patient_id, pat_appt.patient_id, '') ILIKE $${paramIdx} OR COALESCE(pat.phone, appt.patient_phone, '') ILIKE $${paramIdx} OR d.name ILIKE $${paramIdx} OR p.additional_notes ILIKE $${paramIdx} OR p.id::text ILIKE $${paramIdx}${rxColFilter})`
+          `(COALESCE(pat.name, appt.patient_name, '') ILIKE $${paramIdx} OR COALESCE(pat.patient_id, pat_appt.patient_id, '') ILIKE $${paramIdx} OR COALESCE(pat.phone, appt.patient_phone, '') ILIKE $${paramIdx} OR d.name ILIKE $${paramIdx} OR p.additional_notes ILIKE $${paramIdx} OR p.id::text ILIKE $${paramIdx} OR p.prescription_number ILIKE $${paramIdx})`
         );
         params.push(term);
         paramIdx++;
@@ -439,7 +397,7 @@ export class PrescriptionsService {
       const query = `
         SELECT 
           p.id,
-          ${rxColSelect},
+          p.prescription_number,
           p.patient_id,
           p.appointment_id,
           p.prescription_date,
@@ -677,16 +635,12 @@ export class PrescriptionsService {
   async getPrescriptionById(id: string): Promise<FormattedPrescription | null> {
     const client = await pool.connect();
     try {
-      const hasRxCol = await hasPrescriptionNumberColumn(client);
-      const rxColSelect = hasRxCol ? 'p.prescription_number' : 'NULL::varchar as prescription_number';
-      const whereCondition = hasRxCol
-        ? '(p.id::text = $1 OR p.prescription_number = $1)'
-        : 'p.id::text = $1';
+      const whereCondition = '(p.id::text = $1 OR p.prescription_number = $1)';
 
       const { rows } = await client.query(`
         SELECT 
           p.id,
-          ${rxColSelect},
+          p.prescription_number,
           p.patient_id,
           p.appointment_id,
           p.prescription_date,
@@ -1196,48 +1150,25 @@ export class PrescriptionsService {
       }
 
       // 6. Insert prescription header
-      const hasRxCol = await hasPrescriptionNumberColumn(client);
-      let prescRes;
-      if (hasRxCol) {
-        prescRes = await client.query(
-          `INSERT INTO prescriptions
-              (patient_id, doctor_id, appointment_id, prescription_date, status, additional_notes, prescription_type, image_url, prescription_url, follow_up_days, follow_up_date, follow_up_status, prescription_number)
-            VALUES ($1, $2, $3, CURRENT_DATE, 'active', $4, $5, $6, $7, $8, $9, $10, $11)
-            RETURNING id, prescription_url, prescription_number`,
-          [
-            resolvedPatientId,
-            resolvedDoctorId,
-            input.appointmentId || null,
-            input.diagnosis ?? input.generalInstructions ?? null,
-            input.prescriptionType ?? 'system',
-            input.imageUrl ?? null,
-            finalPrescriptionUrl,
-            followUpDaysNum,
-            calculatedFollowUpDate,
-            calculatedFollowUpDate ? 'pending' : null,
-            prescriptionNumber,
-          ],
-        );
-      } else {
-        prescRes = await client.query(
-          `INSERT INTO prescriptions
-              (patient_id, doctor_id, appointment_id, prescription_date, status, additional_notes, prescription_type, image_url, prescription_url, follow_up_days, follow_up_date, follow_up_status)
-            VALUES ($1, $2, $3, CURRENT_DATE, 'active', $4, $5, $6, $7, $8, $9, $10)
-            RETURNING id, prescription_url`,
-          [
-            resolvedPatientId,
-            resolvedDoctorId,
-            input.appointmentId || null,
-            input.diagnosis ?? input.generalInstructions ?? null,
-            input.prescriptionType ?? 'system',
-            input.imageUrl ?? null,
-            finalPrescriptionUrl,
-            followUpDaysNum,
-            calculatedFollowUpDate,
-            calculatedFollowUpDate ? 'pending' : null,
-          ],
-        );
-      }
+      const prescRes = await client.query(
+        `INSERT INTO prescriptions
+            (patient_id, doctor_id, appointment_id, prescription_date, status, additional_notes, prescription_type, image_url, prescription_url, follow_up_days, follow_up_date, follow_up_status, prescription_number)
+          VALUES ($1, $2, $3, CURRENT_DATE, 'active', $4, $5, $6, $7, $8, $9, $10, $11)
+          RETURNING id, prescription_url, prescription_number`,
+        [
+          resolvedPatientId,
+          resolvedDoctorId,
+          input.appointmentId || null,
+          input.diagnosis ?? input.generalInstructions ?? null,
+          input.prescriptionType ?? 'system',
+          input.imageUrl ?? null,
+          finalPrescriptionUrl,
+          followUpDaysNum,
+          calculatedFollowUpDate,
+          calculatedFollowUpDate ? 'pending' : null,
+          prescriptionNumber,
+        ],
+      );
       const prescriptionId: string = prescRes.rows[0].id;
 
       // 7. Insert medicines

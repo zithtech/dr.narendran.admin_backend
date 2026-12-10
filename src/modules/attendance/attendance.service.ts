@@ -15,13 +15,50 @@ import type {
 } from './attendance.types.js';
 import * as repository from './attendance.repository.js';
 import { BadRequestError, NotFoundError } from '@/http/errors.js';
+import { logger } from '@/lib/logger.js';
+import { addDays as addCalendarDays, resolveShiftForUser, shiftTiming } from '@/modules/shifts/shifts.resolver.js';
+import type { ResolvedShift, ShiftResolutionStatus } from '@/modules/shifts/shifts.types.js';
+
+/**
+ * Attendance days follow Indian Standard Time, like the rest of the app
+ * (appointments, reminders). Using the server's own clock made the day boundary
+ * depend on where the server runs: on a UTC server, check-ins between 00:00 and
+ * 05:30 IST landed on the previous day's record.
+ */
+export const ATTENDANCE_TIME_ZONE = 'Asia/Kolkata';
+
+/** YYYY-MM-DD of the given instant in the attendance time zone. */
+export function getAttendanceDateStr(at: Date = new Date()): string {
+  return at.toLocaleDateString('en-CA', { timeZone: ATTENDANCE_TIME_ZONE });
+}
 
 function getTodayDateStr(): string {
-  const now = new Date();
-  const year = now.getFullYear();
-  const month = String(now.getMonth() + 1).padStart(2, '0');
-  const day = String(now.getDate()).padStart(2, '0');
-  return `${year}-${month}-${day}`;
+  return getAttendanceDateStr();
+}
+
+/** Offset (ms) of the attendance time zone from UTC at the given instant. */
+function zoneOffsetMs(utcMs: number): number {
+  const parts = new Intl.DateTimeFormat('en-US', {
+    timeZone: ATTENDANCE_TIME_ZONE,
+    hourCycle: 'h23',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+  }).formatToParts(new Date(utcMs));
+  const get = (type: string) => Number(parts.find((p) => p.type === type)?.value ?? 0);
+  const asUtc = Date.UTC(get('year'), get('month') - 1, get('day'), get('hour'), get('minute'), get('second'));
+  return asUtc - Math.floor(utcMs / 1000) * 1000;
+}
+
+/** UTC instant (ms) of a wall-clock date and time in the attendance time zone. */
+export function attendanceWallClockToUtcMs(dateStr: string, timeStr: string, addDays = 0): number {
+  const [y = 0, m = 1, d = 1] = dateStr.split('-').map(Number);
+  const [hh = 0, mi = 0, ss = 0] = timeStr.split(':').map((v) => Math.floor(Number(v)));
+  const guess = Date.UTC(y, m - 1, d + addDays, hh, mi, ss);
+  return guess - zoneOffsetMs(guess);
 }
 
 export function calculatePunchDurations(
@@ -102,6 +139,294 @@ export function calculatePunchDurations(
   };
 }
 
+// ----------------------------------------------------
+// Automatic check-out of sessions left open on a past day
+// ----------------------------------------------------
+
+export const AUTO_CHECKOUT_REMARK =
+  'Automatically checked out at the end of the working day (no check-out was recorded).';
+
+/**
+ * A night shift ends the next morning; its user still has this long after the
+ * shift end to check out themselves before the system closes the session (at
+ * the shift end time).
+ */
+export const OVERNIGHT_CHECKOUT_WINDOW_MS = 4 * 60 * 60 * 1000;
+
+export interface AutoCheckoutPlan {
+  checkOutAt: string;
+  workingMinutes: number;
+  breakMinutes: number;
+  overtimeMinutes: number;
+}
+
+/**
+ * Works out how a session left open on `record.date` is closed:
+ * - at the end of that day's shift, when the shift ends after the last punch
+ *   (a shift whose end is not after its start runs past midnight and ends the next day);
+ * - otherwise at 23:59:59 of that day (attendance time zone);
+ * - never before the last punch.
+ * Hours are counted from that day's punches only, so nothing carries into the
+ * next day. Returns null while the working day is not over yet (e.g. a night
+ * shift still running), so the session stays open.
+ */
+export function planAutoCheckout(
+  record: Pick<
+    repository.StaleOpenAttendanceRecord,
+    'date' | 'check_in_time' | 'total_break_minutes' | 'shift_start' | 'shift_end' | 'shift_break_minutes'
+  >,
+  punches: AttendancePunch[],
+  nowMs = Date.now()
+): AutoCheckoutPlan | null {
+  const checkInMs = new Date(record.check_in_time).getTime();
+  if (Number.isNaN(checkInMs)) return null;
+
+  const lastPunchMs = punches.reduce((max, p) => {
+    const ts = new Date(p.punched_at).getTime();
+    return Number.isNaN(ts) ? max : Math.max(max, ts);
+  }, checkInMs);
+
+  const endOfDayMs = attendanceWallClockToUtcMs(record.date, '23:59:59');
+  let shiftEndMs: number | null = null;
+  let shiftCrossesMidnight = false;
+  let expectedShiftMinutes: number | null = null;
+  if (record.shift_start && record.shift_end) {
+    const [sh = 0, sm = 0] = record.shift_start.split(':').map(Number);
+    const [eh = 0, em = 0] = record.shift_end.split(':').map(Number);
+    const startMin = sh * 60 + sm;
+    const endMin = eh * 60 + em;
+    const crossesMidnight = endMin <= startMin;
+    shiftCrossesMidnight = crossesMidnight;
+    shiftEndMs = attendanceWallClockToUtcMs(record.date, record.shift_end, crossesMidnight ? 1 : 0);
+    expectedShiftMinutes = Math.max(
+      0,
+      (crossesMidnight ? endMin + 24 * 60 - startMin : endMin - startMin) - (record.shift_break_minutes ?? 0)
+    );
+  }
+
+  let closeMs: number;
+  if (shiftEndMs !== null && shiftEndMs > lastPunchMs) closeMs = shiftEndMs;
+  else if (endOfDayMs > lastPunchMs) closeMs = endOfDayMs;
+  else closeMs = lastPunchMs;
+
+  if (closeMs > nowMs) return null;
+  // Night shift: leave the user their check-out window after the shift ends.
+  if (shiftCrossesMidnight && closeMs === shiftEndMs && nowMs < closeMs + OVERNIGHT_CHECKOUT_WINDOW_MS) return null;
+
+  const checkOutAt = new Date(closeMs).toISOString();
+  let workingMinutes: number;
+  let breakMinutes: number;
+  if (punches.length > 0) {
+    // The synthetic OUT also ends a break that was still running.
+    const durations = calculatePunchDurations(
+      [...punches, { punch_type: 'OUT', punched_at: checkOutAt } as AttendancePunch],
+      closeMs
+    );
+    workingMinutes = durations.liveWorkingMinutes;
+    breakMinutes = Math.max(record.total_break_minutes || 0, durations.completedBreakMinutes);
+  } else {
+    breakMinutes = record.total_break_minutes || 0;
+    const totalMinutes = Math.max(0, Math.floor((closeMs - checkInMs) / 60000));
+    workingMinutes = Math.max(0, totalMinutes - breakMinutes);
+  }
+
+  const overtimeMinutes =
+    expectedShiftMinutes !== null && workingMinutes > expectedShiftMinutes
+      ? workingMinutes - expectedShiftMinutes
+      : 0;
+
+  return { checkOutAt, workingMinutes, breakMinutes, overtimeMinutes };
+}
+
+/**
+ * Closes every session that is still open from a day before today. Safe to run
+ * from several places at once: each record is closed in one guarded transaction.
+ * Returns how many records were closed.
+ */
+export async function closeStaleOpenSessions(
+  options: { userId?: string; nowMs?: number } = {}
+): Promise<number> {
+  const nowMs = options.nowMs ?? Date.now();
+  const today = getAttendanceDateStr(new Date(nowMs));
+  const stale = await repository.findStaleOpenRecords(today, options.userId);
+  let closed = 0;
+  for (const rec of stale) {
+    const punches = await repository.getPunchesForRecord(rec.id);
+    const plan = planAutoCheckout(rec, punches, nowMs);
+    if (!plan) continue;
+    const updated = await repository.autoCloseAttendanceRecord({
+      recordId: rec.id,
+      tenantId: rec.tenant_id,
+      remark: AUTO_CHECKOUT_REMARK,
+      ...plan,
+    });
+    if (updated) closed++;
+  }
+  if (closed > 0) {
+    logger.info({ closed, userId: options.userId }, '[Attendance] Auto checked-out sessions left open on a past day');
+  }
+  return closed;
+}
+
+const GLOBAL_SWEEP_MIN_INTERVAL_MS = 60_000;
+let lastGlobalSweepMs = 0;
+let globalSweep: Promise<number> | null = null;
+
+/**
+ * Runs before attendance is read or punched so no past-day session is ever
+ * shown or counted as still running. A user-scoped call always runs; the
+ * all-users call (admin views) runs at most once a minute and shares an
+ * in-flight sweep. A failure is logged and never blocks the request.
+ */
+async function ensureStaleSessionsClosed(userId?: string): Promise<void> {
+  try {
+    if (userId) {
+      await closeStaleOpenSessions({ userId });
+      return;
+    }
+    if (globalSweep) {
+      await globalSweep;
+      return;
+    }
+    if (Date.now() - lastGlobalSweepMs < GLOBAL_SWEEP_MIN_INTERVAL_MS) return;
+    lastGlobalSweepMs = Date.now();
+    globalSweep = closeStaleOpenSessions();
+    try {
+      await globalSweep;
+    } finally {
+      globalSweep = null;
+    }
+  } catch (err) {
+    logger.warn({ err, userId }, '[Attendance] Could not auto check-out stale sessions');
+  }
+}
+
+/** Periodic sweep so stale sessions are closed even when nobody opens attendance. */
+export class AttendanceAutoCheckoutWorker {
+  private timer: NodeJS.Timeout | null = null;
+  private startupTimer: NodeJS.Timeout | null = null;
+  private running = false;
+
+  public start(intervalMs: number = 15 * 60 * 1000): void {
+    if (this.timer) return;
+    this.startupTimer = setTimeout(() => void this.runOnce(), 15_000);
+    this.timer = setInterval(() => void this.runOnce(), intervalMs);
+  }
+
+  public stop(): void {
+    if (this.startupTimer) clearTimeout(this.startupTimer);
+    if (this.timer) clearInterval(this.timer);
+    this.startupTimer = null;
+    this.timer = null;
+  }
+
+  public async runOnce(): Promise<number> {
+    if (this.running) return 0;
+    this.running = true;
+    try {
+      return await closeStaleOpenSessions();
+    } catch (err) {
+      logger.warn({ err }, '[Attendance] Auto check-out sweep failed');
+      return 0;
+    } finally {
+      this.running = false;
+    }
+  }
+}
+
+export const attendanceAutoCheckoutWorker = new AttendanceAutoCheckoutWorker();
+
+// ----------------------------------------------------
+// Shift context (from the centralized Shift Management resolver)
+// ----------------------------------------------------
+
+/** The shift shown to the user: what they work today, or what their open record was worked under. */
+export interface ActiveShiftInfo {
+  id: string | null;
+  name: string;
+  code: string | null;
+  start_time: string;
+  end_time: string;
+  break_minutes: number;
+  grace_period_minutes: number;
+  crosses_midnight: boolean;
+  working_minutes: number;
+}
+
+function shiftInfoFromResolved(r: ResolvedShift): ActiveShiftInfo | null {
+  if (r.status !== 'ASSIGNED' || !r.shift) return null;
+  const t = shiftTiming(r.shift.start_time, r.shift.end_time, r.shift.break_minutes);
+  return {
+    id: r.shift.id,
+    name: r.shift.name,
+    code: r.shift.code,
+    start_time: r.shift.start_time,
+    end_time: r.shift.end_time,
+    break_minutes: r.shift.break_minutes ?? 0,
+    grace_period_minutes: r.shift.grace_period_minutes ?? 0,
+    crosses_midnight: t.crossesMidnight,
+    working_minutes: t.workingMinutes,
+  };
+}
+
+function shiftInfoFromRecord(record: AttendanceRecord): ActiveShiftInfo | null {
+  if (!record.shift_name || !record.shift_start_time || !record.shift_end_time) return null;
+  const t = shiftTiming(record.shift_start_time, record.shift_end_time, record.shift_break_minutes ?? 0);
+  return {
+    id: record.shift_id ?? null,
+    name: record.shift_name,
+    code: record.shift_code ?? null,
+    start_time: record.shift_start_time,
+    end_time: record.shift_end_time,
+    break_minutes: record.shift_break_minutes ?? 0,
+    grace_period_minutes: record.shift_grace_minutes ?? 0,
+    crosses_midnight: t.crossesMidnight,
+    working_minutes: t.workingMinutes,
+  };
+}
+
+interface DutyContext {
+  /** Attendance date the current punch / status belongs to. */
+  dutyDate: string;
+  record: AttendanceRecord | null;
+  resolved: ResolvedShift;
+}
+
+/**
+ * Which attendance day "now" belongs to. Normally today; but an overnight shift
+ * (e.g. 21:30-07:30) that started yesterday and has not ended yet still belongs
+ * to yesterday, so its check-out, breaks and status land on the same record.
+ */
+async function resolveDutyContext(userId: string, tenantId: string, nowMs = Date.now()): Promise<DutyContext> {
+  const today = getAttendanceDateStr(new Date(nowMs));
+  const yesterday = addCalendarDays(today, -1);
+  const [todayRecord, yesterdayRecord] = await Promise.all([
+    repository.findAttendanceRecord(userId, today, tenantId),
+    repository.findAttendanceRecord(userId, yesterday, tenantId),
+  ]);
+  const isOpen = (r: AttendanceRecord | null) => Boolean(r?.check_in_time && !r.check_out_time);
+
+  if (isOpen(todayRecord)) {
+    return { dutyDate: today, record: todayRecord, resolved: await resolveShiftForUser(userId, today, tenantId) };
+  }
+  // Sessions from earlier days are closed by the auto check-out before this
+  // runs, so an open record from yesterday is a night shift still in progress.
+  if (isOpen(yesterdayRecord)) {
+    return { dutyDate: yesterday, record: yesterdayRecord, resolved: await resolveShiftForUser(userId, yesterday, tenantId) };
+  }
+  if (!yesterdayRecord?.check_in_time && !todayRecord?.check_in_time) {
+    const prev = await resolveShiftForUser(userId, yesterday, tenantId);
+    if (
+      prev.status === 'ASSIGNED' &&
+      prev.shift?.crosses_midnight &&
+      nowMs < attendanceWallClockToUtcMs(yesterday, prev.shift.end_time, 1)
+    ) {
+      return { dutyDate: yesterday, record: null, resolved: prev };
+    }
+  }
+  return { dutyDate: today, record: todayRecord, resolved: await resolveShiftForUser(userId, today, tenantId) };
+}
+
 export async function getTodayStatus(
   userId: string,
   userType: UserType = 'STAFF',
@@ -110,7 +435,10 @@ export async function getTodayStatus(
   isCheckedIn: boolean;
   isOnBreak: boolean;
   record: AttendanceRecord | null;
-  activeShift: AttendanceShift | null;
+  activeShift: ActiveShiftInfo | null;
+  /** ASSIGNED, WEEK_OFF or UNASSIGNED, from Shift Management. */
+  shiftStatus: ShiftResolutionStatus;
+  dutyDate: string;
   user: {
     id: string;
     name: string;
@@ -123,14 +451,19 @@ export async function getTodayStatus(
   punches: AttendancePunch[];
   elapsedWorkingMinutes: number;
 }> {
-  const todayStr = getTodayDateStr();
-  const [record, userProfile] = await Promise.all([
-    repository.findAttendanceRecord(userId, todayStr, tenantId),
+  await ensureStaleSessionsClosed(userId);
+  const [{ dutyDate, record, resolved }, userProfile] = await Promise.all([
+    resolveDutyContext(userId, tenantId),
     repository.getUserProfile(userId),
   ]);
+  void userType;
 
-  const effectiveUserType = userProfile?.userType || userType;
-  const activeShift = await repository.getUserShiftForDate(userId, todayStr, effectiveUserType);
+  // A record keeps the shift it was worked under; otherwise show today's assignment.
+  const recordShift = record ? shiftInfoFromRecord(record) : null;
+  const activeShift = recordShift ?? shiftInfoFromResolved(resolved);
+  const shiftStatus: ShiftResolutionStatus = recordShift
+    ? 'ASSIGNED'
+    : ((record?.shift_status as ShiftResolutionStatus | null | undefined) ?? resolved.status);
 
   if (!record) {
     return {
@@ -138,6 +471,8 @@ export async function getTodayStatus(
       isOnBreak: false,
       record: null,
       activeShift,
+      shiftStatus,
+      dutyDate,
       user: userProfile,
       punches: [],
       elapsedWorkingMinutes: 0,
@@ -190,6 +525,8 @@ export async function getTodayStatus(
       total_break_minutes: effectiveBreakMinutes,
     },
     activeShift,
+    shiftStatus,
+    dutyDate,
     user: userProfile,
     punches,
     elapsedWorkingMinutes,
@@ -212,15 +549,20 @@ export async function punch(data: {
   message: string;
 }> {
   const { userId, userType, punchType, location, ip, device, hospitalId, tenantId = repository.DEFAULT_TENANT_ID } = data;
-  const todayStr = getTodayDateStr();
+  // Close a session forgotten on a previous day before today's punch, so the
+  // new day always starts fresh and no hours carry over.
+  await ensureStaleSessionsClosed(userId);
 
   // Resolve user profile to ensure accurate role categorization (ADMIN, DOCTOR, STAFF)
   const userProfile = await repository.getUserProfile(userId);
   const effectiveUserType: UserType = userProfile?.userType || userType || 'STAFF';
 
-  // 1. Get or create today's attendance record
-  let record = await repository.findAttendanceRecord(userId, todayStr, tenantId);
-  const activeShift = await repository.getUserShiftForDate(userId, todayStr, effectiveUserType);
+  // 1. The attendance day this punch belongs to, its record, and the shift
+  //    assigned for it in Shift Management (no default shift).
+  const duty = await resolveDutyContext(userId, tenantId);
+  const todayStr = duty.dutyDate;
+  let record = duty.record;
+  const resolved = duty.resolved;
 
   const now = new Date();
 
@@ -228,17 +570,22 @@ export async function punch(data: {
     if (record && record.check_in_time && !record.check_out_time) {
       throw new BadRequestError('You are already checked in for today.');
     }
+    // One working day per date: after clocking out, the same day cannot be
+    // started again. Without this, a second IN overwrote the day's check-in
+    // time while keeping the old check-out.
+    if (record && record.check_in_time && record.check_out_time) {
+      throw new BadRequestError('Your shift for today is already completed. You can clock in again tomorrow.');
+    }
 
-    // Determine initial status based on shift start and grace period
+    // Late when checking in after the assigned shift's start plus its grace
+    // period (attendance time zone). Unassigned / weekly-off days are never late.
+    const assignedShift = resolved.status === 'ASSIGNED' ? resolved.shift : null;
     let initialStatus: AttendanceStatus = 'PRESENT';
-    if (activeShift) {
-      const parts = (activeShift.start_time || '08:00:00').split(':');
-      const shiftHour = parseInt(parts[0] || '8', 10);
-      const shiftMinute = parseInt(parts[1] || '0', 10);
-      const shiftStartTime = new Date();
-      shiftStartTime.setHours(shiftHour, shiftMinute + (activeShift.grace_period_minutes || 15), 0, 0);
-
-      if (now > shiftStartTime) {
+    if (assignedShift) {
+      const lateAfterMs =
+        attendanceWallClockToUtcMs(todayStr, assignedShift.start_time) +
+        (assignedShift.grace_period_minutes ?? 0) * 60_000;
+      if (now.getTime() > lateAfterMs) {
         initialStatus = 'LATE';
       }
     }
@@ -249,7 +596,22 @@ export async function punch(data: {
       userId,
       user_type: effectiveUserType,
       date: todayStr,
-      shift_id: activeShift?.id || null,
+      shift_id: assignedShift?.id || null,
+      // Snapshot: history keeps these even if the shift is edited later.
+      shift_name: assignedShift?.name ?? null,
+      shift_code: assignedShift?.code ?? null,
+      shift_start_time: assignedShift?.start_time ?? null,
+      shift_end_time: assignedShift?.end_time ?? null,
+      shift_break_minutes: assignedShift ? assignedShift.break_minutes ?? 0 : null,
+      shift_grace_minutes: assignedShift ? assignedShift.grace_period_minutes ?? 0 : null,
+      shift_assignment_id: resolved.assignment?.id ?? null,
+      shift_status: resolved.status,
+      remarks:
+        resolved.status === 'WEEK_OFF'
+          ? 'Checked in on a weekly off day.'
+          : resolved.status === 'UNASSIGNED'
+            ? 'Checked in without an assigned shift.'
+            : null,
       check_in_time: now.toISOString(),
       status: initialStatus,
       check_in_method: data.method || 'WEB_PORTAL',
@@ -319,17 +681,15 @@ export async function punch(data: {
         ? record.status
         : 'PRESENT';
 
-    // Overtime calculation
+    // Overtime against the shift this record was worked under (its snapshot),
+    // excluding the shift's break. No shift, no overtime.
     let overtimeMinutes = 0;
-    if (activeShift) {
-      const startParts = (activeShift.start_time || '08:00:00').split(':');
-      const endParts = (activeShift.end_time || '16:00:00').split(':');
-      const startH = parseInt(startParts[0] || '8', 10);
-      const startM = parseInt(startParts[1] || '0', 10);
-      const endH = parseInt(endParts[0] || '16', 10);
-      const endM = parseInt(endParts[1] || '0', 10);
-
-      const expectedMinutes = (endH * 60 + endM) - (startH * 60 + startM);
+    if (record.shift_start_time && record.shift_end_time) {
+      const expectedMinutes = shiftTiming(
+        record.shift_start_time,
+        record.shift_end_time,
+        record.shift_break_minutes ?? 0
+      ).workingMinutes;
       if (workingMinutes > expectedMinutes) {
         overtimeMinutes = workingMinutes - expectedMinutes;
       }
@@ -455,6 +815,7 @@ export async function getMyHistory(
   const start = startDate || new Date(now.getFullYear(), now.getMonth(), 1).toISOString().split('T')[0] || getTodayDateStr();
   const end = endDate || new Date(now.getFullYear(), now.getMonth() + 1, 0).toISOString().split('T')[0] || getTodayDateStr();
 
+  await ensureStaleSessionsClosed(userId);
   const history = await repository.getUserAttendanceHistory(userId, start, end, tenantId);
 
   let presentDays = 0;
@@ -497,6 +858,7 @@ export async function getAdminDashboardSummary(
   tenantId = repository.DEFAULT_TENANT_ID
 ): Promise<AttendanceDashboardSummary> {
   const targetDate = date || getTodayDateStr();
+  await ensureStaleSessionsClosed();
   return repository.getAdminDashboardStats(targetDate, tenantId);
 }
 
@@ -504,6 +866,7 @@ export async function getAdminRecords(
   filters: AttendanceFilterParams,
   tenantId = repository.DEFAULT_TENANT_ID
 ): Promise<{ records: AttendanceRecord[]; total: number }> {
+  await ensureStaleSessionsClosed();
   return repository.getAdminAttendanceRecords(filters, tenantId);
 }
 

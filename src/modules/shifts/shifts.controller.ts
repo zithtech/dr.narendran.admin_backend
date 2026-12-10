@@ -1,0 +1,117 @@
+import type { Request, Response } from 'express';
+import type { ZodType } from 'zod';
+
+import { UnauthorizedError, ValidationError } from '@/http/errors.js';
+
+import {
+  assignmentInputSchema,
+  assignmentUpdateSchema,
+  cancelAssignmentSchema,
+  shiftInputSchema,
+} from './shifts.schema.js';
+import * as service from './shifts.service.js';
+
+function parse<T>(schema: ZodType<T>, body: unknown): T {
+  const result = schema.safeParse(body ?? {});
+  if (!result.success) {
+    const issues = result.error.issues.map((i) => ({ path: i.path.join('.'), message: i.message }));
+    throw new ValidationError(issues[0]?.message ?? 'Invalid request.', { details: { issues } });
+  }
+  return result.data;
+}
+
+const actor = (req: Request): string | null => req.user?.id ?? null;
+const q = (req: Request, key: string): string | undefined => {
+  const v = req.query[key];
+  return typeof v === 'string' && v.trim() !== '' ? v.trim() : undefined;
+};
+const idParam = (req: Request): string => String(req.params['id'] ?? '');
+
+// Shifts
+export async function listShifts(_req: Request, res: Response): Promise<void> {
+  res.json({ status: 'success', data: await service.listShifts() });
+}
+
+export async function getShift(req: Request, res: Response): Promise<void> {
+  res.json({ status: 'success', data: await service.getShift(idParam(req)) });
+}
+
+export async function createShift(req: Request, res: Response): Promise<void> {
+  const shift = await service.createShift(parse(shiftInputSchema, req.body), actor(req));
+  res.status(201).json({ status: 'success', data: shift });
+}
+
+export async function updateShift(req: Request, res: Response): Promise<void> {
+  const shift = await service.updateShift(idParam(req), parse(shiftInputSchema, req.body), actor(req));
+  res.json({ status: 'success', data: shift });
+}
+
+export async function setShiftStatus(req: Request, res: Response): Promise<void> {
+  const active = (req.body as { isActive?: unknown } | undefined)?.isActive;
+  if (typeof active !== 'boolean') throw new ValidationError('isActive must be true or false.');
+  res.json({ status: 'success', data: await service.setShiftStatus(idParam(req), active, actor(req)) });
+}
+
+export async function deleteShift(req: Request, res: Response): Promise<void> {
+  await service.deleteShift(idParam(req));
+  res.json({ status: 'success' });
+}
+
+// Reference data, people, calendar
+export async function getMeta(_req: Request, res: Response): Promise<void> {
+  res.json({ status: 'success', data: await service.getMeta() });
+}
+
+const peopleFilters = (req: Request): service.PeopleFilters => ({
+  role: q(req, 'role'),
+  department: q(req, 'department'),
+  branchId: q(req, 'branchId'),
+  userId: q(req, 'userId'),
+  search: q(req, 'search'),
+});
+
+export async function listPeople(req: Request, res: Response): Promise<void> {
+  res.json({ status: 'success', data: await service.listPeople(q(req, 'date'), peopleFilters(req)) });
+}
+
+export async function getCalendar(req: Request, res: Response): Promise<void> {
+  const from = q(req, 'from') ?? '';
+  const to = q(req, 'to') ?? '';
+  res.json({ status: 'success', data: await service.getCalendar(from, to, peopleFilters(req)) });
+}
+
+export async function getMyShift(req: Request, res: Response): Promise<void> {
+  if (!req.user) throw new UnauthorizedError('Authentication required.');
+  res.json({ status: 'success', data: await service.getMyShift(req.user.id, q(req, 'date')) });
+}
+
+// Assignments
+export async function listAssignments(req: Request, res: Response): Promise<void> {
+  const limit = Number(q(req, 'limit') ?? 500);
+  const data = await service.listAssignmentHistory({
+    userId: q(req, 'userId'),
+    shiftId: q(req, 'shiftId'),
+    type: q(req, 'type'),
+    status: q(req, 'status'),
+    from: q(req, 'from'),
+    to: q(req, 'to'),
+    limit: Number.isFinite(limit) ? Math.min(Math.max(limit, 1), 2000) : 500,
+  });
+  res.json({ status: 'success', data });
+}
+
+export async function createAssignments(req: Request, res: Response): Promise<void> {
+  const result = await service.createAssignments(parse(assignmentInputSchema, req.body), actor(req));
+  res.status(result.dryRun ? 200 : 201).json({ status: 'success', data: result });
+}
+
+export async function updateAssignment(req: Request, res: Response): Promise<void> {
+  const body = parse(assignmentUpdateSchema, req.body);
+  res.json({ status: 'success', data: await service.updateAssignment(idParam(req), body) });
+}
+
+export async function cancelAssignment(req: Request, res: Response): Promise<void> {
+  const { reason } = parse(cancelAssignmentSchema, req.body);
+  await service.cancelAssignment(idParam(req), actor(req), reason);
+  res.json({ status: 'success' });
+}

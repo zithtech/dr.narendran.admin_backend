@@ -985,7 +985,7 @@ export class LabPortalService {
           let signedUrl = row.document_url;
           if (row.storage_key) {
             try {
-              signedUrl = await s3Service.getReadUrl(decodeURIComponent(row.storage_key), 86400);
+              signedUrl = await s3Service.getReadUrl(decodeURIComponent(row.storage_key));
             } catch {
               signedUrl = row.document_url;
             }
@@ -1284,7 +1284,7 @@ export class LabPortalService {
       let signedUrl = inserted.document_url;
       if (inserted.storage_key) {
         try {
-          signedUrl = await s3Service.getReadUrl(decodeURIComponent(inserted.storage_key), 86400);
+          signedUrl = await s3Service.getReadUrl(decodeURIComponent(inserted.storage_key));
         } catch {
           signedUrl = inserted.document_url;
         }

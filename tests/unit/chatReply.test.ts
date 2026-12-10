@@ -161,7 +161,7 @@ describe('Chat Reply Feature Unit Tests', () => {
     });
 
     const file = {
-      buffer: Buffer.from('fake-image-bytes'),
+      buffer: Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10]),
       fileName: 'scan.jpg',
       mimeType: 'image/jpeg',
       fileSize: 1024 * 200,

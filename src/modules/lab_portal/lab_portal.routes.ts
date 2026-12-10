@@ -1,17 +1,17 @@
 import { Router } from 'express';
-import multer from 'multer';
+
+import { uploadSingle } from '@/http/middleware/uploadSingle.js';
+import { LAB_REPORT_FILE_TYPES } from '@/modules/chat/fileValidation.js';
 
 import { labPortalController } from './lab_portal.controller.js';
 import { requireLabPortalAuth } from './lab_portal.middleware.js';
 
 export const labPortalRouter: Router = Router();
 
-const upload = multer({
-  storage: multer.memoryStorage(),
-  limits: { fileSize: 15 * 1024 * 1024 }, // 15MB limit
-  // Browsers send the filename as raw UTF-8. Read it as UTF-8 so names such as
-  // macOS screenshots (narrow no-break space) are stored unchanged, not as mojibake.
-  defParamCharset: 'utf8',
+const uploadFile = uploadSingle('file', {
+  allowed: LAB_REPORT_FILE_TYPES,
+  maxBytes: 15 * 1024 * 1024,
+  utf8FileName: true,
 });
 
 // Public Authentication Endpoints
@@ -40,7 +40,7 @@ labPortalRouter.get('/patients/:patientId/tests-and-reports', requireLabPortalAu
 labPortalRouter.post(
   '/patients/:patientId/reports',
   requireLabPortalAuth,
-  upload.single('file'),
+  uploadFile,
   labPortalController.uploadLabReport,
 );
 labPortalRouter.delete('/reports/:reportId', requireLabPortalAuth, labPortalController.deleteReport);

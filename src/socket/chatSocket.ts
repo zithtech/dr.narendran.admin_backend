@@ -1,5 +1,6 @@
 import type { Server, Socket } from 'socket.io';
 
+import { toClientMessage } from '@/http/toAppError.js';
 import { logger } from '@/lib/logger.js';
 import * as chatRepo from '@/modules/chat/chat.repository.js';
 import { chatService } from '@/modules/chat/chat.service.js';
@@ -132,11 +133,12 @@ export function registerChatSocketHandlers(io: Server, socket: Socket): void {
 
       socket.emit('chat:joined', { conversationId });
       callback?.({ success: true });
-    } catch (err: any) {
-      callback?.({ success: false, error: err?.message || 'Join failed' });
+    } catch (err) {
+      logger.error({ err }, '[Chat] Failed to join conversation');
+      callback?.({ success: false, error: toClientMessage(err, 'Join failed') });
       socket.emit('chat:error', {
         code: 'JOIN_ERROR',
-        message: err?.message || 'Failed to join conversation',
+        message: toClientMessage(err, 'Failed to join conversation'),
       });
     }
   };
@@ -441,18 +443,15 @@ export function registerChatSocketHandlers(io: Server, socket: Socket): void {
             isOutgoing: true,
           },
         });
-      } catch (err: any) {
-        logger.error(
-          { error: err instanceof Error ? err.message : String(err) },
-          '[Chat] Failed to send message',
-        );
+      } catch (err) {
+        logger.error({ err }, '[Chat] Failed to send message');
         callback?.({
           success: false,
-          error: err?.message || 'Failed to send message',
+          error: toClientMessage(err, 'Failed to send message'),
         });
         socket.emit('chat:error', {
           code: 'SEND_ERROR',
-          message: err?.message || 'Failed to send message',
+          message: toClientMessage(err, 'Failed to send message'),
         });
       }
     },
@@ -607,8 +606,9 @@ export function registerChatSocketHandlers(io: Server, socket: Socket): void {
           userRole,
         );
         callback?.({ success: true, message: deleted });
-      } catch (err: any) {
-        callback?.({ success: false, error: err.message || 'Failed to delete message' });
+      } catch (err) {
+        logger.error({ err }, '[Chat] Failed to delete message');
+        callback?.({ success: false, error: toClientMessage(err, 'Failed to delete message') });
       }
     })();
   };

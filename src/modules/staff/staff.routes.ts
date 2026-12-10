@@ -1,16 +1,15 @@
 import { Router } from 'express';
-import multer from 'multer';
 
 import { requireAuth } from '@/http/middleware/authenticate.js';
 import { requirePermission } from '@/http/middleware/rbac.middleware.js';
+import { uploadSingle } from '@/http/middleware/uploadSingle.js';
+import { STAFF_DOCUMENT_FILE_TYPES } from '@/modules/chat/fileValidation.js';
 
 import * as controller from './staff.controller.js';
 
-const upload = multer({
-  storage: multer.memoryStorage(),
-  limits: {
-    fileSize: 20 * 1024 * 1024, // 20 MB limit for staff verification documents
-  },
+const uploadFile = uploadSingle('file', {
+  allowed: STAFF_DOCUMENT_FILE_TYPES,
+  maxBytes: 20 * 1024 * 1024,
 });
 
 export const staffRouter: Router = Router();
@@ -30,7 +29,7 @@ staffRouter.delete('/:id', requirePermission('STAFF', 'delete'), controller.dele
 staffRouter.post(
   '/:id/documents',
   requirePermission('STAFF', 'write'),
-  upload.single('file'),
+  uploadFile,
   controller.uploadStaffDocument,
 );
 staffRouter.delete('/:id/documents/:docId', requirePermission('STAFF', 'delete'), controller.deleteStaffDocument);

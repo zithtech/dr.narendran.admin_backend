@@ -1,24 +1,9 @@
 import { pool } from '@/db/pool.js';
-import { ConflictError } from '@/http/errors.js';
-import { s3Service } from '@/modules/s3/s3.service.js';
+import { BadRequestError, ConflictError } from '@/http/errors.js';
+import { signPhotoUrl } from '@/modules/s3/signStoredUrl.js';
 
 export async function signProfileUrl(url?: string | null): Promise<string | null> {
-  if (!url || typeof url !== 'string' || !url.trim()) return null;
-  const trimmed = url.trim();
-  if (trimmed.includes('amazonaws.com') && !trimmed.includes('X-Amz-Signature')) {
-    try {
-      const parts = trimmed.split('.amazonaws.com/');
-      if (parts[1]) {
-        const key = parts[1].split('?')[0];
-        if (key) {
-          return await s3Service.getReadUrl(decodeURIComponent(key), 86400);
-        }
-      }
-    } catch {
-      return trimmed;
-    }
-  }
-  return trimmed;
+  return signPhotoUrl(url);
 }
 
 export interface CreateDoctorInput {
@@ -559,7 +544,7 @@ export class DoctorsService {
   async updateDoctorSettings(hospitalId: string, prefix: string): Promise<HospitalDoctorSettingsResponse> {
     const cleanPrefix = (prefix || '').trim().toUpperCase();
     if (!/^[A-Z]{3}$/.test(cleanPrefix)) {
-      throw new Error('Doctor Code prefix must contain exactly three alphabetic characters');
+      throw new BadRequestError('Doctor Code prefix must contain exactly three alphabetic characters');
     }
 
     const client = await pool.connect();
@@ -574,7 +559,7 @@ export class DoctorsService {
 
       const doctorCount = Number(countRes.rows[0]?.count || 0);
       if (doctorCount > 0) {
-        throw new Error(
+        throw new BadRequestError(
           'Doctor records already exist. The Doctor Code prefix cannot be changed because it may affect existing doctor identification and references.',
         );
       }
@@ -605,7 +590,7 @@ export class DoctorsService {
       }
 
       if (!targetHospitalId) {
-        throw new Error('A valid hospital assignment is required to generate a doctor code.');
+        throw new BadRequestError('A valid hospital assignment is required to generate a doctor code.');
       }
 
       await client.query(`
@@ -627,7 +612,7 @@ export class DoctorsService {
       let seq = Number(setting.next_sequence) || 1;
 
       if (seq > 999999) {
-        throw new Error('Doctor code sequence exhausted: maximum 999999 reached for this hospital.');
+        throw new BadRequestError('Doctor code sequence exhausted: maximum 999999 reached for this hospital.');
       }
 
       let generatedCode = `${prefix}${String(seq).padStart(numLength, '0')}`;
@@ -645,7 +630,7 @@ export class DoctorsService {
 
         seq++;
         if (seq > 999999) {
-          throw new Error('Doctor code sequence exhausted: maximum 999999 reached for this hospital.');
+          throw new BadRequestError('Doctor code sequence exhausted: maximum 999999 reached for this hospital.');
         }
         generatedCode = `${prefix}${String(seq).padStart(numLength, '0')}`;
       }

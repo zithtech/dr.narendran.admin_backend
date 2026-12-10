@@ -16,13 +16,13 @@ import type {AuthRole, UserRole} from '@/modules/users/users.types.js';
  * "we know, and you may not".
  */
 
+/**
+ * Reads the access token from the Authorization header ONLY. A token in the
+ * query string ends up in access logs, proxy logs and browser history, so
+ * `?token=` is deliberately not accepted.
+ */
 function extractBearerToken(req: Request): string {
   const header = req.headers.authorization;
-  const queryToken = req.query['token'];
-
-  if (typeof queryToken === 'string' && queryToken.length > 0) {
-    return queryToken;
-  }
 
   if (typeof header !== 'string' || header.length === 0) {
     throw new UnauthorizedError('Authentication required.');

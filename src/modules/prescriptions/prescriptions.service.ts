@@ -1,7 +1,10 @@
 import type { PoolClient } from 'pg';
+
 import { pool } from '@/db/pool.js';
-import { ValidationError } from '@/http/errors.js';
+import { NotFoundError, ValidationError } from '@/http/errors.js';
 import { logger } from '@/lib/logger.js';
+import { signStoredUrl } from '@/modules/s3/signStoredUrl.js';
+
 import * as repo from '../appointments/appointments.repository.js';
 import { notificationService } from '../notifications/notification.service.js';
 import { NotificationType } from '../notifications/notification.types.js';
@@ -218,21 +221,7 @@ function validatePrescriptionItems(input: {
 const NO_ITEMS_MESSAGE = 'At least one medicine or lab test is required for prescription';
 
 async function signS3DocumentUrl(rawUrl?: string | null): Promise<string | undefined> {
-  if (!rawUrl) return undefined;
-  if (rawUrl.includes('amazonaws.com')) {
-    try {
-      const parts = rawUrl.split('.amazonaws.com/');
-      if (parts[1]) {
-        const key = parts[1].split('?')[0];
-        if (key) {
-          return await s3Service.getReadUrl(decodeURIComponent(key), 86400);
-        }
-      }
-    } catch {
-      return rawUrl;
-    }
-  }
-  return rawUrl;
+  return (await signStoredUrl(rawUrl)) ?? undefined;
 }
 
 const signPrescriptionImageUrl = signS3DocumentUrl;
@@ -1185,8 +1174,8 @@ export class PrescriptionsService {
           try {
             const key = `prescriptions/${resolvedDoctorId}/presc_${Date.now()}.pdf`;
             const uploadResult = await s3Service.uploadBuffer(key, generatedPdfBuffer, 'application/pdf');
-            const signedUrl = await s3Service.getReadUrl(key, 604800);
-            finalPrescriptionUrl = signedUrl || uploadResult.fileUrl;
+            // Saved unsigned: every read signs its own short-lived link.
+            finalPrescriptionUrl = uploadResult.fileUrl;
           } catch (s3Err) {
             logger.warn({ err: s3Err }, 'S3 upload bypassed, using direct generation');
           }
@@ -1343,7 +1332,7 @@ export class PrescriptionsService {
 
       const existing = await client.query('SELECT * FROM prescriptions WHERE id = $1', [id]);
       if (existing.rows.length === 0) {
-        throw new Error('Prescription not found');
+        throw new NotFoundError('Prescription');
       }
       const current = existing.rows[0];
 
@@ -1471,7 +1460,7 @@ export class PrescriptionsService {
 
   async generatePrescriptionHtml(id: string): Promise<string> {
     const rx = await this.getPrescriptionById(id);
-    if (!rx) throw new Error('Prescription not found');
+    if (!rx) throw new NotFoundError('Prescription');
 
     const client = await pool.connect();
     try {
@@ -1578,7 +1567,7 @@ export class PrescriptionsService {
 
   async generatePrescriptionPdf(id: string): Promise<{ pdfBuffer: Buffer; filename: string }> {
     const rx = await this.getPrescriptionById(id);
-    if (!rx) throw new Error('Prescription not found');
+    if (!rx) throw new NotFoundError('Prescription');
 
     const html = await this.generatePrescriptionHtml(id);
     const pdfBuffer = await PrescriptionTemplatesService.generatePdfBuffer(html);

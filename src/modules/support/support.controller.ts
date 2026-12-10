@@ -9,6 +9,7 @@ import type { Request, Response } from 'express';
 
 import { pool } from '@/db/pool.js';
 import { UnauthorizedError } from '@/http/errors.js';
+import { toAppError } from '@/http/toAppError.js';
 
 import {
   articleFeedbackSchema,
@@ -70,8 +71,8 @@ export const getArticleDetail = async (req: Request, res: Response) => {
   try {
     const article = await supportService.getArticleDetail(paramId(req));
     res.json(article);
-  } catch (error: any) {
-    res.status(error.statusCode || 500).json({ error: error.message || 'Article not found' });
+  } catch (error) {
+    throw toAppError(error, 'Failed to fetch article');
   }
 };
 
@@ -85,8 +86,8 @@ export const submitArticleFeedback = async (req: Request, res: Response) => {
     const isHelpful = parsed.isHelpful !== undefined ? parsed.isHelpful : Boolean(parsed.helpful);
     const counts = await supportService.submitArticleFeedback(paramId(req), userId, isHelpful);
     res.json({ success: true, ...counts });
-  } catch (error: any) {
-    res.status(error.statusCode || 400).json({ error: error.message || 'Invalid feedback request' });
+  } catch (error) {
+    throw toAppError(error, 'Failed to submit feedback');
   }
 };
 
@@ -336,8 +337,8 @@ export const createSupportTicket = async (req: Request, res: Response) => {
     const data = createTicketSchema.parse(req.body);
     const ticket = await supportService.createTicket(userId, userType, data);
     res.status(201).json(ticket);
-  } catch (error: any) {
-    res.status(error.statusCode || 400).json({ error: error.message || 'Failed to create support ticket' });
+  } catch (error) {
+    throw toAppError(error, 'Failed to create support ticket');
   }
 };
 
@@ -349,8 +350,8 @@ export const getPatientTicketDetails = async (req: Request, res: Response) => {
     }
     const details = await supportService.getPatientTicketDetails(paramId(req), userId);
     res.json(details);
-  } catch (error: any) {
-    res.status(error.statusCode || 500).json({ error: error.message || 'Failed to fetch ticket' });
+  } catch (error) {
+    throw toAppError(error, 'Failed to fetch ticket');
   }
 };
 
@@ -363,8 +364,8 @@ export const createPatientTicketMessage = async (req: Request, res: Response) =>
     const parsed = createTicketMessageSchema.parse(req.body);
     const msg = await supportService.addPatientMessage(paramId(req), userId, parsed.message);
     res.status(201).json(msg);
-  } catch (error: any) {
-    res.status(error.statusCode || 400).json({ error: error.message || 'Failed to post message' });
+  } catch (error) {
+    throw toAppError(error, 'Failed to post message');
   }
 };
 
@@ -376,8 +377,8 @@ export const reopenTicket = async (req: Request, res: Response) => {
     }
     const ticket = await supportService.reopenTicket(paramId(req), userId);
     res.json(ticket);
-  } catch (error: any) {
-    res.status(error.statusCode || 400).json({ error: error.message || 'Failed to reopen ticket' });
+  } catch (error) {
+    throw toAppError(error, 'Failed to reopen ticket');
   }
 };
 
@@ -396,8 +397,8 @@ export const createAiConversation = async (req: Request, res: Response) => {
       parsed.contextEntityId,
     );
     res.status(201).json({ conversationId: conversation.id, ...conversation });
-  } catch (error: any) {
-    res.status(error.statusCode || 400).json({ error: error.message || 'Failed to start conversation' });
+  } catch (error) {
+    throw toAppError(error, 'Failed to start conversation');
   }
 };
 
@@ -409,8 +410,8 @@ export const getAiConversation = async (req: Request, res: Response) => {
     }
     const conv = await supportService.getAiConversation(paramId(req), userId);
     res.json(conv);
-  } catch (error: any) {
-    res.status(error.statusCode || 500).json({ error: error.message || 'Failed to fetch conversation' });
+  } catch (error) {
+    throw toAppError(error, 'Failed to fetch conversation');
   }
 };
 
@@ -423,8 +424,8 @@ export const sendAiMessage = async (req: Request, res: Response) => {
     const parsed = sendAiMessageSchema.parse(req.body);
     const reply = await supportService.sendAiMessage(userId, paramId(req), parsed.message);
     res.json(reply);
-  } catch (error: any) {
-    res.status(error.statusCode || 400).json({ error: error.message || 'Failed to process AI message' });
+  } catch (error) {
+    throw toAppError(error, 'Failed to process AI message');
   }
 };
 
@@ -474,8 +475,8 @@ export const getAdminTicketDetails = async (req: Request, res: Response) => {
   try {
     const details = await supportService.getAdminTicketDetails(paramId(req));
     res.json(details);
-  } catch (error: any) {
-    res.status(error.statusCode || 500).json({ error: error.message || 'Ticket not found' });
+  } catch (error) {
+    throw toAppError(error, 'Failed to fetch ticket');
   }
 };
 
@@ -485,8 +486,8 @@ export const updateTicketProperties = async (req: Request, res: Response) => {
     const parsed = updateTicketSchema.parse(req.body);
     const updated = await supportService.updateTicketProperties(paramId(req), adminId, parsed);
     res.json(updated);
-  } catch (error: any) {
-    res.status(error.statusCode || 400).json({ error: error.message || 'Failed to update ticket' });
+  } catch (error) {
+    throw toAppError(error, 'Failed to update ticket');
   }
 };
 
@@ -497,8 +498,8 @@ export const assignTicket = async (req: Request, res: Response) => {
     const targetAgentId = parsed.assignedTo !== undefined ? parsed.assignedTo : parsed.agentId || null;
     const updated = await supportService.assignTicket(paramId(req), adminId, targetAgentId);
     res.json(updated);
-  } catch (error: any) {
-    res.status(error.statusCode || 400).json({ error: error.message || 'Failed to assign ticket' });
+  } catch (error) {
+    throw toAppError(error, 'Failed to assign ticket');
   }
 };
 
@@ -515,8 +516,8 @@ export const addAdminReply = async (req: Request, res: Response) => {
       parsed.statusChange,
     );
     res.status(201).json(msg);
-  } catch (error: any) {
-    res.status(error.statusCode || 400).json({ error: error.message || 'Failed to send admin reply' });
+  } catch (error) {
+    throw toAppError(error, 'Failed to send admin reply');
   }
 };
 
@@ -528,8 +529,8 @@ export const addInternalNote = async (req: Request, res: Response) => {
     const noteContent = parsed.note || parsed.message || '';
     const note = await supportService.addInternalNote(paramId(req), adminId, adminName, noteContent);
     res.status(201).json(note);
-  } catch (error: any) {
-    res.status(error.statusCode || 400).json({ error: error.message || 'Failed to add internal note' });
+  } catch (error) {
+    throw toAppError(error, 'Failed to add internal note');
   }
 };
 
@@ -537,8 +538,8 @@ export const generateAiSummary = async (req: Request, res: Response) => {
   try {
     const summary = await supportService.generateAiSummary(paramId(req));
     res.json(summary);
-  } catch (error: any) {
-    res.status(error.statusCode || 500).json({ error: error.message || 'Failed to generate AI summary' });
+  } catch (error) {
+    throw toAppError(error, 'Failed to generate AI summary');
   }
 };
 
@@ -559,8 +560,8 @@ export const createAdminArticle = async (req: Request, res: Response) => {
     const parsed = createArticleSchema.parse(req.body);
     const article = await supportService.createArticle(adminId, { ...parsed, slug: parsed.slug || undefined });
     res.status(201).json(article);
-  } catch (error: any) {
-    res.status(error.statusCode || 400).json({ error: error.message || 'Failed to create article' });
+  } catch (error) {
+    throw toAppError(error, 'Failed to create article');
   }
 };
 
@@ -570,8 +571,8 @@ export const updateAdminArticle = async (req: Request, res: Response) => {
     const parsed = updateArticleSchema.parse(req.body);
     const article = await supportService.updateArticle(adminId, paramId(req), parsed);
     res.json(article);
-  } catch (error: any) {
-    res.status(error.statusCode || 400).json({ error: error.message || 'Failed to update article' });
+  } catch (error) {
+    throw toAppError(error, 'Failed to update article');
   }
 };
 
@@ -579,7 +580,7 @@ export const deleteAdminArticle = async (req: Request, res: Response) => {
   try {
     const result = await supportService.deleteArticle(paramId(req));
     res.json(result);
-  } catch (error: any) {
-    res.status(error.statusCode || 500).json({ error: error.message || 'Failed to delete article' });
+  } catch (error) {
+    throw toAppError(error, 'Failed to delete article');
   }
 };

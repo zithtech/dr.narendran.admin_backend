@@ -1,6 +1,8 @@
  
 import type { Request, Response } from "express";
 
+import { toAppError } from "@/http/toAppError.js";
+
 import { pharmacyService } from "./pharmacy.service.js";
 
 export const PharmacyController = {
@@ -12,8 +14,8 @@ export const PharmacyController = {
 
       const orders = await pharmacyService.getMyPharmacyOrders({ user_id, patient_id, status });
       res.json({ success: true, orders });
-    } catch (err: any) {
-      res.status(500).json({ error: "Failed to fetch pharmacy orders", details: err.message });
+    } catch (err) {
+      throw toAppError(err, "Failed to fetch pharmacy orders");
     }
   },
 
@@ -26,8 +28,8 @@ export const PharmacyController = {
       }
       const order = await pharmacyService.createOrder({ prescription_id, items, delivery_address });
       res.status(201).json({ status: "success", data: order });
-    } catch (err: any) {
-      res.status(500).json({ error: "Failed to place pharmacy order", details: err.message });
+    } catch (err) {
+      throw toAppError(err, "Failed to place pharmacy order");
     }
   },
 
@@ -44,8 +46,8 @@ export const PharmacyController = {
         return;
       }
       res.json({ status: "success", data: order });
-    } catch (err: any) {
-      res.status(500).json({ error: "Failed to fetch pharmacy order", details: err.message });
+    } catch (err) {
+      throw toAppError(err, "Failed to fetch pharmacy order");
     }
   },
 };

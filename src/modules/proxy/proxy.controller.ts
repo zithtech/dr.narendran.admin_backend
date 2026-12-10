@@ -1,10 +1,20 @@
 import type { Request, Response } from 'express';
-import { s3Service } from '@/modules/s3/s3.service.js';
+
+import { setFileResponseHeaders } from '@/http/fileResponse.js';
+import { logger } from '@/lib/logger.js';
+import { isPrivateKey } from '@/modules/s3/fileAccess.js';
+import { storageKeyCandidates, storageKeyFromUrl } from '@/modules/s3/signStoredUrl.js';
+import { openStoredFile, sendStoredFile } from '@/modules/s3/storedFile.js';
+
+const SIGNED_S3_URL = /^https?:\/\/.*[?&]X-Amz-Signature=/i;
 
 /**
  * Universal Image Proxy
  * Fetches and streams images from AWS S3, Google Drive, or any external URL
  * bypassing CORS, hotlink protection, and private bucket access issues.
+ *
+ * There is no login here, so medical files (see isPrivateKey) are only served
+ * through a signed S3 link, which S3 itself checks. Photos and logos are served to anyone.
  */
 export async function proxyImage(req: Request, res: Response): Promise<void> {
   const urlParam = req.query['url'] || req.query['key'] || req.params['key'];
@@ -34,99 +44,36 @@ export async function proxyImage(req: Request, res: Response): Promise<void> {
     rawUrl = inner.trim();
   }
 
-  // A. Check if raw parameter is a direct local file or storage key
-  const cleanKey = decodeURIComponent(rawUrl)
-    .replace(/^\/api\/[a-z0-9_-]+\/storage\//i, '')
-    .replace(/^\/uploads\//, '');
-  if (s3Service.hasLocalFile(cleanKey) || s3Service.hasLocalFile(rawUrl)) {
-    const keyToUse = s3Service.hasLocalFile(cleanKey) ? cleanKey : rawUrl;
-    try {
-      const { stream, contentType } = await s3Service.getObjectStream(keyToUse);
-      res.setHeader('Content-Type', contentType || 'image/jpeg');
-      res.setHeader('Cache-Control', 'public, max-age=86400');
-      res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
-      res.setHeader('Access-Control-Allow-Origin', '*');
-      stream.pipe(res);
-      return;
-    } catch {
-      // fallback
-    }
-  }
-
   // Handle Google Drive file share links
   const gDriveMatch = rawUrl.match(/drive\.google\.com\/(?:file\/d\/|open\?id=)([a-zA-Z0-9_-]+)/i);
   if (gDriveMatch && gDriveMatch[1]) {
     rawUrl = `https://lh3.googleusercontent.com/d/${gDriveMatch[1]}`;
   }
 
-  // Helper to stream S3 / local key directly
-  const tryStreamS3Key = async (rawKey: string): Promise<boolean> => {
-    try {
-      const cleanKey = decodeURIComponent(rawKey).replace(/^\/+/, '');
-      const { stream, contentType } = await s3Service.getObjectStream(cleanKey);
-      res.setHeader('Content-Type', contentType || 'image/jpeg');
-      res.setHeader('Cache-Control', 'public, max-age=86400');
-      res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
-      res.setHeader('Access-Control-Allow-Origin', '*');
-
-      if (typeof (stream as any).pipe === 'function') {
-        (stream as any).pipe(res);
-      } else if (typeof (stream as any).transformToByteArray === 'function') {
-        const bytes = await (stream as any).transformToByteArray();
-        res.send(Buffer.from(bytes));
-      } else {
-        for await (const chunk of stream as any) {
-          res.write(chunk);
-        }
-        res.end();
-      }
-      return true;
-    } catch (err) {
-      console.warn('[proxyImage] getObjectStream failed for S3 key:', rawKey, err);
-      try {
-        const cleanKey = decodeURIComponent(rawKey).replace(/^\/+/, '');
-        const signedUrl = await s3Service.getReadUrl(cleanKey, 86400);
-        res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
-        res.setHeader('Access-Control-Allow-Origin', '*');
-        res.redirect(signedUrl);
-        return true;
-      } catch (signErr) {
-        console.warn('[proxyImage] getReadUrl fallback also failed:', signErr);
-        return false;
-      }
+  // 1. Files in our storage
+  const isSignedS3Url = SIGNED_S3_URL.test(rawUrl);
+  if (storageKeyCandidates(rawUrl).some(isPrivateKey)) {
+    // A signed link is fetched below as it is, so S3 refuses an expired one.
+    if (!isSignedS3Url) {
+      res.status(403).send('This link is invalid or has expired.');
+      return;
     }
-  };
-
-  // 1. AWS S3 URL handling
-  if (rawUrl.includes('amazonaws.com')) {
-    const parts = rawUrl.split('.amazonaws.com/');
-    if (parts[1]) {
-      let key = parts[1].split('?')[0] || '';
-      const currentBucket = s3Service.getBucketName();
-      if (currentBucket && key.startsWith(`${currentBucket}/`)) {
-        key = key.slice(currentBucket.length + 1);
-      }
-      if (key && (await tryStreamS3Key(key))) {
-        return;
-      }
+  } else {
+    const file = await openStoredFile(rawUrl);
+    if (file) {
+      sendStoredFile(res, file);
+      return;
     }
-  }
-
-  // 1b. Direct storage key or local path handling (e.g. branding/logos/...)
-  if (
-    rawUrl.startsWith('branding/') ||
-    rawUrl.startsWith('/branding/') ||
-    rawUrl.startsWith('uploads/') ||
-    rawUrl.startsWith('/uploads/') ||
-    (!rawUrl.startsWith('http://') && !rawUrl.startsWith('https://'))
-  ) {
-    const key = rawUrl.replace(/^\/?(uploads\/)?/, '');
-    if (key && (await tryStreamS3Key(key))) {
+    if (!/^https?:\/\//i.test(rawUrl) || storageKeyFromUrl(rawUrl)) {
+      res.status(404).send('Image not found');
       return;
     }
   }
 
   // 2. External HTTP/HTTPS URL handling
+  const externalCacheControl = isSignedS3Url
+    ? 'private, no-store'
+    : 'private, max-age=3600';
   try {
     const parsed = new URL(rawUrl);
     if (!['http:', 'https:'].includes(parsed.protocol)) {
@@ -182,8 +129,8 @@ export async function proxyImage(req: Request, res: Response): Promise<void> {
           if (imgRes.ok) {
             const imgType = imgRes.headers.get('content-type') || 'image/jpeg';
             const buffer = Buffer.from(await imgRes.arrayBuffer());
-            res.setHeader('Content-Type', imgType);
-            res.setHeader('Cache-Control', 'public, max-age=86400');
+            setFileResponseHeaders(res, imgType);
+            res.setHeader('Cache-Control', externalCacheControl);
             res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
             res.setHeader('Access-Control-Allow-Origin', '*');
             res.send(buffer);
@@ -200,12 +147,13 @@ export async function proxyImage(req: Request, res: Response): Promise<void> {
     const arrayBuffer = await response.arrayBuffer();
     const buffer = Buffer.from(arrayBuffer);
 
-    res.setHeader('Content-Type', contentType);
-    res.setHeader('Cache-Control', 'public, max-age=86400');
+    setFileResponseHeaders(res, contentType);
+    res.setHeader('Cache-Control', externalCacheControl);
     res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
     res.setHeader('Access-Control-Allow-Origin', '*');
     res.send(buffer);
-  } catch (err: any) {
-    res.status(502).send(`Proxy fetch failed: ${err.message}`);
+  } catch (err) {
+    logger.error({ err }, '[Proxy] Fetch failed');
+    res.status(502).send('Proxy fetch failed');
   }
 }

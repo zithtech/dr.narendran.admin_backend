@@ -2,6 +2,7 @@
 // @ts-nocheck
 import type { Request, Response } from 'express';
 import { z } from 'zod';
+import { toAppError } from '@/http/toAppError.js';
 import { tenantAuthService } from './tenant.auth.service.js';
 import { extractRequestOrigin } from '@/utils/portalUrl.js';
 import { signAccessToken } from '@/modules/auth/tokens.js';
@@ -71,16 +72,8 @@ export const TenantAuthController = {
         fullName: settings?.fullName || '',
         logoUrl: settings?.logoUrl || '',
       });
-    } catch (err: any) {
-      if (
-        err.message === 'Tenant not found' ||
-        err.message === 'Invalid credentials' ||
-        err.message === 'Account is inactive'
-      ) {
-        res.status(401).json({ error: err.message });
-        return;
-      }
-      res.status(400).json({ error: 'Invalid request data' });
+    } catch (err) {
+      throw toAppError(err, 'Failed to log in');
     }
   },
 
@@ -142,16 +135,8 @@ export const TenantAuthController = {
         loginIdentifier: user.username,
         origin: req.get('origin'),
       });
-    } catch (err: any) {
-      if (
-        err.message === 'Invalid credentials' ||
-        err.message === 'Account is inactive' ||
-        (err.message && err.message.includes('Client portal accounts'))
-      ) {
-        res.status(401).json({ error: err.message });
-        return;
-      }
-      res.status(400).json({ error: err.message || 'Invalid request data' });
+    } catch (err) {
+      throw toAppError(err, 'Failed to log in');
     }
   },
 
@@ -195,16 +180,8 @@ export const TenantAuthController = {
         fullName: settings?.fullName || '',
         logoUrl: settings?.logoUrl || '',
       });
-    } catch (err: any) {
-      if (err.message && err.message.includes('Only Patient accounts')) {
-        res.status(403).json({ error: err.message });
-        return;
-      }
-      if (err.message === 'Invalid credentials' || err.message === 'Account is inactive') {
-        res.status(401).json({ error: err.message });
-        return;
-      }
-      res.status(400).json({ error: err.message || 'Invalid request data' });
+    } catch (err) {
+      throw toAppError(err, 'Failed to log in');
     }
   },
 
@@ -219,8 +196,8 @@ export const TenantAuthController = {
       const origin = extractRequestOrigin(req);
       const result = await tenantAuthService.requestPasswordReset(email.trim(), origin);
       res.json(result);
-    } catch (err: any) {
-      res.status(500).json({ error: err.message || 'Failed to process forgot password request.' });
+    } catch (err) {
+      throw toAppError(err, 'Failed to process forgot password request');
     }
   },
 
@@ -238,8 +215,8 @@ export const TenantAuthController = {
         return;
       }
       res.json(result);
-    } catch (err: any) {
-      res.status(500).json({ valid: false, error: err.message || 'Failed to verify reset token.' });
+    } catch (err) {
+      throw toAppError(err, 'Failed to verify reset token');
     }
   },
 
@@ -287,8 +264,8 @@ export const TenantAuthController = {
       }
 
       res.status(400).json({ error: 'Reset token and new password are required.' });
-    } catch (err: any) {
-      res.status(400).json({ error: err.message || 'Failed to reset password.' });
+    } catch (err) {
+      throw toAppError(err, 'Failed to reset password');
     }
   },
 };

@@ -1,16 +1,11 @@
 import type { Request, Response } from 'express';
-import { s3Service } from '@/modules/s3/s3.service.js';
+
 import { ValidationError } from '@/http/errors.js';
+import { s3Service } from '@/modules/s3/s3.service.js';
 
-const ALLOWED_MIME_TYPES = [
-  'image/jpeg',
-  'image/png',
-  'image/webp',
-  'image/gif',
-  'image/svg+xml',
-  'image/avif',
-];
+const ALLOWED_MIME_TYPES = ['image/jpeg', 'image/png', 'image/webp', 'image/gif'];
 
+/** `uploadSingle` on the route has already replaced `file.mimetype` with the type read from the content. */
 export async function uploadImage(req: Request, res: Response): Promise<void> {
   const file = req.file;
   if (!file) {
@@ -18,9 +13,9 @@ export async function uploadImage(req: Request, res: Response): Promise<void> {
   }
 
   const mime = file.mimetype.toLowerCase();
-  if (!ALLOWED_MIME_TYPES.includes(mime) && !mime.startsWith('image/')) {
+  if (!ALLOWED_MIME_TYPES.includes(mime)) {
     throw new ValidationError(
-      `Unsupported image format (${file.mimetype}). Allowed formats: JPG, PNG, WEBP, GIF, SVG.`
+      `Unsupported image format (${file.mimetype}). Allowed formats: JPG, PNG, WEBP, GIF.`
     );
   }
 
@@ -43,7 +38,7 @@ export async function uploadImage(req: Request, res: Response): Promise<void> {
   const uploadResult = await s3Service.uploadBuffer(
     storageKey,
     file.buffer,
-    file.mimetype || 'image/jpeg'
+    mime
   );
 
   res.status(200).json({

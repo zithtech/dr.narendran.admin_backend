@@ -230,12 +230,13 @@ Notable variables — full list with comments in `.env.example`:
 
 | Variable           | Notes                                                                                                                                                              |
 | ------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `NODE_ENV`         | Required. `production` on every deployed server; the app then also refuses to start with missing or example secrets                                                |
 | `DATABASE_URL`     | Full connection string                                                                                                                                             |
 | `DB_SSL`           | **Currently `false`** — the server reports `ssl = off` and refuses the TLS handshake, so `pg` must not attempt one. Flip to `true` when TLS is enabled server-side |
 | `DB_POOL_MAX`      | Per process. Server `max_connections` is 100, shared with other databases on that host                                                                             |
 | `JWT_SECRET`       | ≥32 chars, enforced. Rotating it logs everyone out                                                                                                                 |
 | `JWT_EXPIRES_IN`   | `7d` — long because the apps have no refresh flow                                                                                                                  |
-| `TRUST_PROXY_HOPS` | Exact hop count, **never** `true` (see below)                                                                                                                      |
+| `TRUST_PROXY_HOPS` | `1` behind Traefik. Exact hop count, **never** `true` (see below)                                                                                                  |
 | `CORS_ORIGINS`     | Comma-separated allowlist; empty = deny all browser origins                                                                                                        |
 
 ---

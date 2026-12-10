@@ -1,5 +1,8 @@
 import type { Request, Response } from 'express';
 import { z } from 'zod';
+
+import { toAppError } from '@/http/toAppError.js';
+
 import { allianceSpecializationsRepository } from './allianceSpecializations.repository.js';
 import { createAllianceSpecializationSchema, updateAllianceSpecializationSchema } from './allianceSpecializations.schema.js';
 
@@ -23,9 +26,8 @@ export const AllianceSpecializationsController = {
         data: specializations,
         total,
       });
-    } catch (err: any) {
-      console.error('AllianceSpecializationsController.getAll error:', err);
-      res.status(500).json({ error: 'Failed to fetch alliance specializations', details: err.message });
+    } catch (err) {
+      throw toAppError(err, 'Failed to fetch alliance specializations');
     }
   },
 
@@ -44,9 +46,8 @@ export const AllianceSpecializationsController = {
       }
 
       res.json({ status: 'success', data: specialization });
-    } catch (err: any) {
-      console.error('AllianceSpecializationsController.getById error:', err);
-      res.status(500).json({ error: 'Failed to fetch alliance specialization', details: err.message });
+    } catch (err) {
+      throw toAppError(err, 'Failed to fetch alliance specialization');
     }
   },
 
@@ -115,9 +116,8 @@ export const AllianceSpecializationsController = {
       }
 
       res.json({ status: 'success', message: 'Alliance specialization deleted successfully' });
-    } catch (err: any) {
-      console.error('AllianceSpecializationsController.delete error:', err);
-      res.status(500).json({ error: 'Failed to delete alliance specialization', details: err.message });
+    } catch (err) {
+      throw toAppError(err, 'Failed to delete alliance specialization');
     }
   },
 };

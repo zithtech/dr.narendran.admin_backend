@@ -1,7 +1,9 @@
 import type { Request, Response } from 'express';
 import { z } from 'zod';
-import { AppError } from '@/http/errors.js';
+
+import { toAppError } from '@/http/toAppError.js';
 import { extractRequestOrigin } from '@/utils/portalUrl.js';
+
 import { clientPortalsService } from './client_portals.service.js';
 
 const schema = z.object({
@@ -56,16 +58,8 @@ export const clientPortalsController = {
         },
       );
       res.status(201).json(user);
-    } catch (err: unknown) {
-      if (err instanceof z.ZodError) {
-        res.status(400).json({ error: err.issues[0]?.message || 'Validation error' });
-        return;
-      }
-      if (err instanceof AppError) {
-        res.status(err.statusCode).json({ error: err.message, code: err.code });
-        return;
-      }
-      res.status(500).json({ error: 'Failed to create client portal account' });
+    } catch (err) {
+      throw toAppError(err, 'Failed to create client portal account');
     }
   },
 
@@ -89,16 +83,8 @@ export const clientPortalsController = {
         },
       );
       res.json(user);
-    } catch (err: unknown) {
-      if (err instanceof z.ZodError) {
-        res.status(400).json({ error: err.issues[0]?.message || 'Validation error' });
-        return;
-      }
-      if (err instanceof AppError) {
-        res.status(err.statusCode).json({ error: err.message, code: err.code });
-        return;
-      }
-      res.status(500).json({ error: 'Failed to update client portal account' });
+    } catch (err) {
+      throw toAppError(err, 'Failed to update client portal account');
     }
   },
 
@@ -107,12 +93,8 @@ export const clientPortalsController = {
       const id = getParam(req.params['id']);
       await clientPortalsService.delete(id);
       res.status(204).send();
-    } catch (err: unknown) {
-      if (err instanceof AppError) {
-        res.status(err.statusCode).json({ error: err.message, code: err.code });
-        return;
-      }
-      res.status(500).json({ error: 'Failed to delete client portal account' });
+    } catch (err) {
+      throw toAppError(err, 'Failed to delete client portal account');
     }
   },
 
@@ -128,8 +110,8 @@ export const clientPortalsController = {
         portalBaseUrl,
       });
       res.json(result);
-    } catch (err: any) {
-      res.status(400).json({ error: err.message || 'Failed to resend invite' });
+    } catch (err) {
+      throw toAppError(err, 'Failed to resend invite');
     }
   },
 
@@ -142,8 +124,8 @@ export const clientPortalsController = {
         return;
       }
       res.json(result);
-    } catch (err: any) {
-      res.status(400).json({ valid: false, error: err.message || 'Token verification failed' });
+    } catch (err) {
+      throw toAppError(err, 'Failed to verify invite');
     }
   },
 
@@ -156,17 +138,8 @@ export const clientPortalsController = {
         portalToken: portalToken || undefined,
       });
       res.json(session);
-    } catch (err: any) {
-      const msg = err.message || 'Invalid credentials';
-      if (
-        msg.includes('Invalid') ||
-        msg.includes('inactive') ||
-        msg.includes('Administrator')
-      ) {
-        res.status(401).json({ error: msg });
-        return;
-      }
-      res.status(400).json({ error: msg });
+    } catch (err) {
+      throw toAppError(err, 'Failed to log in');
     }
   },
 };

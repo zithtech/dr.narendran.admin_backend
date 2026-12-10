@@ -1,5 +1,8 @@
 import type { Request, Response } from 'express';
 
+import { toAppError } from '@/http/toAppError.js';
+import { IMAGE_FILE_TYPES, validateFileContent } from '@/modules/chat/fileValidation.js';
+
 import { settingsService } from './settings.service.js';
 
 export class SettingsController {
@@ -88,21 +91,23 @@ export class SettingsController {
         } else {
           buffer = Buffer.from(logoBase64, 'base64');
         }
+        const checked = validateFileContent(buffer, fileName || 'logo', detectedMime, {
+          allowed: IMAGE_FILE_TYPES,
+        });
 
         const result = await settingsService.uploadLogo(
           userId,
           buffer,
-          fileName || 'logo.png',
-          detectedMime,
+          checked.fileName,
+          checked.mimeType,
         );
         res.status(200).json(result);
         return;
       }
 
       res.status(400).json({ error: 'No logo file or base64 image data provided.' });
-    } catch (err: any) {
-      console.error('[SettingsController.uploadLogo] Error:', err);
-      res.status(500).json({ error: err.message || 'Failed to upload logo to S3 bucket' });
+    } catch (err) {
+      throw toAppError(err, 'Failed to upload logo');
     }
   }
 }

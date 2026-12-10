@@ -87,7 +87,7 @@ export async function resolvePatientId(userId: string): Promise<string> {
 export async function signDocumentUrl(storageKey: string | null, fallbackUrl: string): Promise<string> {
   if (!storageKey) return fallbackUrl;
   try {
-    return await s3Service.getReadUrl(decodeURIComponent(storageKey), 86400);
+    return await s3Service.getReadUrl(decodeURIComponent(storageKey));
   } catch {
     return fallbackUrl;
   }
@@ -416,13 +416,7 @@ export async function uploadPrescribedLabReport(
   const sanitizedFileName = file.fileName.replace(/[^a-zA-Z0-9._-]/g, '_');
   const storageKey = `lab_reports/${primaryId}/${prescriptionLabTestId}/${Date.now()}_${sanitizedFileName}`;
 
-  let uploadResult: { fileUrl: string; key: string };
-  try {
-    uploadResult = await s3Service.uploadBuffer(storageKey, file.buffer, mimeType);
-  } catch (err) {
-    const fileUrl = `https://s3.local/${storageKey}`;
-    uploadResult = { fileUrl, key: storageKey };
-  }
+  const uploadResult = await s3Service.uploadBuffer(storageKey, file.buffer, mimeType);
 
   try {
     const insertSql = `
@@ -553,13 +547,7 @@ export async function uploadExternalLabReport(
   const sanitizedFileName = file.fileName.replace(/[^a-zA-Z0-9._-]/g, '_');
   const storageKey = `lab_reports/${primaryId}/external/${Date.now()}_${sanitizedFileName}`;
 
-  let uploadResult: { fileUrl: string; key: string };
-  try {
-    uploadResult = await s3Service.uploadBuffer(storageKey, file.buffer, mimeType);
-  } catch (err) {
-    const fileUrl = `https://s3.local/${storageKey}`;
-    uploadResult = { fileUrl, key: storageKey };
-  }
+  const uploadResult = await s3Service.uploadBuffer(storageKey, file.buffer, mimeType);
 
   try {
     const insertSql = `

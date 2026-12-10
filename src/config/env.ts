@@ -20,10 +20,12 @@ const booleanFromEnv = z
   .enum(['true', 'false'])
   .transform(value => value === 'true');
 
-const envSchema = z.object({
-  NODE_ENV: z
-    .enum(['development', 'test', 'production'])
-    .default('development'),
+const baseSchema = z.object({
+  /* No default: 'development' switches off rate limiting and accepts a fixed
+     OTP code, so a server that forgot to set this must not start. */
+  NODE_ENV: z.enum(['development', 'test', 'production'], {
+    error: 'must be set to development, test or production',
+  }),
 
   PORT: z.coerce.number().int().positive().max(65_535).default(5000),
 
@@ -73,7 +75,9 @@ const envSchema = z.object({
     .or(z.literal(''))
     .transform(v => v || undefined),
 
-  TRUST_PROXY_HOPS: z.coerce.number().int().min(0).max(10).default(0),
+  /* Our servers sit behind one proxy (Traefik). With 0, every user would share
+     the proxy's IP address and one rate limit. */
+  TRUST_PROXY_HOPS: z.coerce.number().int().min(0).max(10).default(1),
 
   RATE_LIMIT_MAX: z.coerce.number().int().positive().default(300),
   SKIP_RATE_LIMIT: booleanFromEnv.default(false),
@@ -82,9 +86,7 @@ const envSchema = z.object({
   AWS_REGION: z.string().default('ap-south-2'),
   AWS_ACCESS_KEY_ID: z.string().default(''),
   AWS_SECRET_ACCESS_KEY: z.string().default(''),
-  S3_BUCKET_NAME: z
-    .string()
-    .default('dr.app-322440665566-ap-south-2-an'),
+  S3_BUCKET_NAME: z.string().default(''),
 
   /* Cloudflare R2 Configuration (S3-compatible) */
   R2_ACCOUNT_ID: z.string().default(''),
@@ -95,7 +97,7 @@ const envSchema = z.object({
   R2_PUBLIC_URL: z.string().default(''),
 
   SYSTEM_EMAIL: z.string().email().default('system@example.com'),
-  SYSTEM_APP_PASSWORD: z.string().default('change_me'),
+  SYSTEM_APP_PASSWORD: z.string().default(''),
   SYSTEM_HOST: z.string().default('smtp.example.com'),
   SYSTEM_PORT: z.coerce.number().int().positive().default(465),
   SYSTEM_SECURE: booleanFromEnv.default(true),
@@ -114,6 +116,9 @@ const envSchema = z.object({
 
   /* Internal Service-to-Service Communication (Patient/Doctor Backend) */
   PATIENT_BACKEND_URL: z.string().url().default('http://localhost:4000/api'),
+  /* Gives admin access to the order endpoints. Must equal
+     INTERNAL_SERVICE_KEY in the patient/doctor backend. The default only works
+     outside production. */
   INTERNAL_SERVICE_SECRET: z.string().default('dr-narendran-internal-key-secret'),
   PATIENT_BACKEND_TIMEOUT_MS: z.coerce.number().int().positive().default(10000),
 
@@ -123,6 +128,52 @@ const envSchema = z.object({
   FIREBASE_PRIVATE_KEY: z.string().default(''),
   GOOGLE_APPLICATION_CREDENTIALS: z.string().default(''),
 });
+
+/** Values published in this repository, so never safe on a real server. */
+const PLACEHOLDER = /change_me|replace-me|example\.com|dr-narendran-internal-key-secret|drnarendran_internal_service_secret_key_32chars/i;
+
+/** Must be set to a real value when NODE_ENV=production. */
+const REQUIRED_IN_PRODUCTION = [
+  'JWT_SECRET',
+  'SYSTEM_EMAIL',
+  'SYSTEM_APP_PASSWORD',
+  'SYSTEM_HOST',
+  'INTERNAL_SERVICE_SECRET',
+] as const;
+
+/** Reports every setting that is fine on a laptop but not on a real server. */
+function checkProduction(
+  values: z.infer<typeof baseSchema>,
+  ctx: z.core.$RefinementCtx<z.infer<typeof baseSchema>>,
+): void {
+  if (values.NODE_ENV !== 'production') return;
+  const report = (key: string, message: string) => {
+    ctx.addIssue({ code: 'custom', path: [key], message });
+  };
+
+  for (const key of REQUIRED_IN_PRODUCTION) {
+    const value = values[key].trim();
+    if (value === '') report(key, 'is required in production');
+    else if (PLACEHOLDER.test(value)) report(key, 'still has the example value');
+  }
+
+  /* Files go to R2 when it is configured, else to S3 (see s3.service.ts). */
+  const usesR2 = Boolean(values.R2_ACCOUNT_ID || values.R2_ACCESS_KEY_ID || values.R2_ENDPOINT);
+  const storage = {
+    S3_BUCKET_NAME: (usesR2 && values.R2_BUCKET_NAME) || values.S3_BUCKET_NAME,
+    AWS_ACCESS_KEY_ID: (usesR2 && values.R2_ACCESS_KEY_ID) || values.AWS_ACCESS_KEY_ID,
+    AWS_SECRET_ACCESS_KEY: (usesR2 && values.R2_SECRET_ACCESS_KEY) || values.AWS_SECRET_ACCESS_KEY,
+  };
+  for (const [key, value] of Object.entries(storage)) {
+    if (value.trim() === '') report(key, 'is required in production (or its R2 equivalent)');
+  }
+
+  if (values.TRUST_PROXY_HOPS < 1) {
+    report('TRUST_PROXY_HOPS', 'must be at least 1 in production (the number of proxies in front of the app)');
+  }
+}
+
+const envSchema = baseSchema.superRefine(checkProduction);
 
 const parsed = envSchema.safeParse(process.env);
 

@@ -1,4 +1,6 @@
 import { NotFoundError, ValidationError } from '@/http/errors.js';
+import { imageExtensionForUpload } from '@/modules/chat/fileValidation.js';
+import { signPhotoUrl } from '@/modules/s3/signStoredUrl.js';
 
 import {
   deletePatientProfileImage,
@@ -20,21 +22,8 @@ export async function getProfile(userId: string): Promise<PatientProfile> {
     throw new NotFoundError('Patient profile not found.');
   }
 
-  if (profile.profileImageUrl?.includes('amazonaws.com')) {
-    try {
-      const parts = profile.profileImageUrl.split('.amazonaws.com/');
-      if (parts[1]) {
-        const key = parts[1].split('?')[0];
-        if (key) {
-          profile.profileImageUrl = await s3Service.getReadUrl(
-            decodeURIComponent(key),
-            86400,
-          );
-        }
-      }
-    } catch {
-      // Keep un-signed fallback URL if signing fails
-    }
+  if (profile.profileImageUrl) {
+    profile.profileImageUrl = await signPhotoUrl(profile.profileImageUrl);
   }
 
   return profile;
@@ -54,21 +43,8 @@ export async function updateProfile(
   }
 
   const updated = await profileRepository.upsertProfile(userId, data);
-  if (updated.profileImageUrl?.includes('amazonaws.com')) {
-    try {
-      const parts = updated.profileImageUrl.split('.amazonaws.com/');
-      if (parts[1]) {
-        const key = parts[1].split('?')[0];
-        if (key) {
-          updated.profileImageUrl = await s3Service.getReadUrl(
-            decodeURIComponent(key),
-            86400,
-          );
-        }
-      }
-    } catch {
-      // Keep un-signed fallback URL if signing fails
-    }
+  if (updated.profileImageUrl) {
+    updated.profileImageUrl = await signPhotoUrl(updated.profileImageUrl);
   }
   return updated;
 }
@@ -95,12 +71,9 @@ export async function getPresignedUploadUrl(
   contentType = 'image/jpeg',
   documentType = 'profile_picture',
 ): Promise<{uploadUrl: string; fileUrl: string; key: string}> {
-  const fileExt = contentType.includes('png')
-    ? 'png'
-    : contentType.includes('webp')
-      ? 'webp'
-      : 'jpg';
-  const key = `patient-profiles/${userId}/${documentType}_${Date.now()}.${fileExt}`;
+  const fileExt = imageExtensionForUpload(contentType);
+  const safeType = documentType.replace(/[^a-zA-Z0-9._-]/g, '_');
+  const key = `patient-profiles/${userId}/${safeType}_${Date.now()}.${fileExt}`;
   return s3Service.getUploadUrl(key, contentType);
 }
 
@@ -117,24 +90,7 @@ export async function uploadAvatar(
   if (directUrl) {
     await profileRepository.updateAvatarUrl(userId, directUrl);
 
-    let signedAvatarUrl = directUrl;
-    if (directUrl.includes('amazonaws.com')) {
-      try {
-        const parts = directUrl.split('.amazonaws.com/');
-        if (parts[1]) {
-          const key = parts[1].split('?')[0];
-          if (key) {
-            signedAvatarUrl = await s3Service.getReadUrl(
-              decodeURIComponent(key),
-              86400,
-            );
-          }
-        }
-      } catch {
-        // Keep un-signed fallback URL if signing fails
-      }
-    }
-    return {avatarUrl: signedAvatarUrl};
+    return {avatarUrl: (await signPhotoUrl(directUrl)) ?? ''};
   }
 
   if (options.base64Image) {
@@ -162,7 +118,7 @@ export async function uploadAvatar(
 
     let signedAvatarUrl = uploaded.url;
     try {
-      signedAvatarUrl = await s3Service.getReadUrl(uploaded.key, 86400);
+      signedAvatarUrl = await s3Service.getReadUrl(uploaded.key);
     } catch {
       // Keep un-signed URL if signing fails
     }

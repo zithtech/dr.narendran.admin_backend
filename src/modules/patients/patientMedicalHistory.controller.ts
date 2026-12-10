@@ -1,7 +1,11 @@
 import type { Request, Response } from 'express';
 import { z } from 'zod';
+
 import { NotFoundError, ValidationError } from '@/http/errors.js';
+import { setFileResponseHeaders } from '@/http/fileResponse.js';
 import { s3Service } from '@/modules/s3/s3.service.js';
+import { signStoredUrl, storageKeyCandidates } from '@/modules/s3/signStoredUrl.js';
+
 import {
   createMedicalDocumentSchema,
   createPatientMedicalHistorySchema,
@@ -158,19 +162,7 @@ export const PatientMedicalHistoryController = {
 
     let key = doc.storage_key;
     if (!key && doc.file_url) {
-      if (doc.file_url.includes('.amazonaws.com/')) {
-        const parts = doc.file_url.split('.amazonaws.com/');
-        key = parts[1]?.split('?')[0] || null;
-      } else if (doc.file_url.startsWith('http://') || doc.file_url.startsWith('https://')) {
-        try {
-          const parsed = new URL(doc.file_url);
-          key = parsed.pathname.replace(/^\/+/, '');
-        } catch {
-          // ignore
-        }
-      } else {
-        key = doc.file_url.replace(/^\/?(uploads\/)?/, '');
-      }
+      key = storageKeyCandidates(doc.file_url)[0] ?? null;
     }
 
     if (key) {
@@ -178,7 +170,7 @@ export const PatientMedicalHistoryController = {
       try {
         const { stream, contentType } = await s3Service.getObjectStream(cleanKey);
         const fileName = doc.file_name || doc.title || 'medical-document';
-        res.setHeader('Content-Type', contentType || doc.file_type || 'application/octet-stream');
+        setFileResponseHeaders(res, contentType || doc.file_type);
         res.setHeader('Content-Disposition', `attachment; filename="${encodeURIComponent(fileName)}"`);
         res.setHeader('Access-Control-Expose-Headers', 'Content-Disposition');
 
@@ -199,7 +191,7 @@ export const PatientMedicalHistoryController = {
       } catch (streamErr) {
         console.warn('[downloadDocument] getObjectStream failed, trying getReadUrl fallback:', streamErr);
         try {
-          const readUrl = await s3Service.getReadUrl(cleanKey, 3600);
+          const readUrl = await s3Service.getReadUrl(cleanKey);
           res.redirect(readUrl);
           return;
         } catch (readErr) {
@@ -209,7 +201,7 @@ export const PatientMedicalHistoryController = {
     }
 
     if (doc.file_url) {
-      res.redirect(doc.file_url);
+      res.redirect(await signStoredUrl(doc.file_url));
       return;
     }
 

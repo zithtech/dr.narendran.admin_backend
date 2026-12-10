@@ -1,6 +1,12 @@
+import path from 'node:path';
+
 import nodemailer from 'nodemailer';
+
 import { env } from '@/config/env.js';
 import { logger } from '@/lib/logger.js';
+import { mimeTypeFromFileName } from '@/modules/chat/fileValidation.js';
+import { s3Service } from '@/modules/s3/s3.service.js';
+import { storageKeyFromUrl } from '@/modules/s3/signStoredUrl.js';
 
 export interface LabReferralEmailPayload {
   lab: {
@@ -60,7 +66,7 @@ export class LabReferralEmailService {
    */
   private static generateHtmlTemplate(
     data: LabReferralEmailPayload,
-    accessiblePdfUrl?: string | null,
+    hasAttachment: boolean,
   ): string {
     const formattedDate = new Date(data.prescription.prescriptionDate).toLocaleDateString(
       'en-IN',
@@ -90,14 +96,10 @@ export class LabReferralEmailService {
       )
       .join('');
 
-    const targetPdfUrl = accessiblePdfUrl || data.prescription.prescriptionUrl;
-    const prescriptionLinkButton = targetPdfUrl
+    const attachmentNote = hasAttachment
       ? `
-      <div style="margin-top: 24px; text-align: center;">
-        <a href="${targetPdfUrl}" target="_blank"
-           style="background-color: #0E8F6F; color: #FFFFFF; font-weight: bold; font-size: 14px; text-decoration: none; padding: 12px 28px; border-radius: 8px; display: inline-block;">
-          📄 View Digital Prescription PDF
-        </a>
+      <div style="margin-top: 24px; text-align: center; font-size: 14px; font-weight: 600; color: #0E8F6F;">
+        📎 The prescription is attached to this email.
       </div>`
       : '';
 
@@ -236,7 +238,7 @@ export class LabReferralEmailService {
                       ${testRows}
                     </tbody>
                   </table>
-                  ${prescriptionLinkButton}
+                  ${attachmentNote}
                 </td>
               </tr>
 
@@ -281,27 +283,34 @@ export class LabReferralEmailService {
   }
 
   /**
-   * Generates a pre-signed, publicly accessible S3 URL valid for 7 days
-   * to eliminate AWS S3 AccessDenied errors on private buckets.
+   * The prescription file to attach. The email never carries a link: a mailbox
+   * keeps it for years, and a link there works for anyone the email reaches.
    */
-  private static async getAccessibleUrl(rawUrl?: string | null): Promise<string | null> {
-    if (!rawUrl) return null;
-    if (rawUrl.includes('amazonaws.com') && !rawUrl.includes('X-Amz-Signature')) {
-      try {
-        const { s3Service } = await import('@/modules/s3/s3.service.js');
-        const parts = rawUrl.split('.amazonaws.com/');
-        if (parts[1]) {
-          const key = parts[1].split('?')[0];
-          if (key) {
-            // Sign URL for 7 days (604800 seconds, maximum supported by AWS SigV4)
-            return await s3Service.getReadUrl(decodeURIComponent(key), 604800);
-          }
-        }
-      } catch (e) {
-        logger.warn({ err: e }, 'Failed to sign S3 URL for lab referral email');
-      }
+  private static async getAttachment(
+    data: LabReferralEmailPayload,
+  ): Promise<{ filename: string; content: Buffer; contentType: string } | null> {
+    const baseName = `Prescription_${data.patient.name.replace(/[^a-zA-Z0-9]/g, '_')}`;
+    if (data.pdfBuffer && Buffer.isBuffer(data.pdfBuffer)) {
+      return { filename: `${baseName}.pdf`, content: data.pdfBuffer, contentType: 'application/pdf' };
     }
-    return rawUrl;
+
+    // An uploaded prescription (usually a photo) is only in storage.
+    const key = storageKeyFromUrl(data.prescription.prescriptionUrl ?? '');
+    if (!key) return null;
+    try {
+      const { stream } = await s3Service.getObjectStream(key);
+      const chunks: Buffer[] = [];
+      for await (const chunk of stream) chunks.push(Buffer.from(chunk));
+      const contentType = mimeTypeFromFileName(key) ?? 'application/octet-stream';
+      return {
+        filename: `${baseName}${path.extname(key).toLowerCase()}`,
+        content: Buffer.concat(chunks),
+        contentType,
+      };
+    } catch (err) {
+      logger.warn({ err }, 'Could not load the prescription to attach to the lab referral email');
+      return null;
+    }
   }
 
   /**
@@ -319,9 +328,8 @@ export class LabReferralEmailService {
     try {
       const subject = `[Patient Referral] Lab Investigation Request for ${data.patient.name} - ${data.hospital.name}`;
       
-      // Ensure the URL is signed with AWS SigV4 (valid for 7 days) so the lab can access the PDF directly
-      const accessiblePdfUrl = await this.getAccessibleUrl(data.prescription.prescriptionUrl);
-      const htmlContent = this.generateHtmlTemplate(data, accessiblePdfUrl);
+      const attachment = await this.getAttachment(data);
+      const htmlContent = this.generateHtmlTemplate(data, attachment !== null);
 
       const mailOptions: any = {
         from: `"${data.hospital.name}" <${env.SYSTEM_EMAIL}>`,
@@ -329,18 +337,7 @@ export class LabReferralEmailService {
         subject,
         html: htmlContent,
       };
-
-      // Also attach the PDF buffer directly if available so the lab can view/print immediately from email
-      if (data.pdfBuffer && Buffer.isBuffer(data.pdfBuffer)) {
-        const cleanPatientName = data.patient.name.replace(/[^a-zA-Z0-9]/g, '_');
-        mailOptions.attachments = [
-          {
-            filename: `Prescription_${cleanPatientName}.pdf`,
-            content: data.pdfBuffer,
-            contentType: 'application/pdf',
-          },
-        ];
-      }
+      if (attachment) mailOptions.attachments = [attachment];
 
       const info = await this.transporter.sendMail(mailOptions);
 
@@ -351,7 +348,7 @@ export class LabReferralEmailService {
           labEmail: data.lab.email,
           testCount: data.recommendedTests.length,
           patientName: data.patient.name,
-          hasPdfAttachment: !!data.pdfBuffer,
+          hasAttachment: attachment !== null,
         },
         'Successfully dispatched patient lab referral email to diagnostic center',
       );

@@ -26,13 +26,14 @@ function calculateFinalPrice(
 
 import { pool } from '@/db/pool.js';
 import { withTransaction } from '@/db/query.js';
+import { logger } from '@/lib/logger.js';
 
 import type {
   BulkImportInput,
   CreateMedicineInput,
+  CreatePackageInput,
   ListMedicinesQuery,
   UpdateMedicineInput,
-  CreatePackageInput,
   UpdatePackageInput,
 } from './medicines.schema.js';
 
@@ -786,12 +787,13 @@ export async function bulkImportMedicines(input: BulkImportInput) {
           createdMedicinesCount++;
         }
       } catch (err) {
+        logger.error({ err, medicineName: group.medicineName }, '[Medicines] Bulk import: medicine failed');
         for (const r of group.rows) {
           failedCount++;
           errors.push({
             row: r.rowNum,
             medicineName: group.medicineName,
-            error: err instanceof Error ? err.message : 'Database master insert error',
+            error: 'This medicine could not be saved',
           });
         }
         continue;
@@ -935,11 +937,12 @@ export async function bulkImportMedicines(input: BulkImportInput) {
             }
           }
         } catch (err) {
+          logger.error({ err, row: rowNum }, '[Medicines] Bulk import: variant failed');
           failedCount++;
           errors.push({
             row: rowNum,
             medicineName: group.medicineName,
-            error: err instanceof Error ? err.message : 'Database variant insert error',
+            error: 'This row could not be saved',
           });
         }
       }

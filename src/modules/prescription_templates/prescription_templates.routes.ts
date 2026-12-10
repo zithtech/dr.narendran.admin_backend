@@ -1,15 +1,14 @@
 import express, { Router } from "express";
-import multer from "multer";
 
 import { requirePermission } from "@/http/middleware/rbac.middleware.js";
+import { uploadSingle } from "@/http/middleware/uploadSingle.js";
+import { IMAGE_FILE_TYPES } from "@/modules/chat/fileValidation.js";
 
 import { PrescriptionTemplatesController } from "./prescription_templates.controller.js";
 
-const upload = multer({
-  storage: multer.memoryStorage(),
-  limits: {
-    fileSize: 10 * 1024 * 1024, // 10MB limit
-  },
+const uploadFile = uploadSingle("file", {
+  allowed: IMAGE_FILE_TYPES,
+  maxBytes: 10 * 1024 * 1024,
 });
 
 export const prescriptionTemplatesRouter: Router = Router();
@@ -27,7 +26,7 @@ prescriptionTemplatesRouter.post("/preview-pdf", requirePermission("PRESCRIPTION
 prescriptionTemplatesRouter.post(
   "/upload-image",
   requirePermission("PRESCRIPTIONS", "update"),
-  upload.single("file"),
+  uploadFile,
   PrescriptionTemplatesController.uploadImage
 );
 

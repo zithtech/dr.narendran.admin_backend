@@ -1,6 +1,8 @@
 import {pool} from '@/db/pool.js';
-import { isAllDayBlock } from './blockedDateRules.js';
+import { ConflictError } from '@/http/errors.js';
 import { getDoctorAvailability as getDoctorAvailabilityRepo } from '@/modules/appointments/appointments.repository.js';
+
+import { isAllDayBlock } from './blockedDateRules.js';
 
 function formatLocalDate(date: Date): string {
   const year = date.getFullYear();
@@ -207,12 +209,12 @@ export class DoctorAvailabilityService {
           const exStart = String(ex.start_time).slice(0, 8);
           const exEnd = String(ex.end_time).slice(0, 8);
           if (exStart === startTime && exEnd === endTime) {
-            throw new Error(
+            throw new ConflictError(
               `An active availability schedule for ${data.day_of_week} (${startTime.slice(0, 5)} - ${endTime.slice(0, 5)}) already exists.`
             );
           }
           if (startTime < exEnd && endTime > exStart) {
-            throw new Error(
+            throw new ConflictError(
               `Schedule overlaps with an existing ${data.day_of_week} schedule (${exStart.slice(0, 5)} - ${exEnd.slice(0, 5)}).`
             );
           }
@@ -265,12 +267,12 @@ export class DoctorAvailabilityService {
           const exStart = String(ex.start_time).slice(0, 8);
           const exEnd = String(ex.end_time).slice(0, 8);
           if (exStart === startTime && exEnd === endTime) {
-            throw new Error(
+            throw new ConflictError(
               `An active availability schedule for ${data.day_of_week} (${startTime.slice(0, 5)} - ${endTime.slice(0, 5)}) already exists.`
             );
           }
           if (startTime < exEnd && endTime > exStart) {
-            throw new Error(
+            throw new ConflictError(
               `Schedule overlaps with an existing ${data.day_of_week} schedule (${exStart.slice(0, 5)} - ${exEnd.slice(0, 5)}).`
             );
           }
@@ -513,7 +515,7 @@ export class DoctorAvailabilityService {
         const isExAllDay = isAllDayBlock(exStart, exEnd);
 
         if (isExAllDay || isNewAllDay) {
-          throw new Error(
+          throw new ConflictError(
             `This date (${normalizedDate}) is already blocked for this doctor${
               ex.reason ? ` (${ex.reason})` : ''
             }. Duplicate blocked dates are not allowed.`
@@ -521,13 +523,13 @@ export class DoctorAvailabilityService {
         }
 
         if (exStart === startTime && exEnd === endTime) {
-          throw new Error(
+          throw new ConflictError(
             `This time slot (${startTime.slice(0, 5)} - ${endTime.slice(0, 5)}) is already blocked on ${normalizedDate}.`
           );
         }
 
         if (startTime < exEnd && endTime > exStart) {
-          throw new Error(
+          throw new ConflictError(
             `Blocked time overlaps with an existing block on ${normalizedDate} (${exStart.slice(0, 5)} - ${exEnd.slice(0, 5)}).`
           );
         }
@@ -617,7 +619,7 @@ export class DoctorAvailabilityService {
             const isExAllDay = isAllDayBlock(exStart, exEnd);
 
             if (isExAllDay || isNewAllDay) {
-              throw new Error(
+              throw new ConflictError(
                 `This date (${targetDate}) is already blocked for this doctor${
                   ex.reason ? ` (${ex.reason})` : ''
                 }.`
@@ -625,7 +627,7 @@ export class DoctorAvailabilityService {
             }
 
             if (targetStart < exEnd && targetEnd > exStart) {
-              throw new Error(
+              throw new ConflictError(
                 `Blocked time overlaps with an existing block on ${targetDate} (${exStart.slice(0, 5)} - ${exEnd.slice(0, 5)}).`
               );
             }

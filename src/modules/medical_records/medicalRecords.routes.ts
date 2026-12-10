@@ -1,17 +1,18 @@
 import { Router } from 'express';
-import multer from 'multer';
+
 import { requireAuth } from '@/http/middleware/authenticate.js';
 import { requirePermission } from '@/http/middleware/rbac.middleware.js';
+import { uploadSingle } from '@/http/middleware/uploadSingle.js';
+import { MEDICAL_RECORD_FILE_TYPES } from '@/modules/chat/fileValidation.js';
+
 import { medicalRecordsController } from './medicalRecords.controller.js';
 
 export const medicalRecordsRouter: Router = Router();
 
-const upload = multer({
-  storage: multer.memoryStorage(),
-  limits: { fileSize: 15 * 1024 * 1024 }, // 15MB max file size
-  // Browsers send the filename as raw UTF-8. Read it as UTF-8 so names such as
-  // macOS screenshots (narrow no-break space) are stored unchanged, not as mojibake.
-  defParamCharset: 'utf8',
+const uploadFile = uploadSingle('file', {
+  allowed: MEDICAL_RECORD_FILE_TYPES,
+  maxBytes: 15 * 1024 * 1024,
+  utf8FileName: true,
 });
 
 // Protect all routes with authentication
@@ -35,7 +36,7 @@ medicalRecordsRouter.get(
 medicalRecordsRouter.post(
   '/upload',
   requirePermission('MEDICAL_RECORDS', 'create', ['PATIENTS']),
-  upload.single('file'),
+  uploadFile,
   medicalRecordsController.uploadMedicalRecord.bind(medicalRecordsController)
 );
 

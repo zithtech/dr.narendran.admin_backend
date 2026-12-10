@@ -131,7 +131,7 @@ export const patientPortalController = {
       'Content-Disposition',
       `${isDownload ? 'attachment' : 'inline'}; filename="${encodeURIComponent(docData.fileName)}"`,
     );
-    res.setHeader('Cache-Control', 'private, max-age=3600');
+    res.setHeader('Cache-Control', 'private, no-store');
 
     // The service contract always returns a readable stream (see getMyMedicalRecordFile).
     docData.stream.on('error', (err) => {

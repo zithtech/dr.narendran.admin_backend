@@ -3,6 +3,8 @@
 import type { Request, Response } from 'express';
 import { z } from 'zod';
 import { pool } from '@/db/pool.js';
+import { ConflictError } from '@/http/errors.js';
+import { toAppError } from '@/http/toAppError.js';
 import { extractRequestOrigin } from '@/utils/portalUrl.js';
 import { masterService } from './master.service.js';
 import { env } from '@/config/env.js';
@@ -174,11 +176,8 @@ export const MasterController = {
       } finally {
         client.release();
       }
-    } catch (err: any) {
-      if (err instanceof z.ZodError) {
-        return void res.status(400).json({ error: err.issues[0]?.message || 'Invalid request data' });
-      }
-      res.status(400).json({ error: err?.message || 'Invalid request data' });
+    } catch (err) {
+      throw toAppError(err, 'Failed to log in');
     }
   },
 
@@ -198,29 +197,11 @@ export const MasterController = {
         message: 'Tenant created successfully',
         data: result,
       });
-    } catch (err: any) {
-      if (err instanceof z.ZodError) {
-        return void res
-          .status(400)
-          .json({ error: err.issues[0]?.message || 'Invalid input data' });
+    } catch (err) {
+      if ((err as { code?: string })?.code === '23505') {
+        throw new ConflictError(`Database name "${req.body?.databaseName}" already exists. Please choose a different database name.`, { cause: err });
       }
-
-      const statusCode = err.statusCode || (err.code === '23505' ? 409 : 500);
-      const errorMessage =
-        err.code === '23505'
-          ? `Database name "${req.body?.databaseName}" already exists. Please choose a different database name.`
-          : err.message || 'Failed to create tenant';
-
-      if (statusCode >= 500) {
-        console.error('Create tenant failed:', err);
-      } else {
-        console.warn(`Create tenant rejected [${statusCode}]:`, errorMessage);
-      }
-
-      res.status(statusCode).json({
-        error: errorMessage,
-        details: err.details || err.message,
-      });
+      throw toAppError(err, 'Failed to create tenant');
     }
   },
 
@@ -267,10 +248,8 @@ export const MasterController = {
 
       const result = await masterService.updateTenant(id as string, updates);
       res.json({ message: 'Tenant updated', data: result });
-    } catch (err: any) {
-      res
-        .status(400)
-        .json({ error: 'Failed to update tenant', details: err.message });
+    } catch (err) {
+      throw toAppError(err, 'Failed to update tenant');
     }
   },
 
@@ -280,10 +259,8 @@ export const MasterController = {
 
       await masterService.deleteTenant(id);
       res.json({ message: 'Tenant deleted successfully' });
-    } catch (err: any) {
-      res
-        .status(500)
-        .json({ error: 'Failed to delete tenant', details: err.message });
+    } catch (err) {
+      throw toAppError(err, 'Failed to delete tenant');
     }
   },
 
@@ -322,12 +299,8 @@ export const MasterController = {
         status,
       );
       res.status(201).json({ message: 'Admin created successfully', data });
-    } catch (err: any) {
-      if (err.message === 'Admin username already exists') {
-        res.status(400).json({ error: err.message });
-      } else {
-        res.status(400).json({ error: `Failed to create admin: ${err.message}` });
-      }
+    } catch (err) {
+      throw toAppError(err, 'Failed to create admin');
     }
   },
 
@@ -382,13 +355,8 @@ export const MasterController = {
         status,
       );
       res.json({ message: 'Admin updated' });
-    } catch (err: any) {
-      console.error('Error in updateTenantAdmin:', err);
-      if (err.message === 'Admin username already exists') {
-        res.status(400).json({ error: err.message });
-      } else {
-        res.status(400).json({ error: `Failed to update admin: ${err.message}` });
-      }
+    } catch (err) {
+      throw toAppError(err, 'Failed to update admin');
     }
   },
 
@@ -431,10 +399,8 @@ export const MasterController = {
         status,
       );
       res.status(201).json(data);
-    } catch (err: any) {
-      if (err.message === 'Email already exists')
-        return void res.status(400).json({ error: err.message });
-      res.status(500).json({ error: 'Failed to create admin user' });
+    } catch (err) {
+      throw toAppError(err, 'Failed to create admin user');
     }
   },
 
@@ -531,12 +497,8 @@ export const MasterController = {
       const { token, password } = schema.parse(req.body);
       await masterService.resetPasswordWithToken(token, password);
       res.json({ message: 'Password has been reset successfully.' });
-    } catch (err: any) {
-      if (err.message === 'Invalid or expired token') {
-        return void res.status(400).json({ error: err.message });
-      }
-      console.error(err);
-      res.status(500).json({ error: 'Failed to reset password' });
+    } catch (err) {
+      throw toAppError(err, 'Failed to reset password');
     }
   },
 };

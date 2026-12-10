@@ -1,6 +1,8 @@
 import type {Request, Response} from 'express';
 import {z} from 'zod';
 
+import { toAppError } from '@/http/toAppError.js';
+
 import {doctorAvailabilityService} from './doctor_availability.service.js';
 
 const availabilitySchema = z.object({
@@ -68,16 +70,8 @@ export const DoctorAvailabilityController = {
       const availability =
         await doctorAvailabilityService.createAvailability(data);
       res.status(201).json(availability);
-    } catch (err: unknown) {
-      if (err instanceof z.ZodError) {
-        res.status(400).json({error: (err as any).issues[0].message});
-        return;
-      }
-      const msg = (err as any)?.message || 'Failed to create availability';
-      const isConflict =
-        msg.toLowerCase().includes('already exists') ||
-        msg.toLowerCase().includes('overlap');
-      res.status(isConflict ? 409 : 500).json({error: msg});
+    } catch (err) {
+      throw toAppError(err, 'Failed to create availability');
     }
   },
 
@@ -101,16 +95,8 @@ export const DoctorAvailabilityController = {
         return;
       }
       res.json(availability);
-    } catch (err: unknown) {
-      if (err instanceof z.ZodError) {
-        res.status(400).json({error: (err as any).issues[0].message});
-        return;
-      }
-      const msg = (err as any)?.message || 'Failed to update availability';
-      const isConflict =
-        msg.toLowerCase().includes('already exists') ||
-        msg.toLowerCase().includes('overlap');
-      res.status(isConflict ? 409 : 500).json({error: msg});
+    } catch (err) {
+      throw toAppError(err, 'Failed to update availability');
     }
   },
 
@@ -219,21 +205,8 @@ export const DoctorAvailabilityController = {
         reason: parsed.reason,
       });
       res.status(201).json(record);
-    } catch (err: unknown) {
-      if (err instanceof z.ZodError) {
-        res
-          .status(400)
-          .json({ error: (err as any).issues[0]?.message || 'Validation error' });
-        return;
-      }
-      console.error('Error creating blocked date:', err);
-      const msg = (err as any)?.message || 'Failed to create blocked date';
-      const isConflict =
-        msg.toLowerCase().includes('already blocked') ||
-        msg.toLowerCase().includes('duplicate') ||
-        msg.toLowerCase().includes('overlap') ||
-        msg.toLowerCase().includes('already exists');
-      res.status(isConflict ? 409 : 500).json({ error: msg });
+    } catch (err) {
+      throw toAppError(err, 'Failed to create blocked date');
     }
   },
 
@@ -275,20 +248,8 @@ export const DoctorAvailabilityController = {
         return;
       }
       res.json(record);
-    } catch (err: unknown) {
-      if (err instanceof z.ZodError) {
-        res
-          .status(400)
-          .json({ error: (err as any).issues[0]?.message || 'Validation error' });
-        return;
-      }
-      const msg = (err as any)?.message || 'Failed to update blocked date';
-      const isConflict =
-        msg.toLowerCase().includes('already blocked') ||
-        msg.toLowerCase().includes('duplicate') ||
-        msg.toLowerCase().includes('overlap') ||
-        msg.toLowerCase().includes('already exists');
-      res.status(isConflict ? 409 : 500).json({ error: msg });
+    } catch (err) {
+      throw toAppError(err, 'Failed to update blocked date');
     }
   },
 

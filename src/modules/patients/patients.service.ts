@@ -1,7 +1,8 @@
 import { pool } from '@/db/pool.js';
-import { s3Service } from '@/modules/s3/s3.service.js';
+import { BadRequestError, ConflictError, ValidationError } from '@/http/errors.js';
+import { signPhotoUrl } from '@/modules/s3/signStoredUrl.js';
+
 import { normalizeProfileImageReference } from './patientProfileImage.service.js';
-import { ConflictError, ValidationError } from '@/http/errors.js';
 import {
   findPatientByPhoneNumber,
   normalizePhoneNumber,
@@ -13,59 +14,12 @@ async function signProfileUrl(url?: string | null): Promise<string | null> {
   const trimmed = url.trim();
   if (trimmed === 'null' || trimmed === 'undefined') return null;
 
-  // 1. Unsigned or expired AWS S3 URLs
-  if (trimmed.includes('amazonaws.com') && !trimmed.includes('X-Amz-Signature')) {
-    try {
-      const parts = trimmed.split('.amazonaws.com/');
-      if (parts[1]) {
-        let key = parts[1].split('?')[0];
-        if (key) {
-          const bucket = s3Service.getBucketName();
-          if (bucket && key.startsWith(`${bucket}/`)) {
-            key = key.slice(bucket.length + 1);
-          }
-          return await s3Service.getReadUrl(decodeURIComponent(key), 86400);
-        }
-      }
-    } catch {
-      return trimmed;
-    }
-  }
-
-  // 2. Cloudflare R2 storage URLs
-  if (trimmed.includes('r2.cloudflarestorage.com') && !trimmed.includes('X-Amz-Signature')) {
-    try {
-      const parts = trimmed.split('.r2.cloudflarestorage.com/');
-      if (parts[1]) {
-        let key = parts[1].split('?')[0];
-        if (key) {
-          return await s3Service.getReadUrl(decodeURIComponent(key), 86400);
-        }
-      }
-    } catch {
-      return trimmed;
-    }
-  }
-
-  // 3. Stored as direct storage key (e.g. uploads/patient-profiles/... or avatars/...)
-  if (
-    trimmed.startsWith('uploads/') ||
-    trimmed.startsWith('patient-profiles/') ||
-    trimmed.startsWith('avatars/')
-  ) {
-    try {
-      return await s3Service.getReadUrl(trimmed, 86400);
-    } catch {
-      return `/api/proxy/image?key=${encodeURIComponent(trimmed)}`;
-    }
-  }
-
-  // 4. Google Drive / Google Share links
+  // Google Drive / Google Share links
   if (trimmed.includes('share.google') || trimmed.includes('drive.google.com')) {
     return `/api/patients/proxy-image?url=${encodeURIComponent(trimmed)}`;
   }
 
-  return trimmed;
+  return signPhotoUrl(trimmed);
 }
 
 export interface CreatePatientInput {
@@ -322,7 +276,7 @@ export class PatientsService {
   async updatePatientSettings(hospitalId: string, prefix: string): Promise<HospitalPatientSettingsResponse> {
     const cleanPrefix = (prefix || '').trim().toUpperCase();
     if (!/^[A-Z]{3}$/.test(cleanPrefix)) {
-      throw new Error('Patient Code prefix must contain exactly three alphabetic characters');
+      throw new BadRequestError('Patient Code prefix must contain exactly three alphabetic characters');
     }
 
     const client = await pool.connect();
@@ -337,7 +291,7 @@ export class PatientsService {
 
       const patientCount = Number(countRes.rows[0]?.count || 0);
       if (patientCount > 0) {
-        throw new Error(
+        throw new BadRequestError(
           'Patient Code configuration cannot be changed because patient records have already been created. This restriction helps maintain patient identification consistency and prevents data loss.',
         );
       }
@@ -406,7 +360,7 @@ export class PatientsService {
       }
 
       if (!targetHospitalId) {
-        throw new Error('A valid hospital assignment is required to generate a patient code.');
+        throw new BadRequestError('A valid hospital assignment is required to generate a patient code.');
       }
 
       await client.query(`
@@ -428,7 +382,7 @@ export class PatientsService {
       let seq = Number(setting.next_sequence) || 1;
 
       if (seq > 999999) {
-        throw new Error('Patient code sequence exhausted: maximum 999999 reached for this hospital.');
+        throw new BadRequestError('Patient code sequence exhausted: maximum 999999 reached for this hospital.');
       }
 
       let generatedCode = `${prefix}${String(seq).padStart(numLength, '0')}`;
@@ -446,7 +400,7 @@ export class PatientsService {
 
         seq++;
         if (seq > 999999) {
-          throw new Error('Patient code sequence exhausted: maximum 999999 reached for this hospital.');
+          throw new BadRequestError('Patient code sequence exhausted: maximum 999999 reached for this hospital.');
         }
         generatedCode = `${prefix}${String(seq).padStart(numLength, '0')}`;
       }
@@ -467,7 +421,7 @@ export class PatientsService {
           const doc = docCheck.rows[0]!;
           const isDocActive = (!doc.status || String(doc.status).toUpperCase() === 'ACTIVE') && doc.is_active !== false;
           if (!isDocActive) {
-            throw new Error('Selected referring doctor is inactive and cannot be assigned.');
+            throw new BadRequestError('Selected referring doctor is inactive and cannot be assigned.');
           }
         }
       }
@@ -602,7 +556,7 @@ export class PatientsService {
               String(prev?.referred_by ?? '').toUpperCase() !== 'ALLIANCE' &&
               [String(doc.id), String(doc.user_account_id ?? ''), data.referral_doctor_id].includes(prevDoctorId);
             if (!unchangedReferrer) {
-              throw new Error('Selected referring doctor is inactive and cannot be assigned.');
+              throw new BadRequestError('Selected referring doctor is inactive and cannot be assigned.');
             }
           }
         }

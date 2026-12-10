@@ -1,6 +1,7 @@
 import type { Request, Response } from 'express';
 
 import { UnauthorizedError, ValidationError } from '@/http/errors.js';
+import { LAB_REPORT_FILE_TYPES, validateFileContent } from '@/modules/chat/fileValidation.js';
 
 import * as labTestReportsService from './labTestReports.service.js';
 
@@ -54,6 +55,9 @@ export async function uploadPrescribedLabReport(req: Request, res: Response): Pr
     fileName = req.body.fileName || req.body.file?.fileName || 'lab_report.pdf';
     fileType = req.body.fileType || req.body.file?.fileType || 'application/pdf';
     fileSize = buffer.length;
+    ({ fileName, mimeType: fileType } = validateFileContent(buffer, fileName, fileType, {
+      allowed: LAB_REPORT_FILE_TYPES,
+    }));
   } else {
     throw new ValidationError('File is required for upload.');
   }
@@ -98,6 +102,9 @@ export async function uploadExternalLabReport(req: Request, res: Response): Prom
     fileName = req.body.fileName || req.body.file?.fileName || 'lab_report.pdf';
     fileType = req.body.fileType || req.body.file?.fileType || 'application/pdf';
     fileSize = buffer.length;
+    ({ fileName, mimeType: fileType } = validateFileContent(buffer, fileName, fileType, {
+      allowed: LAB_REPORT_FILE_TYPES,
+    }));
   } else {
     throw new ValidationError('File is required for upload.');
   }

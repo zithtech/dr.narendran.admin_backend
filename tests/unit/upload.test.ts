@@ -48,7 +48,7 @@ describe('uploadImage controller', () => {
         originalname: 'doctor.jpg',
         mimetype: 'image/jpeg',
         size: 5000,
-        buffer: Buffer.from('fake-image-bytes'),
+        buffer: Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10]),
       },
       body: { folder: 'doctor-profiles' },
       query: {},

@@ -1,10 +1,10 @@
-import fs from "node:fs";
-import path from "node:path";
 import puppeteer from "puppeteer";
+
 import { pool } from "@/db/pool.js";
-import { s3Service } from "@/modules/s3/s3.service.js";
+import { BadRequestError, ForbiddenError, NotFoundError } from '@/http/errors.js';
 import { logger } from "@/lib/logger.js";
 import { calculateAge } from "@/modules/patients/medicalSummary.service.js";
+import { readStoredFile } from "@/modules/s3/storedFile.js";
 
 export const DEFAULT_STATIC_HTML_TEMPLATE = `<!DOCTYPE html>
 <html lang="en">
@@ -910,7 +910,7 @@ export const DEFAULT_ANNAAMALAI_LOGO_BASE64 = "data:image/png;base64,iVBORw0KGgo
 
 export class PrescriptionTemplatesService {
   /**
-   * Resolves an image source (local file, storage key, S3 URL, proxy URL, or remote URL)
+   * Resolves an image source (storage key, S3 URL, proxy URL, or remote URL)
    * to a Buffer and MIME type for offline/sandboxed PDF embedding.
    */
   public static async resolveImageBuffer(src: string): Promise<{ buffer: Buffer; mimeType: string } | null> {
@@ -930,87 +930,11 @@ export class PrescriptionTemplatesService {
       return null;
     }
 
-    // 2. Extract key from proxy URL, e.g. /api/proxy/image?key=... or ?url=...
-    // A proxy URL can wrap another proxy URL (absolute API origin); unwrap each level.
-    let target = cleanSrc.replace(/&amp;/g, "&");
-    for (let depth = 0; depth < 5 && target.includes("/api/proxy/image"); depth++) {
-      let inner: string | null = null;
-      try {
-        const parsed = new URL(target, "http://localhost");
-        inner = parsed.searchParams.get("key") || parsed.searchParams.get("url");
-      } catch {}
-      if (!inner || inner === target) break;
-      target = inner;
-    }
+    // 2. Our own storage
+    const stored = await readStoredFile(cleanSrc.replace(/&amp;/g, "&")).catch(() => null);
+    if (stored && stored.buffer.length > 0) return stored;
 
-    // 3. Extract key from S3 URL or localhost URL
-    if (target.startsWith("http://") || target.startsWith("https://")) {
-      try {
-        const parsed = new URL(target);
-        if (parsed.hostname === "localhost" || parsed.hostname === "127.0.0.1") {
-          target = decodeURIComponent(parsed.pathname.replace(/^\/+/, ""));
-        } else if (parsed.hostname.includes("amazonaws.com") || parsed.hostname.includes("cloudflarestorage.com")) {
-          target = decodeURIComponent(parsed.pathname.replace(/^\/+/, ""));
-          // Path-style URLs (s3.<region>.amazonaws.com/<bucket>/<key>) carry the bucket first.
-          const bucket = s3Service?.getBucketName?.();
-          if (bucket && target.startsWith(`${bucket}/`)) {
-            target = target.slice(bucket.length + 1);
-          }
-        }
-      } catch {}
-    }
-
-    const cleanKey = target.replace(/^\/+/, "");
-
-    // 4. Try local file resolution with s3Service and direct paths
-    try {
-      if (s3Service && typeof (s3Service as any).getLocalFilePath === "function") {
-        const localPath = (s3Service as any).getLocalFilePath(cleanKey);
-        if (localPath && fs.existsSync(localPath) && fs.statSync(localPath).isFile()) {
-          const buffer = await fs.promises.readFile(localPath);
-          const ext = path.extname(localPath).toLowerCase();
-          const mimeType = ext === ".png" ? "image/png" : ext === ".jpg" || ext === ".jpeg" ? "image/jpeg" : ext === ".webp" ? "image/webp" : ext === ".svg" ? "image/svg+xml" : "image/png";
-          return { buffer, mimeType };
-        }
-      }
-    } catch {}
-
-    const localCandidates = [
-      cleanKey,
-      cleanKey.replace(/^uploads\//, ""),
-      path.join("uploads", cleanKey),
-      path.join("uploads", "uploads", cleanKey.replace(/^uploads\//, "")),
-      path.resolve(process.cwd(), cleanKey),
-      path.resolve(process.cwd(), "uploads", cleanKey),
-      path.resolve(process.cwd(), "uploads", "uploads", cleanKey.replace(/^uploads\//, "")),
-      path.resolve(process.cwd(), "..", "dr.narendran.admin_backend", "uploads", cleanKey),
-      path.resolve(process.cwd(), "..", "dr.narendran.admin_backend", "uploads", "uploads", cleanKey.replace(/^uploads\//, "")),
-    ];
-
-    for (const cand of localCandidates) {
-      if (cand && fs.existsSync(cand) && fs.statSync(cand).isFile()) {
-        const buffer = await fs.promises.readFile(cand);
-        const ext = path.extname(cand).toLowerCase();
-        const mimeType = ext === ".png" ? "image/png" : ext === ".jpg" || ext === ".jpeg" ? "image/jpeg" : ext === ".webp" ? "image/webp" : ext === ".svg" ? "image/svg+xml" : "image/png";
-        return { buffer, mimeType };
-      }
-    }
-
-    // 5. Try S3 getObjectStream if available
-    try {
-      if (s3Service && typeof (s3Service as any).getObjectStream === "function") {
-        const { stream, contentType } = await (s3Service as any).getObjectStream(cleanKey);
-        const chunks: Buffer[] = [];
-        for await (const chunk of stream) {
-          chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
-        }
-        if (chunks.length > 0) {
-          return { buffer: Buffer.concat(chunks), mimeType: contentType || "image/png" };
-        }
-      }
-    } catch {}
-
-    // 6. Network fetch fallback
+    // 3. Network fetch fallback
     if (cleanSrc.startsWith("http://") || cleanSrc.startsWith("https://")) {
       try {
         const res = await fetch(cleanSrc, { signal: AbortSignal.timeout(5000) });
@@ -1317,7 +1241,7 @@ export class PrescriptionTemplatesService {
 
     const row = res.rows[0];
     if (hospitalId && row.hospital_id && row.hospital_id !== hospitalId) {
-      throw new Error("Access denied: Template belongs to another hospital.");
+      throw new ForbiddenError("Access denied: Template belongs to another hospital.");
     }
 
     return row;
@@ -1535,7 +1459,7 @@ export class PrescriptionTemplatesService {
 
       const tplRes = await client.query("SELECT * FROM prescription_templates WHERE id = $1", [id]);
       if (!tplRes.rowCount || tplRes.rowCount === 0) {
-        throw new Error("Template not found");
+        throw new NotFoundError("Template");
       }
       const tpl = tplRes.rows[0];
       const targetHospitalId = hospitalId ?? tpl.hospital_id;
@@ -1594,7 +1518,7 @@ export class PrescriptionTemplatesService {
     } else {
       const res = await pool.query("SELECT * FROM prescription_templates WHERE id = $1", [id]);
       if (!res.rowCount || res.rowCount === 0) {
-        throw new Error("Template not found");
+        throw new NotFoundError("Template");
       }
       sourceTemplate = res.rows[0];
     }
@@ -1629,7 +1553,7 @@ export class PrescriptionTemplatesService {
    */
   public static async deleteTemplate(id: string, hospitalId?: string | null): Promise<boolean> {
     if (id === "default-standard-a4") {
-      throw new Error("Cannot delete system default template");
+      throw new BadRequestError("Cannot delete system default template");
     }
 
     const res = await pool.query("SELECT * FROM prescription_templates WHERE id = $1", [id]);
@@ -1639,11 +1563,11 @@ export class PrescriptionTemplatesService {
 
     const tpl = res.rows[0];
     if (tpl.is_default && !tpl.hospital_id) {
-      throw new Error("Cannot delete global default template");
+      throw new BadRequestError("Cannot delete global default template");
     }
 
     if (hospitalId && tpl.hospital_id && tpl.hospital_id !== hospitalId) {
-      throw new Error("Access denied: Template belongs to another hospital.");
+      throw new ForbiddenError("Access denied: Template belongs to another hospital.");
     }
 
     await pool.query("DELETE FROM prescription_templates WHERE id = $1", [id]);

@@ -40,7 +40,8 @@ export default defineConfig({
       JWT_EXPIRES_IN: '7d',
       LOG_LEVEL: 'silent',
       CORS_ORIGINS: '',
-      TRUST_PROXY_HOPS: '0',
+      TRUST_PROXY_HOPS: '1',
+      S3_BUCKET_NAME: 'test-bucket',
       DB_SSL: 'false',
     },
 

@@ -1,49 +1,20 @@
 import { pool } from '@/db/pool.js';
 import { NotFoundError } from '@/http/errors.js';
-import { s3Service } from '@/modules/s3/s3.service.js';
+import { signPhotoUrl } from '@/modules/s3/signStoredUrl.js';
+
 import { medicalTimelineService } from '../patients/medicalTimeline.service.js';
+import type {
+  MedicalHistoryResponse,
+  MedicalTimelineResponse,
+} from '../patients/medicalTimeline.types.js';
 import { MedicalHistoryPdfService } from '../patients/pdf/index.js';
 import type {
   AdminPatientListQuery,
   AdminPatientTimelineQuery,
 } from './patientTimelines.schema.js';
-import type {
-  MedicalHistoryResponse,
-  MedicalTimelineResponse,
-} from '../patients/medicalTimeline.types.js';
 
 async function signProfileUrl(url?: string | null): Promise<string | null> {
-  if (!url || typeof url !== 'string' || !url.trim()) return null;
-  const trimmed = url.trim();
-  if (trimmed.includes('X-Amz-Signature') || trimmed.includes('X-Amz-Algorithm')) {
-    return trimmed;
-  }
-  if (trimmed.includes('amazonaws.com/')) {
-    try {
-      const parts = trimmed.split('.amazonaws.com/');
-      if (parts[1]) {
-        const key = parts[1].split('?')[0];
-        if (key) {
-          return await s3Service.getReadUrl(decodeURIComponent(key), 86400);
-        }
-      }
-    } catch {
-      return trimmed;
-    }
-  }
-  if (
-    !trimmed.startsWith('http://') &&
-    !trimmed.startsWith('https://') &&
-    !trimmed.startsWith('data:')
-  ) {
-    try {
-      const cleanKey = trimmed.replace(/^\/+/, '');
-      return await s3Service.getReadUrl(cleanKey, 86400);
-    } catch {
-      return trimmed;
-    }
-  }
-  return trimmed;
+  return signPhotoUrl(url);
 }
 
 export interface AdminPatientListItem {

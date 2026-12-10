@@ -1,6 +1,7 @@
 import type { Request, Response } from 'express';
 
 import { NotFoundError, UnauthorizedError, ValidationError } from '@/http/errors.js';
+import { setFileResponseHeaders } from '@/http/fileResponse.js';
 
 import * as service from './staff.service.js';
 import type { StaffFilterParams, StaffStatus } from './staff.types.js';
@@ -267,12 +268,11 @@ export async function viewStaffDocument(req: Request, res: Response): Promise<vo
   const { id, docId } = req.params as { id: string; docId: string };
   const docData = await service.getStaffDocumentStream(id, docId);
 
-  res.setHeader('Content-Type', docData.mimeType);
+  setFileResponseHeaders(res, docData.mimeType);
   res.setHeader(
     'Content-Disposition',
-    `inline; filename="${encodeURIComponent(docData.fileName)}"`
+    `attachment; filename="${encodeURIComponent(docData.fileName)}"`
   );
-  res.setHeader('Cache-Control', 'private, max-age=3600');
 
   if (docData.stream) {
     docData.stream.pipe(res);
@@ -291,7 +291,7 @@ export async function downloadStaffDocument(req: Request, res: Response): Promis
   const { id, docId } = req.params as { id: string; docId: string };
   const docData = await service.getStaffDocumentStream(id, docId);
 
-  res.setHeader('Content-Type', docData.mimeType);
+  setFileResponseHeaders(res, docData.mimeType);
   res.setHeader(
     'Content-Disposition',
     `attachment; filename="${encodeURIComponent(docData.fileName)}"`

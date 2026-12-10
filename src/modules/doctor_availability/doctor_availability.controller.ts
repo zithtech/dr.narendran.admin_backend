@@ -1,6 +1,9 @@
 import type {Request, Response} from 'express';
 import {z} from 'zod';
 
+import {AppError} from '@/http/errors.js';
+import {logger} from '@/lib/logger.js';
+
 import {doctorAvailabilityService} from './doctor_availability.service.js';
 
 const availabilitySchema = z.object({
@@ -73,11 +76,12 @@ export const DoctorAvailabilityController = {
         res.status(400).json({error: (err as any).issues[0].message});
         return;
       }
-      const msg = (err as any)?.message || 'Failed to create availability';
-      const isConflict =
-        msg.toLowerCase().includes('already exists') ||
-        msg.toLowerCase().includes('overlap');
-      res.status(isConflict ? 409 : 500).json({error: msg});
+      if (err instanceof AppError) {
+        res.status(err.statusCode).json({error: err.message});
+        return;
+      }
+      logger.error({err}, 'Failed to create availability');
+      res.status(500).json({error: 'Failed to create availability'});
     }
   },
 
@@ -106,11 +110,12 @@ export const DoctorAvailabilityController = {
         res.status(400).json({error: (err as any).issues[0].message});
         return;
       }
-      const msg = (err as any)?.message || 'Failed to update availability';
-      const isConflict =
-        msg.toLowerCase().includes('already exists') ||
-        msg.toLowerCase().includes('overlap');
-      res.status(isConflict ? 409 : 500).json({error: msg});
+      if (err instanceof AppError) {
+        res.status(err.statusCode).json({error: err.message});
+        return;
+      }
+      logger.error({err}, 'Failed to update availability');
+      res.status(500).json({error: 'Failed to update availability'});
     }
   },
 

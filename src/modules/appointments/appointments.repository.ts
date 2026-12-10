@@ -56,6 +56,7 @@ import {
   blockedDateExpr,
   isAllDayBlock,
 } from '@/modules/doctor_availability/blockedDateRules.js';
+import { lockDoctorSchedule } from '@/modules/doctor_availability/scheduleLock.js';
 
 import { formatAppointmentDateTime } from './appointments.formatter.js';
 import type {
@@ -2008,6 +2009,8 @@ export async function upsertAvailabilityRules(
   const client = await pool.connect();
   try {
     await client.query('BEGIN');
+    // Without this, two saves at once each delete the old rows and both insert.
+    await lockDoctorSchedule(client, doctorId);
 
     let targetLocationId = locationId;
     if (!targetLocationId) {

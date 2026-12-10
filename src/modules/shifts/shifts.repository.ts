@@ -288,12 +288,28 @@ export async function insertAssignments(
   return inserted;
 }
 
-/** Active assignments of the given users, locked for the rest of the transaction. */
+/**
+ * Active assignments of the given users, locked for the rest of the transaction.
+ *
+ * Row locks alone do not protect someone who has no assignment yet, so each
+ * person is locked first. A second request for the same person waits here, and
+ * its SELECT then sees what the first one committed.
+ */
 export async function lockActiveAssignments(
   client: PoolClient,
   tenantId: string,
   userIds: string[]
 ): Promise<ShiftAssignment[]> {
+  // Sorted keys: overlapping requests lock people in the same order (no deadlock).
+  await client.query(
+    `SELECT pg_advisory_xact_lock(k.key)
+     FROM (
+       SELECT DISTINCT hashtextextended('shift-assignment:' || lower($1::text) || ':' || lower(u), 0) AS key
+       FROM unnest($2::text[]) AS u
+       ORDER BY key
+     ) k`,
+    [tenantId, userIds]
+  );
   const { rows } = await client.query(
     `SELECT * FROM user_shift_assignments
      WHERE tenant_id::text = $1 AND status = 'ACTIVE' AND user_id::text = ANY($2::text[])

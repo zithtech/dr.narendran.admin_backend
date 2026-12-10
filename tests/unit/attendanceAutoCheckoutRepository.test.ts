@@ -17,7 +17,13 @@ import {
   AUTO_CHECKOUT_DEVICE,
   autoCloseAttendanceRecord,
   findStaleOpenRecords,
+  lockAttendanceRecord,
+  lockStaleOpenRecord,
+  withUserAttendanceLock,
 } from '@/modules/attendance/attendance.repository.js';
+
+/** The close as the service runs it: inside the user's locked transaction. */
+const close = () => withUserAttendanceLock('tenant-1', 'user-1', (db) => autoCloseAttendanceRecord(closeInput, db));
 
 const closeInput = {
   recordId: 'rec-1',
@@ -49,23 +55,45 @@ describe('attendance auto check-out repository guards', () => {
   it('does not write an OUT punch when the record was already closed', async () => {
     clientQuery.mockImplementation(async (sql: string) =>
       /UPDATE attendance_records/.test(sql) ? { rows: [] } : { rows: [] });
-    await expect(autoCloseAttendanceRecord(closeInput)).resolves.toBeNull();
+    await expect(close()).resolves.toBeNull();
     const sqls = clientQuery.mock.calls.map(([s]) => String(s));
     expect(sqls.find((s) => /UPDATE attendance_records/.test(s))).toContain('check_out_time IS NULL');
     expect(sqls.some((s) => /INSERT INTO attendance_punches/.test(s))).toBe(false);
-    expect(sqls).toContain('ROLLBACK');
     expect(release).toHaveBeenCalled();
   });
 
   it('closes the record and writes one system OUT punch in one transaction', async () => {
     clientQuery.mockImplementation(async (sql: string) =>
       /UPDATE attendance_records/.test(sql) ? { rows: [{ id: 'rec-1' }] } : { rows: [] });
-    await expect(autoCloseAttendanceRecord(closeInput)).resolves.toEqual({ id: 'rec-1' });
+    await expect(close()).resolves.toEqual({ id: 'rec-1' });
     const calls = clientQuery.mock.calls.map(([s, v]) => [String(s), v] as const);
     expect(calls[0]?.[0]).toBe('BEGIN');
     const insert = calls.filter(([s]) => /INSERT INTO attendance_punches/.test(s));
     expect(insert).toHaveLength(1);
     expect(insert[0]?.[1]).toEqual(['tenant-1', 'rec-1', '2026-12-07T11:30:00.000Z', AUTO_CHECKOUT_DEVICE]);
+    expect(calls[1]?.[0]).toContain('pg_advisory_xact_lock');
+    expect(calls[1]?.[1]).toEqual(['tenant-1', 'user-1']);
     expect(calls.at(-1)?.[0]).toBe('COMMIT');
+  });
+
+  it('locks the record it re-reads, on the transaction connection', async () => {
+    const before = mockQuery.mock.calls.length;
+    await withUserAttendanceLock('tenant-1', 'user-1', async (db) => {
+      await lockStaleOpenRecord('rec-1', db);
+      await lockAttendanceRecord('user-1', '2026-12-07', 'tenant-1', db);
+    });
+    const reads = clientQuery.mock.calls.map(([s]) => String(s)).filter((s) => s.includes('FROM attendance_records r'));
+    expect(reads).toHaveLength(2);
+    for (const sql of reads) expect(sql).toContain('FOR UPDATE OF r');
+    expect(reads[0]).toContain('r.check_out_time IS NULL');
+    expect(mockQuery.mock.calls.length).toBe(before);
+  });
+
+  it('rolls back and releases the connection when the work fails', async () => {
+    await expect(withUserAttendanceLock('tenant-1', 'user-1', () => Promise.reject(new Error('boom')))).rejects.toThrow('boom');
+    const sqls = clientQuery.mock.calls.map(([s]) => String(s));
+    expect(sqls.at(-1)).toBe('ROLLBACK');
+    expect(sqls).not.toContain('COMMIT');
+    expect(release).toHaveBeenCalled();
   });
 });

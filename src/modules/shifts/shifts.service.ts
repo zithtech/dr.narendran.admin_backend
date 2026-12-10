@@ -632,9 +632,47 @@ export async function updateAssignment(
   if (a.specific_date && data.effectiveTo !== undefined) {
     throw new ValidationError('A single-date assignment has no end date. Cancel it and assign again instead.');
   }
-  const effectiveTo = data.effectiveTo === undefined ? a.effective_to : data.effectiveTo;
-  if (effectiveTo && effectiveTo < a.effective_from) throw new ValidationError('The end date must be on or after the start date.');
-  await repo.setAssignmentEnd(pool, tenantId, id, effectiveTo, data.notes ?? null);
+
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    const active = await repo.lockActiveAssignments(client, tenantId, [a.user_id]);
+    // As it is now, under the lock: it may have been edited or cancelled meanwhile.
+    const current = active.find((x) => x.id === id);
+    if (!current) throw new ValidationError('A cancelled assignment cannot be edited.');
+    const effectiveTo = data.effectiveTo === undefined ? current.effective_to : data.effectiveTo;
+    if (effectiveTo && effectiveTo < current.effective_from) {
+      throw new ValidationError('The end date must be on or after the start date.');
+    }
+
+    // Only the added days can create a new overlap; they follow the same rules as a new assignment.
+    if (current.effective_to && (effectiveTo === null || effectiveTo > current.effective_to)) {
+      const added = { ...current, effective_from: addDays(current.effective_to, 1), effective_to: effectiveTo };
+      const overlapping = active.filter((x) => x.id !== id && coveragesOverlap(x, added));
+      if (overlapping.length > 0) {
+        const shifts = new Map((await repo.listShifts(tenantId)).map((s) => [s.id, s]));
+        const conflicts = overlapping.map((x) => ({
+          assignment_id: x.id,
+          user_id: x.user_id,
+          existing: describeAssignment(x, shifts),
+          incoming: describeAssignment({ ...current, effective_to: effectiveTo }, shifts),
+        }));
+        const more = conflicts.length > 1 ? ` and ${conflicts.length - 1} more` : '';
+        throw new ConflictError(
+          `This end date would overlap another assignment of this person: ${conflicts[0]!.existing}${more}. Choose an earlier end date, or cancel the other assignment first.`,
+          { details: { conflicts } }
+        );
+      }
+    }
+
+    await repo.setAssignmentEnd(client, tenantId, id, effectiveTo, data.notes ?? null);
+    await client.query('COMMIT');
+  } catch (err) {
+    await client.query('ROLLBACK').catch(() => undefined);
+    throw err;
+  } finally {
+    client.release();
+  }
   return repo.getAssignment(tenantId, id);
 }
 

@@ -7,6 +7,7 @@ const state = vi.hoisted(() => ({
   cancelled: [] as string[],
   tx: [] as string[],
   deleted: [] as string[],
+  ended: [] as any[],
   dependents: { assignments: 0, attendance: 0 },
 }));
 
@@ -69,6 +70,11 @@ vi.mock('@/modules/shifts/shifts.repository.js', async () => {
       state.cancelled.push(id);
       return true;
     }),
+    getAssignment: vi.fn(async (_t: string, id: string) => state.existing.find((e) => e.id === id) ?? null),
+    setAssignmentEnd: vi.fn(async (_c: unknown, _t: string, id: string, effectiveTo: string | null, notes: string | null) => {
+      state.ended.push({ id, effectiveTo, notes });
+      return true;
+    }),
     countShiftDependents: vi.fn(async () => state.dependents),
     deleteShift: vi.fn(async (_t: string, id: string) => {
       state.deleted.push(id);
@@ -93,6 +99,59 @@ const existing = (fields: Record<string, unknown>) => ({
   ...fields,
 });
 
+describe('Changing the end date of an assignment', () => {
+  beforeEach(() => {
+    state.existing = [];
+    state.tx = [];
+    state.ended = [];
+    // Morning 1-10 December, then Night 15-20 December, for the same nurse.
+    state.existing.push(existing({ effective_from: '2026-12-01', effective_to: '2026-12-10' }));
+    state.existing.push(existing({ shift_id: 'night', effective_from: '2026-12-15', effective_to: '2026-12-20' }));
+  });
+
+  it.each([['2026-12-15'], ['2026-12-31'], [null]])('refuses an extension to %s that reaches the next assignment', async (effectiveTo) => {
+    const err = await service.updateAssignment('e-1', { effectiveTo }).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(ConflictError);
+    expect((err as ConflictError).message).toContain('night');
+    expect((err as any).details.conflicts).toMatchObject([{ assignment_id: 'e-2' }]);
+    expect(state.ended).toEqual([]);
+    expect(state.tx).toEqual(['BEGIN', 'ROLLBACK']);
+  });
+
+  it('allows an extension into free days', async () => {
+    await service.updateAssignment('e-1', { effectiveTo: '2026-12-14' });
+    expect(state.ended).toEqual([{ id: 'e-1', effectiveTo: '2026-12-14', notes: null }]);
+    expect(state.tx).toEqual(['BEGIN', 'COMMIT']);
+  });
+
+  it('shortening and note edits never conflict, even when an overlap already exists', async () => {
+    state.existing.push(existing({ shift_id: 'evening', effective_from: '2026-12-05', effective_to: '2026-12-08' }));
+    await service.updateAssignment('e-1', { effectiveTo: '2026-12-07' });
+    await service.updateAssignment('e-1', { notes: 'swap' });
+    expect(state.ended).toEqual([
+      { id: 'e-1', effectiveTo: '2026-12-07', notes: null },
+      { id: 'e-1', effectiveTo: '2026-12-10', notes: 'swap' },
+    ]);
+  });
+
+  it('weekly: only the same weekday conflicts', async () => {
+    state.existing = [];
+    state.existing.push(existing({ assignment_type: 'WEEKLY', day_of_week: 1, effective_to: '2026-12-10' }));
+    state.existing.push(existing({ assignment_type: 'WEEKLY', day_of_week: 2, effective_from: '2026-12-11', effective_to: null }));
+    await service.updateAssignment('e-1', { effectiveTo: null });
+    expect(state.ended).toHaveLength(1);
+    state.existing.push(existing({ assignment_type: 'WEEKLY', day_of_week: 1, effective_from: '2026-12-21', effective_to: null }));
+    await expect(service.updateAssignment('e-1', { effectiveTo: null })).rejects.toBeInstanceOf(ConflictError);
+  });
+
+  it('does not edit an assignment that was cancelled while waiting for the lock', async () => {
+    const repo = await import('@/modules/shifts/shifts.repository.js');
+    vi.mocked(repo.lockActiveAssignments).mockResolvedValueOnce([]);
+    await expect(service.updateAssignment('e-1', { effectiveTo: '2026-12-12' })).rejects.toBeInstanceOf(ValidationError);
+    expect(state.ended).toEqual([]);
+  });
+});
+
 describe('Shift assignments', () => {
   beforeEach(() => {
     state.existing = [];
@@ -100,6 +159,7 @@ describe('Shift assignments', () => {
     state.cancelled = [];
     state.tx = [];
     state.deleted = [];
+    state.ended = [];
     state.dependents = { assignments: 0, attendance: 0 };
   });
 

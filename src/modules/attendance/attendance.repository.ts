@@ -1,3 +1,5 @@
+import type { PoolClient } from 'pg';
+
 import { pool } from '@/db/pool.js';
 import type {
   AttendanceDashboardSummary,
@@ -15,6 +17,9 @@ import type {
   UserShiftAssignment,
   UserType,
 } from './attendance.types.js';
+
+/** The shared pool, or the client of a transaction the query must be part of. */
+export type AttendanceDb = typeof pool | PoolClient;
 
 let tablesEnsured = false;
 export const DEFAULT_TENANT_ID = process.env['DEFAULT_TENANT_ID'] || '7718145a-20fb-4c27-89eb-8f1bebf1ab28';
@@ -614,31 +619,79 @@ export async function assignUserShift(data: {
 // Attendance Records Queries
 // ----------------------------------------------------
 
-export async function findAttendanceRecord(
+/**
+ * Runs `fn` in a transaction that holds this user's attendance lock.
+ *
+ * Every write to a user's attendance (punches, manual entries, approved
+ * corrections, automatic check-out) goes through here, so they run one after
+ * the other: totals are always calculated from the punches that are really
+ * there. Inside, read the record with one of the lock...Record functions and
+ * pass `db` to every query; a query on the pool would wait for this
+ * transaction to finish.
+ */
+export async function withUserAttendanceLock<T>(
+  tenantId: string,
   userId: string,
-  dateStr: string,
-  tenantId = DEFAULT_TENANT_ID
-): Promise<AttendanceRecord | null> {
+  fn: (db: PoolClient) => Promise<T>
+): Promise<T> {
+  // Before the transaction: this may run DDL on another connection.
   await ensureAttendanceTables();
-  const query = `
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    // Also covers the first punch of a day, when there is no record to lock yet.
+    await client.query(
+      `SELECT pg_advisory_xact_lock(hashtextextended('attendance:' || lower($1::text) || ':' || lower($2::text), 0))`,
+      [tenantId, userId]
+    );
+    const result = await fn(client);
+    await client.query('COMMIT');
+    return result;
+  } catch (err) {
+    await client.query('ROLLBACK').catch(() => undefined);
+    throw err;
+  } finally {
+    client.release();
+  }
+}
+
+const RECORD_BY_USER_DATE = `
     SELECT r.*, COALESCE(r.shift_name, s.name) as shift_name,
       COALESCE(r.shift_start_time, s.start_time) as shift_start, COALESCE(r.shift_end_time, s.end_time) as shift_end
     FROM attendance_records r
     LEFT JOIN attendance_shifts s ON r.shift_id = s.id
     WHERE r.tenant_id = $1 AND r.user_id = $2 AND r.date = $3
   `;
-  const { rows } = await pool.query(query, [tenantId, userId, dateStr]);
+
+export async function findAttendanceRecord(
+  userId: string,
+  dateStr: string,
+  tenantId = DEFAULT_TENANT_ID
+): Promise<AttendanceRecord | null> {
+  await ensureAttendanceTables();
+  const { rows } = await pool.query(RECORD_BY_USER_DATE, [tenantId, userId, dateStr]);
   return rows[0] || null;
 }
 
-export async function getPunchesForRecord(recordId: string): Promise<AttendancePunch[]> {
+/** Same as findAttendanceRecord, with the record locked until the transaction ends. */
+export async function lockAttendanceRecord(
+  userId: string,
+  dateStr: string,
+  tenantId: string,
+  db: PoolClient
+): Promise<AttendanceRecord | null> {
+  const { rows } = await db.query(`${RECORD_BY_USER_DATE} FOR UPDATE OF r`, [tenantId, userId, dateStr]);
+  return rows[0] || null;
+}
+
+export async function getPunchesForRecord(recordId: string, db: AttendanceDb = pool): Promise<AttendancePunch[]> {
   await ensureAttendanceTables();
   const query = `
     SELECT * FROM attendance_punches
     WHERE attendance_record_id = $1
     ORDER BY punched_at ASC
   `;
-  const { rows } = await pool.query(query, [recordId]);
+  const { rows } = await db.query(query, [recordId]);
   return rows;
 }
 
@@ -650,7 +703,8 @@ export async function insertPunch(
   device?: string | null,
   verificationStatus: 'VERIFIED' | 'OUTSIDE_GEOFENCE' | 'FLAGGED' = 'VERIFIED',
   tenantId = DEFAULT_TENANT_ID,
-  punchedAt?: string | Date | null
+  punchedAt?: string | Date | null,
+  db: AttendanceDb = pool
 ): Promise<AttendancePunch> {
   await ensureAttendanceTables();
   const query = `
@@ -670,16 +724,17 @@ export async function insertPunch(
     verificationStatus,
     punchedAt ?? null,
   ];
-  const { rows } = await pool.query(query, values);
+  const { rows } = await db.query(query, values);
   return rows[0];
 }
 
-export async function clearPunchesForRecord(recordId: string): Promise<void> {
-  await pool.query('DELETE FROM attendance_punches WHERE attendance_record_id = $1::uuid', [recordId]);
+export async function clearPunchesForRecord(recordId: string, db: AttendanceDb = pool): Promise<void> {
+  await db.query('DELETE FROM attendance_punches WHERE attendance_record_id = $1::uuid', [recordId]);
 }
 
 export async function upsertAttendanceRecord(
-  data: Partial<AttendanceRecord> & { userId: string; date: string }
+  data: Partial<AttendanceRecord> & { userId: string; date: string },
+  db: AttendanceDb = pool
 ): Promise<AttendanceRecord> {
   await ensureAttendanceTables();
 
@@ -765,7 +820,7 @@ export async function upsertAttendanceRecord(
     data.shift_status ?? null,
   ];
 
-  const { rows } = await pool.query(query, values);
+  const { rows } = await db.query(query, values);
   return rows[0];
 }
 
@@ -1314,6 +1369,16 @@ export interface StaleOpenAttendanceRecord {
   shift_break_minutes?: number | null;
 }
 
+const STALE_OPEN_SELECT = `
+     SELECT r.id, r.tenant_id, r.user_id, r.date, r.check_in_time, r.total_break_minutes,
+            COALESCE(r.shift_start_time, s.start_time) AS shift_start,
+            COALESCE(r.shift_end_time, s.end_time) AS shift_end,
+            COALESCE(r.shift_break_minutes, s.break_minutes, 0) AS shift_break_minutes
+     FROM attendance_records r
+     LEFT JOIN attendance_shifts s ON r.shift_id = s.id
+     WHERE r.check_in_time IS NOT NULL
+       AND r.check_out_time IS NULL`;
+
 /**
  * Records checked in on a day before `beforeDate` that were never checked out.
  * Optionally limited to one user.
@@ -1326,15 +1391,8 @@ export async function findStaleOpenRecords(
   await ensureAttendanceTables();
   const values: unknown[] = [beforeDate, limit, userId ?? null];
   const { rows } = await pool.query<StaleOpenAttendanceRecord>(
-    `SELECT r.id, r.tenant_id, r.user_id, r.date, r.check_in_time, r.total_break_minutes,
-            COALESCE(r.shift_start_time, s.start_time) AS shift_start,
-            COALESCE(r.shift_end_time, s.end_time) AS shift_end,
-            COALESCE(r.shift_break_minutes, s.break_minutes, 0) AS shift_break_minutes
-     FROM attendance_records r
-     LEFT JOIN attendance_shifts s ON r.shift_id = s.id
-     WHERE r.date < $1::date
-       AND r.check_in_time IS NOT NULL
-       AND r.check_out_time IS NULL
+    `${STALE_OPEN_SELECT}
+       AND r.date < $1::date
        AND ($3::text IS NULL OR r.user_id::text = $3::text)
      ORDER BY r.date ASC
      LIMIT $2`,
@@ -1343,60 +1401,53 @@ export async function findStaleOpenRecords(
   return rows;
 }
 
+/** Re-reads an open record and locks it; null when it was closed or deleted meanwhile. */
+export async function lockStaleOpenRecord(recordId: string, db: PoolClient): Promise<StaleOpenAttendanceRecord | null> {
+  const { rows } = await db.query<StaleOpenAttendanceRecord>(
+    `${STALE_OPEN_SELECT}
+       AND r.id = $1::uuid
+     FOR UPDATE OF r`,
+    [recordId]
+  );
+  return rows[0] ?? null;
+}
+
 /**
- * Closes one open record and writes the matching OUT punch in a single
- * transaction. The UPDATE only matches while check_out_time is still NULL, so
- * a record that was closed meanwhile (by the user, an admin or another
- * instance) is left alone and no duplicate OUT punch is written.
+ * Closes one open record and writes the matching OUT punch. Runs inside the
+ * caller's withUserAttendanceLock transaction, the same one the punches were
+ * read in. The UPDATE only matches while check_out_time is still NULL, so an
+ * already closed record is left alone and no duplicate OUT punch is written.
  */
-export async function autoCloseAttendanceRecord(data: {
-  recordId: string;
-  tenantId: string;
-  checkOutAt: string;
-  workingMinutes: number;
-  breakMinutes: number;
-  overtimeMinutes: number;
-  remark: string;
-}): Promise<AttendanceRecord | null> {
-  await ensureAttendanceTables();
-  const client = await pool.connect();
-  try {
-    await client.query('BEGIN');
-    const { rows } = await client.query(
-      `UPDATE attendance_records SET
-         check_out_time = $2::timestamptz,
-         total_working_minutes = $3,
-         total_break_minutes = $4,
-         overtime_minutes = $5,
-         remarks = CASE WHEN remarks IS NULL OR remarks = '' THEN $6 ELSE remarks || E'\\n' || $6 END,
-         updated_at = NOW()
-       WHERE id = $1::uuid AND check_in_time IS NOT NULL AND check_out_time IS NULL
-       RETURNING *`,
-      [
-        data.recordId,
-        data.checkOutAt,
-        data.workingMinutes,
-        data.breakMinutes,
-        data.overtimeMinutes,
-        data.remark,
-      ]
-    );
-    if (!rows[0]) {
-      await client.query('ROLLBACK');
-      return null;
-    }
-    await client.query(
-      `INSERT INTO attendance_punches (
-         tenant_id, attendance_record_id, punch_type, punched_at, device_info, verification_status
-       ) VALUES ($1::uuid, $2::uuid, 'OUT', $3::timestamptz, $4, 'VERIFIED')`,
-      [data.tenantId, data.recordId, data.checkOutAt, AUTO_CHECKOUT_DEVICE]
-    );
-    await client.query('COMMIT');
-    return rows[0];
-  } catch (err) {
-    await client.query('ROLLBACK').catch(() => undefined);
-    throw err;
-  } finally {
-    client.release();
-  }
+export async function autoCloseAttendanceRecord(
+  data: {
+    recordId: string;
+    tenantId: string;
+    checkOutAt: string;
+    workingMinutes: number;
+    breakMinutes: number;
+    overtimeMinutes: number;
+    remark: string;
+  },
+  db: PoolClient
+): Promise<AttendanceRecord | null> {
+  const { rows } = await db.query(
+    `UPDATE attendance_records SET
+       check_out_time = $2::timestamptz,
+       total_working_minutes = $3,
+       total_break_minutes = $4,
+       overtime_minutes = $5,
+       remarks = CASE WHEN remarks IS NULL OR remarks = '' THEN $6 ELSE remarks || E'\\n' || $6 END,
+       updated_at = NOW()
+     WHERE id = $1::uuid AND check_in_time IS NOT NULL AND check_out_time IS NULL
+     RETURNING *`,
+    [data.recordId, data.checkOutAt, data.workingMinutes, data.breakMinutes, data.overtimeMinutes, data.remark]
+  );
+  if (!rows[0]) return null;
+  await db.query(
+    `INSERT INTO attendance_punches (
+       tenant_id, attendance_record_id, punch_type, punched_at, device_info, verification_status
+     ) VALUES ($1::uuid, $2::uuid, 'OUT', $3::timestamptz, $4, 'VERIFIED')`,
+    [data.tenantId, data.recordId, data.checkOutAt, AUTO_CHECKOUT_DEVICE]
+  );
+  return rows[0];
 }

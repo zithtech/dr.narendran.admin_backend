@@ -13,6 +13,8 @@ const store = vi.hoisted(() => {
     punches: [] as Rec[],
     shift: { id: 'shift-1', start_time: '09:00:00', end_time: '17:00:00', grace_period_minutes: 15 } as Rec | null,
     seq: 0,
+    /** Runs when the attendance lock is acquired: stands in for a change committed by someone else while waiting. */
+    onLock: null as (() => void) | null,
   };
   const nextId = (p: string) => `${p}-${++state.seq}`;
   // Records carry their own shift snapshot (as the real query reads it).
@@ -89,6 +91,23 @@ vi.mock('@/modules/attendance/attendance.repository.js', async (importOriginal) 
       state.punches.push(p);
       return p;
     }),
+    withUserAttendanceLock: vi.fn(async (_t: string, _u: string, fn: (db: unknown) => Promise<unknown>) => {
+      const hook = state.onLock;
+      state.onLock = null;
+      hook?.();
+      return fn({});
+    }),
+    lockAttendanceRecord: vi.fn(async (userId: string, date: string) => {
+      const r = state.records.find((x) => x.user_id === userId && x.date === date);
+      return r ? withShift(r) : null;
+    }),
+    lockStaleOpenRecord: vi.fn(async (id: string) => {
+      const r = state.records.find((x) => x.id === id && x.check_in_time && !x.check_out_time);
+      return r ? withShift(r) : null;
+    }),
+    clearPunchesForRecord: vi.fn(async (id: string) => {
+      state.punches = state.punches.filter((p) => p.attendance_record_id !== id);
+    }),
     getPunchesForRecord: vi.fn(async (id: string) => sortPunches(id)),
     getUserAttendanceHistory: vi.fn(async (userId: string, start: string, end: string) =>
       state.records
@@ -136,6 +155,7 @@ describe('Attendance: sessions never stay open across days', () => {
     vi.useFakeTimers();
     store.state.records = [];
     store.state.punches = [];
+    store.state.onLock = null;
     store.state.shift = { id: 'shift-1', start_time: '09:00:00', end_time: '17:00:00', grace_period_minutes: 15 };
   });
   afterEach(() => {
@@ -277,6 +297,97 @@ describe('Attendance: sessions never stay open across days', () => {
   });
 });
 
+describe('Attendance: changes made while waiting for the lock', () => {
+  const addPunch = (recordId: string, punch_type: string, d: Date) =>
+    store.state.punches.push({ id: store.nextId('p'), attendance_record_id: recordId, punch_type, punched_at: d.toISOString() });
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+    store.state.records = [];
+    store.state.punches = [];
+    store.state.onLock = null;
+    store.state.shift = { id: 'shift-1', start_time: '09:00:00', end_time: '17:00:00', grace_period_minutes: 15 };
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it('auto check-out counts a break that was saved after the record was found', async () => {
+    at(ist('2026-12-07', '09:00:00'));
+    await punch('IN');
+    const rec = recordOn('2026-12-07')!;
+    at(ist('2026-12-08', '09:00:00'));
+    store.state.onLock = () => {
+      addPunch(rec.id, 'BREAK_START', ist('2026-12-07', '12:00:00'));
+      addPunch(rec.id, 'BREAK_END', ist('2026-12-07', '13:00:00'));
+    };
+    expect(await service.closeStaleOpenSessions()).toBe(1);
+    expect(recordOn('2026-12-07')).toMatchObject({ total_working_minutes: 420, total_break_minutes: 60 });
+  });
+
+  it('auto check-out uses a check-in time corrected meanwhile', async () => {
+    at(ist('2026-12-07', '09:00:00'));
+    await punch('IN');
+    const rec = recordOn('2026-12-07')!;
+    at(ist('2026-12-08', '09:00:00'));
+    store.state.onLock = () => {
+      rec.check_in_time = ist('2026-12-07', '11:00:00').toISOString();
+      store.state.punches = [];
+      addPunch(rec.id, 'IN', ist('2026-12-07', '11:00:00'));
+    };
+    expect(await service.closeStaleOpenSessions()).toBe(1);
+    expect(recordOn('2026-12-07')?.total_working_minutes).toBe(360);
+  });
+
+  it('auto check-out leaves a record alone when the user checked out first', async () => {
+    at(ist('2026-12-07', '09:00:00'));
+    await punch('IN');
+    const rec = recordOn('2026-12-07')!;
+    at(ist('2026-12-08', '09:00:00'));
+    store.state.onLock = () => {
+      rec.check_out_time = ist('2026-12-07', '16:00:00').toISOString();
+      rec.total_working_minutes = 420;
+    };
+    expect(await service.closeStaleOpenSessions()).toBe(0);
+    expect(recordOn('2026-12-07')?.total_working_minutes).toBe(420);
+  });
+
+  it.each(['OUT', 'BREAK_START'] as const)('a %s punch is refused when the record was closed meanwhile', async (type) => {
+    at(ist('2026-12-07', '09:00:00'));
+    await punch('IN');
+    const rec = recordOn('2026-12-07')!;
+    at(ist('2026-12-07', '12:00:00'));
+    store.state.onLock = () => {
+      rec.check_out_time = ist('2026-12-07', '11:59:00').toISOString();
+    };
+    await expect(punch(type)).rejects.toThrow('You have already checked out for today.');
+    expect(punchesOf(rec.id)).toEqual(['IN']);
+  });
+
+  it('a second check-in sent at the same time is refused', async () => {
+    at(ist('2026-12-07', '09:00:00'));
+    await punch('IN');
+    const first = store.state.records.pop();
+    store.state.onLock = () => {
+      store.state.records.push(first);
+    };
+    await expect(punch('IN')).rejects.toThrow(/already checked in/i);
+    expect(punchesOf(first.id)).toEqual(['IN']);
+  });
+
+  it('a manual entry replaces the punches under the same lock', async () => {
+    at(ist('2026-12-07', '09:00:00'));
+    await punch('IN');
+    await service.createManualEntry('admin-1', {
+      userId: USER, userType: 'STAFF', date: '2026-12-07', checkInTime: '2026-12-07T08:00:00', checkOutTime: '2026-12-07T16:00:00',
+      status: 'PRESENT', reason: 'Forgot to punch',
+    });
+    const rec = recordOn('2026-12-07')!;
+    expect(rec.total_working_minutes).toBe(480);
+    expect(punchesOf(rec.id)).toEqual(['IN', 'OUT']);
+  });
+});
+
 describe('planAutoCheckout', () => {
   const base = { total_break_minutes: 0, shift_start: '09:00:00', shift_end: '17:00:00' };
   const iso = (d: Date) => d.toISOString();
@@ -319,6 +430,18 @@ describe('planAutoCheckout', () => {
     expect(plan?.checkOutAt).toBe(ist('2026-12-08', '06:00:00').toISOString());
     expect(plan?.workingMinutes).toBe(480);
     expect(plan?.overtimeMinutes).toBe(0);
+  });
+
+  it('a punch inside the night-shift window does not end the window early', () => {
+    const inAt = ist('2026-12-07', '22:00:00');
+    const rec = { ...base, shift_start: '22:00:00', shift_end: '06:00:00', date: '2026-12-07', check_in_time: iso(inAt) };
+    const punches = [p('IN', inAt), p('BREAK_START', ist('2026-12-08', '08:00:00'))];
+    // 22:00-06:00 with grace until 10:00, break at 08:00: still open at 08:01 and 09:59.
+    expect(service.planAutoCheckout(rec, punches, ist('2026-12-08', '08:01:00').getTime())).toBeNull();
+    expect(service.planAutoCheckout(rec, punches, ist('2026-12-08', '09:59:59').getTime())).toBeNull();
+    const plan = service.planAutoCheckout(rec, punches, ist('2026-12-08', '10:00:00').getTime());
+    expect(plan?.checkOutAt).toBe(ist('2026-12-08', '08:00:00').toISOString());
+    expect(plan?.workingMinutes).toBe(600);
   });
 
   it('dates attendance by IST, not by the server clock', () => {

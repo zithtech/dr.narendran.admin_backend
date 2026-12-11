@@ -4,6 +4,7 @@ import { formatAppointmentDateTime } from '@/modules/appointments/appointments.f
 import * as appointmentsRepo from '@/modules/appointments/appointments.repository.js';
 import * as appointmentsService from '@/modules/appointments/appointments.service.js';
 import type { Appointment, AppointmentSlot, DateSlotSummary } from '@/modules/appointments/appointments.types.js';
+import { isActiveDoctorStatus } from '@/modules/doctors/doctorStatus.js';
 import { doctorsService, type FormattedDoctorInfo } from '@/modules/doctors/doctors.service.js';
 import { medicalRecordsService } from '@/modules/medical_records/medicalRecords.service.js';
 import type { MedicalRecord, PrescribedPendingTest } from '@/modules/medical_records/medicalRecords.types.js';
@@ -60,9 +61,7 @@ function getTodayIstDateKey(): string {
 }
 
 function isDoctorActive(doc: FormattedDoctorInfo | null | undefined): doc is FormattedDoctorInfo {
-  if (!doc) return false;
-  const statusUpper = (doc.status || 'ACTIVE').trim().toUpperCase();
-  return statusUpper === 'ACTIVE' && doc.is_active !== false;
+  return Boolean(doc) && isActiveDoctorStatus(doc?.status);
 }
 
 export const patientPortalService = {

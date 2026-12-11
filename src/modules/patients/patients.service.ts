@@ -1,4 +1,5 @@
 import { pool } from '@/db/pool.js';
+import { isActiveDoctorStatus } from '@/modules/doctors/doctorStatus.js';
 import { s3Service } from '@/modules/s3/s3.service.js';
 import { normalizeProfileImageReference } from './patientProfileImage.service.js';
 import { ConflictError, ValidationError } from '@/http/errors.js';
@@ -459,13 +460,13 @@ export class PatientsService {
             .join(', ') || null;
 
       if (data.referred_by === 'DOCTOR' && data.referral_doctor_id) {
-        const docCheck = await client.query<{ status: string | null; is_active: boolean | null }>(
-          `SELECT status, is_active FROM doctors WHERE id = $1 OR user_account_id = $1 LIMIT 1`,
+        const docCheck = await client.query<{ status: string | null }>(
+          `SELECT status FROM doctors WHERE id = $1 OR user_account_id = $1 LIMIT 1`,
           [data.referral_doctor_id],
         );
         if (docCheck.rows.length > 0) {
           const doc = docCheck.rows[0]!;
-          const isDocActive = (!doc.status || String(doc.status).toUpperCase() === 'ACTIVE') && doc.is_active !== false;
+          const isDocActive = isActiveDoctorStatus(doc.status);
           if (!isDocActive) {
             throw new Error('Selected referring doctor is inactive and cannot be assigned.');
           }
@@ -579,14 +580,13 @@ export class PatientsService {
           id: string;
           user_account_id: string | null;
           status: string | null;
-          is_active: boolean | null;
         }>(
-          `SELECT id, user_account_id, status, is_active FROM doctors WHERE id = $1 OR user_account_id = $1 LIMIT 1`,
+          `SELECT id, user_account_id, status FROM doctors WHERE id = $1 OR user_account_id = $1 LIMIT 1`,
           [data.referral_doctor_id],
         );
         if (docCheck.rows.length > 0) {
           const doc = docCheck.rows[0]!;
-          const isDocActive = (!doc.status || String(doc.status).toUpperCase() === 'ACTIVE') && doc.is_active !== false;
+          const isDocActive = isActiveDoctorStatus(doc.status);
           if (!isDocActive) {
             // Only a new or changed referrer has to be active. The patient's
             // existing referrer is kept as history even after that doctor is

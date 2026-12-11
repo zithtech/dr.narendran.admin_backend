@@ -16,7 +16,6 @@ describe('Staff Schema Validation', () => {
     phone: '+91 9876543210',
     email: 'mary@hospital.com',
     role: 'Senior Nurse',
-    shiftTiming: 'Morning',
     joiningDate: '2025-01-15',
   };
 

@@ -26,6 +26,7 @@ export async function ensureStaffTable(): Promise<void> {
         role VARCHAR(100) NOT NULL,
         hospital_id UUID REFERENCES hospitals(id) ON DELETE SET NULL,
         branch_id UUID REFERENCES hospital_branches(id) ON DELETE SET NULL,
+        -- shift_timing / custom_shift_details are no longer used; shifts live in user_shift_assignments.
         shift_timing VARCHAR(100) NOT NULL DEFAULT 'Morning',
         custom_shift_details VARCHAR(255),
         work_days VARCHAR(255) DEFAULT 'Mon,Tue,Wed,Thu,Fri',
@@ -75,7 +76,6 @@ function mapRowToStaffMember(row: any): StaffMember {
     name: row.name,
     phone: row.phone,
     role: row.role,
-    shiftTiming: row.shift_timing || 'Morning',
     joiningDate: row.joining_date ? String(row.joining_date).split('T')[0]! : '',
     status: row.status as StaffStatus,
     documents: docs,
@@ -96,7 +96,6 @@ function mapRowToStaffMember(row: any): StaffMember {
   if (row.hospital_name) staff.hospitalName = row.hospital_name;
   if (row.branch_id) staff.branchId = row.branch_id;
   if (row.branch_name) staff.branchName = row.branch_name;
-  if (row.custom_shift_details) staff.customShiftDetails = row.custom_shift_details;
   const workDaysVal: string[] | string = row.work_days
     ? typeof row.work_days === 'string' && row.work_days.includes(',')
       ? row.work_days.split(',').map((d: string) => d.trim())
@@ -153,11 +152,6 @@ export async function getAllStaff(filters?: StaffFilterParams): Promise<StaffMem
     conditions.push(`s.branch_id = $${values.length}`);
   }
 
-  if (filters?.shiftTiming && filters.shiftTiming !== 'all') {
-    values.push(filters.shiftTiming);
-    conditions.push(`s.shift_timing = $${values.length}`);
-  }
-
   if (filters?.search && filters.search.trim()) {
     values.push(`%${filters.search.trim()}%`);
     const pIndex = values.length;
@@ -209,8 +203,6 @@ export async function createStaff(input: CreateStaffInput): Promise<StaffMember>
   const staffCode = await generateStaffCode();
   const hospitalId = input.hospitalId || input.hospital_id || null;
   const branchId = input.branchId || input.branch_id || null;
-  const shiftTiming = input.shiftTiming || input.shift_timing || 'Morning';
-  const customShiftDetails = input.customShiftDetails || input.custom_shift_details || null;
   const rawWorkDays = input.workDays ?? input.work_days;
   const workDaysStr = Array.isArray(rawWorkDays)
     ? rawWorkDays.join(',')
@@ -244,8 +236,6 @@ export async function createStaff(input: CreateStaffInput): Promise<StaffMember>
       role,
       hospital_id,
       branch_id,
-      shift_timing,
-      custom_shift_details,
       work_days,
       joining_date,
       status,
@@ -254,7 +244,7 @@ export async function createStaff(input: CreateStaffInput): Promise<StaffMember>
       created_at,
       updated_at
     ) VALUES (
-      $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, '[]'::jsonb, NOW(), NOW()
+      $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, '[]'::jsonb, NOW(), NOW()
     ) RETURNING *
   `;
 
@@ -272,8 +262,6 @@ export async function createStaff(input: CreateStaffInput): Promise<StaffMember>
     input.role.trim(),
     hospitalId,
     branchId,
-    shiftTiming,
-    customShiftDetails,
     workDaysStr,
     joiningDate,
     status,
@@ -352,16 +340,6 @@ export async function updateStaff(id: string, input: UpdateStaffInput): Promise<
   if (effectiveBranchId !== undefined) {
     values.push(effectiveBranchId || null);
     updates.push(`branch_id = $${values.length}`);
-  }
-  const effectiveShiftTiming = input.shiftTiming ?? input.shift_timing;
-  if (effectiveShiftTiming !== undefined) {
-    values.push(effectiveShiftTiming);
-    updates.push(`shift_timing = $${values.length}`);
-  }
-  const effectiveCustomShift = input.customShiftDetails ?? input.custom_shift_details;
-  if (effectiveCustomShift !== undefined) {
-    values.push(effectiveCustomShift || null);
-    updates.push(`custom_shift_details = $${values.length}`);
   }
   const effectiveWorkDays = input.workDays ?? input.work_days;
   if (effectiveWorkDays !== undefined) {

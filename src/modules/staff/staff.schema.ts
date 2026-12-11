@@ -50,8 +50,6 @@ export const createStaffSchema = z.object({
   role: staffRoleSchema,
   hospitalId: z.string().uuid('Invalid hospital ID').optional().nullable(),
   branchId: z.string().uuid('Invalid branch ID').optional().nullable(),
-  shiftTiming: z.string().optional().default('Morning'),
-  customShiftDetails: z.string().optional(),
   workDays: z.array(z.string()).optional(),
   joiningDate: staffJoiningDateSchema.optional(),
   status: staffStatusSchema,

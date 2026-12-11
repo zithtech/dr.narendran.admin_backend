@@ -641,7 +641,7 @@ export async function savePrescription(req: Request, res: Response): Promise<voi
   }
   if (!doctorId) {
     const { pool: pInst } = await import('@/db/pool.js');
-    const defDoc = await pInst.query('SELECT id FROM doctors WHERE is_active = true LIMIT 1');
+    const defDoc = await pInst.query("SELECT id FROM doctors WHERE UPPER(COALESCE(status, 'ACTIVE')) = 'ACTIVE' LIMIT 1");
     doctorId = defDoc.rows[0]?.id || null;
   }
 
@@ -1774,7 +1774,7 @@ export async function doctorBulkReschedule(
     return;
   }
 
-  let availableSlots = daySummary.slots.filter(s => !s.isBooked);
+  let availableSlots = daySummary.slots.filter(s => !s.isBooked && !s.isPast);
   if (startTime) {
     // find index of the slot with this start time
     const idx = availableSlots.findIndex(s => s.slotTime === startTime);

@@ -110,7 +110,7 @@ describe('Patient Portal RBAC, Doctor Listing, Slots & Appointment Booking', () 
   });
 
   describe('Doctor listing (active only)', () => {
-    it('filters out inactive doctors even if status or is_active is false', async () => {
+    it('lists doctors by status only, ignoring the legacy is_active flag', async () => {
       vi.mocked(doctorsService.getAllDoctors).mockResolvedValue([
         {
           id: DOCTOR_UUID,
@@ -147,8 +147,8 @@ describe('Patient Portal RBAC, Doctor Listing, Slots & Appointment Booking', () 
           is_active: true,
         },
         {
-          id: 'doc-inactive-2',
-          name: 'Dr. Deactivated Flag',
+          id: 'doc-stale-flag',
+          name: 'Dr. Stale Flag',
           specialty: 'Cardiology',
           clinic: 'Main Hospital',
           rating: '4.8',
@@ -166,8 +166,7 @@ describe('Patient Portal RBAC, Doctor Listing, Slots & Appointment Booking', () 
       ]);
 
       const result = await patientPortalService.getActiveDoctors();
-      expect(result).toHaveLength(1);
-      expect(result[0]?.name).toBe('Dr. Active One');
+      expect(result.map((d) => d.name)).toEqual(['Dr. Active One', 'Dr. Stale Flag']);
     });
   });
 

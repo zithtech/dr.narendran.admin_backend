@@ -174,7 +174,6 @@ export const DoctorsController = {
           doctor.clinic_address ||
           [address_line_1, address_line_2, city, state, pincode].filter(Boolean).join(', ');
         const years_of_experience = data.experienceYears !== undefined ? data.experienceYears : (data.years_of_experience || data.yearsOfExperience || doctor.years_of_experience);
-        const is_active = data.is_active !== undefined ? data.is_active : doctor.is_active;
         const profile_image_url = data.profile_image_url !== undefined ? data.profile_image_url : (data.profileImageUrl !== undefined ? data.profileImageUrl : doctor.profile_image_url);
         const podcast_url = data.podcast_url !== undefined ? data.podcast_url : (data.podcastUrl !== undefined ? data.podcastUrl : doctor.podcast_url);
         const gender = data.gender !== undefined ? data.gender : doctor.gender;
@@ -198,7 +197,6 @@ export const DoctorsController = {
           state,
           pincode,
           years_of_experience,
-          is_active: is_active !== undefined && is_active !== null ? is_active : true,
           profile_image_url,
           podcast_url,
           gender,
@@ -866,7 +864,6 @@ export const DoctorsController = {
         profile_image_url: data.profile_image_url || null,
         podcast_url: data.podcast_url || null,
         gender: data.gender || null,
-        is_active: data.is_active !== undefined ? data.is_active : true,
       };
       const doctor = await doctorsService.createDoctor(cleanData);
       res.status(201).json({ status: 'success', data: doctor });
@@ -915,7 +912,6 @@ export const DoctorsController = {
         profile_image_url: data.profile_image_url || null,
         podcast_url: data.podcast_url || null,
         gender: data.gender || null,
-        is_active: data.is_active !== undefined ? data.is_active : true,
       };
       const doctor = await doctorsService.updateDoctor({ id, ...cleanData });
       if (!doctor) {

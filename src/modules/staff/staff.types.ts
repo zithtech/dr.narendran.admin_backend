@@ -31,8 +31,6 @@ export interface StaffMember {
   hospitalName?: string;
   branchId?: string;
   branchName?: string;
-  shiftTiming: string;
-  customShiftDetails?: string;
   workDays?: string[] | string;
   work_days?: string[] | string;
   joiningDate: string;
@@ -60,10 +58,6 @@ export interface CreateStaffInput {
   hospital_id?: string;
   branchId?: string;
   branch_id?: string;
-  shiftTiming?: string;
-  shift_timing?: string;
-  customShiftDetails?: string;
-  custom_shift_details?: string;
   workDays?: string[] | string;
   work_days?: string[] | string;
   joiningDate?: string;
@@ -89,10 +83,6 @@ export interface UpdateStaffInput {
   hospital_id?: string;
   branchId?: string;
   branch_id?: string;
-  shiftTiming?: string;
-  shift_timing?: string;
-  customShiftDetails?: string;
-  custom_shift_details?: string;
   workDays?: string[] | string;
   work_days?: string[] | string;
   joiningDate?: string;
@@ -106,6 +96,5 @@ export interface StaffFilterParams {
   role?: string;
   hospitalId?: string;
   branchId?: string;
-  shiftTiming?: string;
   status?: StaffStatus | 'ALL';
 }

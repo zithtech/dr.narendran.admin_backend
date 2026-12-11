@@ -11,6 +11,7 @@ const store = vi.hoisted(() => {
   const state = {
     records: [] as Rec[],
     punches: [] as Rec[],
+    requests: [] as Rec[],
     shift: { id: 'shift-1', start_time: '09:00:00', end_time: '17:00:00', grace_period_minutes: 15 } as Rec | null,
     seq: 0,
     /** Runs when the attendance lock is acquired: stands in for a change committed by someone else while waiting. */
@@ -104,6 +105,20 @@ vi.mock('@/modules/attendance/attendance.repository.js', async (importOriginal) 
     lockStaleOpenRecord: vi.fn(async (id: string) => {
       const r = state.records.find((x) => x.id === id && x.check_in_time && !x.check_out_time);
       return r ? withShift(r) : null;
+    }),
+    deletePunches: vi.fn(async (ids: string[]) => {
+      state.punches = state.punches.filter((p) => !ids.includes(p.id));
+    }),
+    findRegularization: vi.fn(async (id: string) => state.requests.find((r) => r.id === id) ?? null),
+    updateRegularizationStatus: vi.fn(async (id: string, status: string) =>
+      Object.assign(state.requests.find((r) => r.id === id), { status })),
+    createRegularizationRequest: vi.fn(async (d: any) => {
+      const r = {
+        id: nextId('req'), tenant_id: d.tenantId ?? actual.DEFAULT_TENANT_ID, user_id: d.userId, date: d.date,
+        requested_check_in: d.requestedCheckIn, requested_check_out: d.requestedCheckOut, reason: d.reason, status: 'PENDING',
+      };
+      state.requests.push(r);
+      return r;
     }),
     clearPunchesForRecord: vi.fn(async (id: string) => {
       state.punches = state.punches.filter((p) => p.attendance_record_id !== id);
@@ -385,6 +400,120 @@ describe('Attendance: changes made while waiting for the lock', () => {
     const rec = recordOn('2026-12-07')!;
     expect(rec.total_working_minutes).toBe(480);
     expect(punchesOf(rec.id)).toEqual(['IN', 'OUT']);
+  });
+});
+
+describe('Attendance: approved corrections', () => {
+  const DAY = '2026-12-07';
+  const NIGHT = { id: 'shift-2', start_time: '22:00:00', end_time: '06:00:00', grace_period_minutes: 15 };
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+    store.state.records = [];
+    store.state.punches = [];
+    store.state.requests = [];
+    store.state.onLock = null;
+    store.state.shift = { id: 'shift-1', start_time: '09:00:00', end_time: '17:00:00', grace_period_minutes: 15 };
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  const submit = (requestedCheckIn: string, requestedCheckOut: string) =>
+    service.submitRegularization({
+      userId: USER, date: DAY, requestType: 'CORRECTION', requestedCheckIn, requestedCheckOut, reason: 'Wrong time',
+    });
+  const correct = async (checkIn: string, checkOut: string) => {
+    const request = await submit(checkIn, checkOut);
+    await service.reviewRegularization(request.id, 'APPROVED', 'admin-1');
+    return recordOn(DAY)!;
+  };
+  const punchAt = async (type: 'IN' | 'OUT' | 'BREAK_START' | 'BREAK_END', time: string, date = DAY) => {
+    at(ist(date, time));
+    await punch(type);
+  };
+
+  it('auto check-out counts from the corrected check-in', async () => {
+    await punchAt('IN', '09:00:00');
+    const rec = await correct('11:00', '');
+    expect(rec.check_out_time).toBeNull();
+    at(ist('2026-12-08', '09:00:00'));
+    expect(await service.closeStaleOpenSessions()).toBe(1);
+    expect(recordOn(DAY)).toMatchObject({ total_working_minutes: 360, overtime_minutes: 0 });
+    expect(punchesOf(rec.id)).toEqual(['IN', 'OUT']);
+  });
+
+  it('manual check-out counts from the corrected check-in', async () => {
+    await punchAt('IN', '09:00:00');
+    await correct('11:00', '');
+    await punchAt('OUT', '17:00:00');
+    expect(recordOn(DAY)?.total_working_minutes).toBe(360);
+  });
+
+  it('correcting one side of a finished day recounts the hours and overtime', async () => {
+    await punchAt('IN', '09:00:00');
+    await punchAt('BREAK_START', '12:00:00');
+    await punchAt('BREAK_END', '13:00:00');
+    await punchAt('OUT', '17:00:00');
+    expect(await correct('', '19:00')).toMatchObject({ total_working_minutes: 540, total_break_minutes: 60, overtime_minutes: 60 });
+    expect(await correct('10:00', '')).toMatchObject({ total_working_minutes: 480, total_break_minutes: 60, overtime_minutes: 0 });
+  });
+
+  it('replaces the check-out the system wrote', async () => {
+    await punchAt('IN', '09:00:00');
+    at(ist('2026-12-08', '09:00:00'));
+    await service.closeStaleOpenSessions();
+    const rec = await correct('', '15:00');
+    expect(rec.total_working_minutes).toBe(360);
+    expect(punchesOf(rec.id)).toEqual(['IN', 'OUT']);
+  });
+
+  it('creates the record and its punches for a day that was never punched', async () => {
+    at(ist('2026-12-08', '09:00:00'));
+    const rec = await correct('09:00', '17:00');
+    expect(rec.total_working_minutes).toBe(480);
+    expect(punchesOf(rec.id)).toEqual(['IN', 'OUT']);
+  });
+
+  it('refuses a check-out before the check-in, when submitted and when approved', async () => {
+    await punchAt('IN', '09:00:00');
+    await expect(submit('', '08:00')).rejects.toThrow('Check-out must be after the check-in.');
+    const request = await submit('', '10:00');
+    recordOn(DAY)!.check_in_time = ist(DAY, '11:00:00').toISOString();
+    await expect(service.reviewRegularization(request.id, 'APPROVED', 'admin-1')).rejects.toThrow(/must be after/);
+  });
+
+  it('reads an early check-out on a night shift as the next morning', async () => {
+    store.state.shift = NIGHT;
+    await punchAt('IN', '22:00:00');
+    expect((await submit('', '05:30')).requested_check_out).toBe('2026-12-08T05:30+05:30');
+  });
+
+  it('a rejected request changes nothing', async () => {
+    await punchAt('IN', '09:00:00');
+    const request = await submit('11:00', '');
+    await service.reviewRegularization(request.id, 'REJECTED', 'admin-1');
+    expect(recordOn(DAY)?.check_in_time).toBe(ist(DAY, '09:00:00').toISOString());
+  });
+});
+
+describe('correctPunches', () => {
+  const ms = (time: string) => ist('2026-12-07', time).getTime();
+  const p = (punch_type: string, time: string) =>
+    ({ id: `${punch_type}-${time}`, punch_type, punched_at: new Date(ms(time)).toISOString() }) as never;
+  const minutes = (punches: never[], checkIn: string, checkOut: string) =>
+    service.calculatePunchDurations(service.correctPunches(punches, ms(checkIn), ms(checkOut)) as never);
+
+  it('counts only the part of a break that is inside the corrected times', () => {
+    const day = [p('IN', '09:00:00'), p('BREAK_START', '10:30:00'), p('BREAK_END', '11:30:00'), p('OUT', '17:00:00')];
+    expect(minutes(day, '11:00:00', '17:00:00')).toMatchObject({ liveWorkingMinutes: 330, completedBreakMinutes: 30 });
+    expect(minutes(day, '09:00:00', '11:00:00')).toMatchObject({ liveWorkingMinutes: 90, completedBreakMinutes: 30 });
+    expect(minutes(day, '12:00:00', '17:00:00')).toMatchObject({ liveWorkingMinutes: 300, completedBreakMinutes: 0 });
+  });
+
+  it('keeps the original punch when its time did not change', () => {
+    const result = service.correctPunches([p('IN', '09:00:00'), p('OUT', '16:00:00')], ms('09:00:00'), ms('17:00:00'));
+    expect(result.map((x) => x.id)).toEqual(['IN-09:00:00', undefined]);
   });
 });
 

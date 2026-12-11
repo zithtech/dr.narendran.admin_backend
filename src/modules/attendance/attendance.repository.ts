@@ -732,6 +732,10 @@ export async function clearPunchesForRecord(recordId: string, db: AttendanceDb =
   await db.query('DELETE FROM attendance_punches WHERE attendance_record_id = $1::uuid', [recordId]);
 }
 
+export async function deletePunches(punchIds: string[], db: AttendanceDb = pool): Promise<void> {
+  await db.query('DELETE FROM attendance_punches WHERE id = ANY($1::uuid[])', [punchIds]);
+}
+
 export async function upsertAttendanceRecord(
   data: Partial<AttendanceRecord> & { userId: string; date: string },
   db: AttendanceDb = pool
@@ -1329,11 +1333,18 @@ export async function getAllRegularizations(
   return rows;
 }
 
+export async function findRegularization(id: string): Promise<AttendanceRegularization | null> {
+  await ensureAttendanceTables();
+  const { rows } = await pool.query('SELECT * FROM attendance_regularizations WHERE id = $1', [id]);
+  return rows[0] || null;
+}
+
 export async function updateRegularizationStatus(
   id: string,
   status: RegularizationStatus,
   reviewerId: string,
-  rejectionReason?: string
+  rejectionReason?: string,
+  db: AttendanceDb = pool
 ): Promise<AttendanceRegularization | null> {
   await ensureAttendanceTables();
   const query = `
@@ -1346,7 +1357,7 @@ export async function updateRegularizationStatus(
     WHERE id = $1
     RETURNING *
   `;
-  const { rows } = await pool.query(query, [id, status, reviewerId, rejectionReason ?? null]);
+  const { rows } = await db.query(query, [id, status, reviewerId, rejectionReason ?? null]);
   return rows[0] || null;
 }
 

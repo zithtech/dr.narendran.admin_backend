@@ -710,19 +710,7 @@ async function recordPunch(
         ? record.status
         : 'PRESENT';
 
-    // Overtime against the shift this record was worked under (its snapshot),
-    // excluding the shift's break. No shift, no overtime.
-    let overtimeMinutes = 0;
-    if (record.shift_start_time && record.shift_end_time) {
-      const expectedMinutes = shiftTiming(
-        record.shift_start_time,
-        record.shift_end_time,
-        record.shift_break_minutes ?? 0
-      ).workingMinutes;
-      if (workingMinutes > expectedMinutes) {
-        overtimeMinutes = workingMinutes - expectedMinutes;
-      }
-    }
+    const overtimeMinutes = overtimeAgainstShift(record, workingMinutes);
 
     record = await repository.upsertAttendanceRecord({
       tenant_id: tenantId,
@@ -1025,6 +1013,16 @@ export async function assignUserShift(data: {
 }
 
 // Regularization
+const isClockTime = (value?: string | null) => /^([01]\d|2[0-3]):[0-5]\d(:[0-5]\d)?$/.test(value?.trim() ?? '');
+
+/** The form sends a clock time ("11:00") or an empty string; a full timestamp is accepted too. */
+function requestedTimeToIso(date: string, value?: string | null): string | null {
+  if (!value?.trim()) return null;
+  const iso = normalizeToIsoWithTz(isClockTime(value) ? `${date}T${value.trim()}` : value);
+  if (!iso || Number.isNaN(new Date(iso).getTime())) throw new BadRequestError('Invalid check-in or check-out time.');
+  return iso;
+}
+
 export async function submitRegularization(data: {
   userId: string;
   recordId?: string | null | undefined;
@@ -1038,7 +1036,25 @@ export async function submitRegularization(data: {
   if (!data.reason || !data.reason.trim()) {
     throw new BadRequestError('Reason is required for attendance regularization.');
   }
-  return repository.createRegularizationRequest(data);
+
+  const requestedCheckIn = requestedTimeToIso(data.date, data.requestedCheckIn);
+  let requestedCheckOut = requestedTimeToIso(data.date, data.requestedCheckOut);
+  if (requestedCheckOut) {
+    const tenantId = data.tenantId ?? repository.DEFAULT_TENANT_ID;
+    const record = await repository.findAttendanceRecord(data.userId, data.date, tenantId);
+    const checkInMs = toMs(requestedCheckIn ?? record?.check_in_time);
+    if (checkInMs !== null && new Date(requestedCheckOut).getTime() <= checkInMs) {
+      // A bare "06:30" on a night shift means the next morning.
+      const shift = record?.shift_start_time
+        ? shiftInfoFromRecord(record)
+        : shiftInfoFromResolved(await resolveShiftForUser(data.userId, data.date, tenantId));
+      if (!isClockTime(data.requestedCheckOut) || !shift?.crosses_midnight) {
+        throw new BadRequestError('Check-out must be after the check-in.');
+      }
+      requestedCheckOut = requestedTimeToIso(addCalendarDays(data.date, 1), data.requestedCheckOut);
+    }
+  }
+  return repository.createRegularizationRequest({ ...data, requestedCheckIn, requestedCheckOut });
 }
 
 export async function getMyRegularizations(
@@ -1061,36 +1077,120 @@ export async function reviewRegularization(
   reviewerId: string,
   rejectionReason?: string | undefined
 ): Promise<AttendanceRegularization> {
-  const updated = await repository.updateRegularizationStatus(id, status, reviewerId, rejectionReason);
-  if (!updated) throw new NotFoundError('Regularization request not found.');
+  const request = await repository.findRegularization(id);
+  if (!request) throw new NotFoundError('Regularization request not found.');
+  const profile = status === 'APPROVED' ? await repository.getUserProfile(request.user_id) : null;
 
-  // If approved, update or create the attendance record
-  if (status === 'APPROVED' && updated.date) {
-    let workingMinutes = 0;
-    if (updated.requested_check_in && updated.requested_check_out) {
-      const inMs = new Date(updated.requested_check_in).getTime();
-      const outMs = new Date(updated.requested_check_out).getTime();
-      workingMinutes = Math.max(0, Math.floor((outMs - inMs) / 60000));
+  // The decision, the record and its punches are saved together, or not at all.
+  return repository.withUserAttendanceLock(request.tenant_id, request.user_id, async (db) => {
+    const updated = await repository.updateRegularizationStatus(id, status, reviewerId, rejectionReason, db);
+    if (!updated) throw new NotFoundError('Regularization request not found.');
+    if (status === 'APPROVED' && updated.date) {
+      await applyCorrection(updated, reviewerId, profile?.userType, db);
     }
+    return updated;
+  });
+}
 
-    await repository.withUserAttendanceLock(updated.tenant_id, updated.user_id, (db) =>
-      repository.upsertAttendanceRecord(
-        {
-          tenant_id: updated.tenant_id,
-          userId: updated.user_id,
-          date: updated.date,
-          check_in_time: updated.requested_check_in ?? null,
-          check_out_time: updated.requested_check_out ?? null,
-          total_working_minutes: workingMinutes,
-          status: 'PRESENT',
-          is_manual_entry: true,
-          manual_reason: `Regularization approved: ${updated.reason}`,
-          approved_by: reviewerId,
-        },
-        db
-      )
-    );
+/** Writes an approved correction to the record and to the punches its hours are counted from. */
+async function applyCorrection(
+  request: AttendanceRegularization,
+  reviewerId: string,
+  userType: UserType | undefined,
+  db: PoolClient
+): Promise<void> {
+  const existing = await repository.lockAttendanceRecord(request.user_id, request.date, request.tenant_id, db);
+  // A side the request leaves empty keeps the time already recorded.
+  const checkInMs = toMs(request.requested_check_in ?? existing?.check_in_time);
+  const checkOutMs = toMs(request.requested_check_out ?? existing?.check_out_time);
+  if (checkInMs !== null && checkOutMs !== null && checkOutMs <= checkInMs) {
+    throw new BadRequestError('The corrected check-out must be after the check-in.');
   }
 
-  return updated;
+  const punches = existing ? await repository.getPunchesForRecord(existing.id, db) : [];
+  const corrected = correctPunches(punches, checkInMs, checkOutMs);
+  const durations = calculatePunchDurations(corrected as AttendancePunch[]);
+  // An open day has no total yet; it is counted at check-out.
+  const workingMinutes = checkOutMs === null ? 0 : durations.liveWorkingMinutes;
+
+  const record = await repository.upsertAttendanceRecord(
+    {
+      tenant_id: request.tenant_id,
+      userId: request.user_id,
+      user_type: existing?.user_type ?? userType ?? 'STAFF',
+      date: request.date,
+      check_in_time: toIso(checkInMs),
+      check_out_time: toIso(checkOutMs),
+      total_working_minutes: workingMinutes,
+      total_break_minutes: durations.completedBreakMinutes,
+      overtime_minutes: existing ? overtimeAgainstShift(existing, workingMinutes) : 0,
+      status: 'PRESENT',
+      check_in_method: existing?.check_in_method ?? 'WEB_PORTAL',
+      is_manual_entry: true,
+      manual_reason: `Regularization approved: ${request.reason}`,
+      approved_by: reviewerId,
+    },
+    db
+  );
+
+  const kept = new Set(corrected.map((p) => p.id));
+  const removed = punches.filter((p) => !kept.has(p.id)).map((p) => p.id);
+  if (removed.length > 0) await repository.deletePunches(removed, db);
+  for (const p of corrected) {
+    if (p.id) continue;
+    await repository.insertPunch(
+      record.id, p.punch_type, null, null, 'Approved Correction', 'VERIFIED', record.tenant_id, p.punched_at, db
+    );
+  }
+}
+
+const toMs = (value: string | Date | null | undefined): number | null =>
+  value ? new Date(value).getTime() : null;
+const toIso = (ms: number | null): string | null => (ms === null ? null : new Date(ms).toISOString());
+
+type CorrectedPunch = Pick<AttendancePunch, 'punch_type' | 'punched_at'> & { id?: string };
+
+/**
+ * The day's punches with its check-in and check-out moved to the given times.
+ * Punches between them stay as they are; those outside are dropped. A break that
+ * was running at the new check-in starts there, and one still running at the new
+ * check-out ends there. Entries without an id are new.
+ */
+export function correctPunches(
+  punches: AttendancePunch[],
+  checkInMs: number | null,
+  checkOutMs: number | null
+): CorrectedPunch[] {
+  const at = (p: AttendancePunch) => new Date(p.punched_at).getTime();
+  const middle = punches.filter((p) => !Number.isNaN(at(p))).sort((a, b) => at(a) - at(b));
+  const oldIn = middle[0]?.punch_type === 'IN' ? middle.shift() : undefined;
+  const oldOut = middle[middle.length - 1]?.punch_type === 'OUT' ? middle.pop() : undefined;
+
+  const result: CorrectedPunch[] = [];
+  const boundary = (type: 'IN' | 'OUT', ms: number, old: AttendancePunch | undefined) =>
+    result.push(old && at(old) === ms ? old : { punch_type: type, punched_at: new Date(ms).toISOString() });
+
+  if (checkInMs !== null) {
+    boundary('IN', checkInMs, oldIn);
+    const lastBefore = middle.filter((p) => at(p) <= checkInMs).pop();
+    if (lastBefore?.punch_type === 'BREAK_START') {
+      // 1 ms later, because punches are ordered by time and IN has to come first.
+      result.push({ punch_type: 'BREAK_START', punched_at: new Date(checkInMs + 1).toISOString() });
+    }
+  }
+  result.push(
+    ...middle.filter((p) => (checkInMs === null || at(p) > checkInMs) && (checkOutMs === null || at(p) < checkOutMs))
+  );
+  if (checkOutMs !== null) boundary('OUT', checkOutMs, oldOut);
+  return result;
+}
+
+/** Overtime against the shift the record was worked under (its snapshot), without the break. No shift, no overtime. */
+function overtimeAgainstShift(
+  record: Pick<AttendanceRecord, 'shift_start_time' | 'shift_end_time' | 'shift_break_minutes'>,
+  workingMinutes: number
+): number {
+  if (!record.shift_start_time || !record.shift_end_time) return 0;
+  const expected = shiftTiming(record.shift_start_time, record.shift_end_time, record.shift_break_minutes ?? 0);
+  return Math.max(0, workingMinutes - expected.workingMinutes);
 }

@@ -1,3 +1,5 @@
+import type { PoolClient } from 'pg';
+
 import type {
   AttendanceDashboardSummary,
   AttendanceFilterParams,
@@ -15,13 +17,50 @@ import type {
 } from './attendance.types.js';
 import * as repository from './attendance.repository.js';
 import { BadRequestError, NotFoundError } from '@/http/errors.js';
+import { logger } from '@/lib/logger.js';
+import { addDays as addCalendarDays, resolveShiftForUser, shiftTiming } from '@/modules/shifts/shifts.resolver.js';
+import type { ResolvedShift, ShiftResolutionStatus } from '@/modules/shifts/shifts.types.js';
+
+/**
+ * Attendance days follow Indian Standard Time, like the rest of the app
+ * (appointments, reminders). Using the server's own clock made the day boundary
+ * depend on where the server runs: on a UTC server, check-ins between 00:00 and
+ * 05:30 IST landed on the previous day's record.
+ */
+export const ATTENDANCE_TIME_ZONE = 'Asia/Kolkata';
+
+/** YYYY-MM-DD of the given instant in the attendance time zone. */
+export function getAttendanceDateStr(at: Date = new Date()): string {
+  return at.toLocaleDateString('en-CA', { timeZone: ATTENDANCE_TIME_ZONE });
+}
 
 function getTodayDateStr(): string {
-  const now = new Date();
-  const year = now.getFullYear();
-  const month = String(now.getMonth() + 1).padStart(2, '0');
-  const day = String(now.getDate()).padStart(2, '0');
-  return `${year}-${month}-${day}`;
+  return getAttendanceDateStr();
+}
+
+/** Offset (ms) of the attendance time zone from UTC at the given instant. */
+function zoneOffsetMs(utcMs: number): number {
+  const parts = new Intl.DateTimeFormat('en-US', {
+    timeZone: ATTENDANCE_TIME_ZONE,
+    hourCycle: 'h23',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+  }).formatToParts(new Date(utcMs));
+  const get = (type: string) => Number(parts.find((p) => p.type === type)?.value ?? 0);
+  const asUtc = Date.UTC(get('year'), get('month') - 1, get('day'), get('hour'), get('minute'), get('second'));
+  return asUtc - Math.floor(utcMs / 1000) * 1000;
+}
+
+/** UTC instant (ms) of a wall-clock date and time in the attendance time zone. */
+export function attendanceWallClockToUtcMs(dateStr: string, timeStr: string, addDays = 0): number {
+  const [y = 0, m = 1, d = 1] = dateStr.split('-').map(Number);
+  const [hh = 0, mi = 0, ss = 0] = timeStr.split(':').map((v) => Math.floor(Number(v)));
+  const guess = Date.UTC(y, m - 1, d + addDays, hh, mi, ss);
+  return guess - zoneOffsetMs(guess);
 }
 
 export function calculatePunchDurations(
@@ -102,6 +141,301 @@ export function calculatePunchDurations(
   };
 }
 
+// ----------------------------------------------------
+// Automatic check-out of sessions left open on a past day
+// ----------------------------------------------------
+
+export const AUTO_CHECKOUT_REMARK =
+  'Automatically checked out at the end of the working day (no check-out was recorded).';
+
+/**
+ * A night shift ends the next morning; its user still has this long after the
+ * shift end to check out themselves before the system closes the session (at
+ * the shift end time).
+ */
+export const OVERNIGHT_CHECKOUT_WINDOW_MS = 4 * 60 * 60 * 1000;
+
+export interface AutoCheckoutPlan {
+  checkOutAt: string;
+  workingMinutes: number;
+  breakMinutes: number;
+  overtimeMinutes: number;
+}
+
+/**
+ * Works out how a session left open on `record.date` is closed:
+ * - at the end of that day's shift, when the shift ends after the last punch
+ *   (a shift whose end is not after its start runs past midnight and ends the next day);
+ * - otherwise at 23:59:59 of that day (attendance time zone);
+ * - never before the last punch.
+ * Hours are counted from that day's punches only, so nothing carries into the
+ * next day. Returns null while the working day is not over yet (e.g. a night
+ * shift still running), so the session stays open. A night shift also stays open
+ * for OVERNIGHT_CHECKOUT_WINDOW_MS after its end, whatever was punched meanwhile.
+ */
+export function planAutoCheckout(
+  record: Pick<
+    repository.StaleOpenAttendanceRecord,
+    'date' | 'check_in_time' | 'total_break_minutes' | 'shift_start' | 'shift_end' | 'shift_break_minutes'
+  >,
+  punches: AttendancePunch[],
+  nowMs = Date.now()
+): AutoCheckoutPlan | null {
+  const checkInMs = new Date(record.check_in_time).getTime();
+  if (Number.isNaN(checkInMs)) return null;
+
+  const lastPunchMs = punches.reduce((max, p) => {
+    const ts = new Date(p.punched_at).getTime();
+    return Number.isNaN(ts) ? max : Math.max(max, ts);
+  }, checkInMs);
+
+  const endOfDayMs = attendanceWallClockToUtcMs(record.date, '23:59:59');
+  let shiftEndMs: number | null = null;
+  let shiftCrossesMidnight = false;
+  let expectedShiftMinutes: number | null = null;
+  if (record.shift_start && record.shift_end) {
+    const [sh = 0, sm = 0] = record.shift_start.split(':').map(Number);
+    const [eh = 0, em = 0] = record.shift_end.split(':').map(Number);
+    const startMin = sh * 60 + sm;
+    const endMin = eh * 60 + em;
+    const crossesMidnight = endMin <= startMin;
+    shiftCrossesMidnight = crossesMidnight;
+    shiftEndMs = attendanceWallClockToUtcMs(record.date, record.shift_end, crossesMidnight ? 1 : 0);
+    expectedShiftMinutes = Math.max(
+      0,
+      (crossesMidnight ? endMin + 24 * 60 - startMin : endMin - startMin) - (record.shift_break_minutes ?? 0)
+    );
+  }
+
+  // Night shift: leave the user their check-out window after the shift ends. This
+  // deadline depends only on the shift; a punch made inside the window moves the
+  // closing time below, not the deadline.
+  if (shiftCrossesMidnight && shiftEndMs !== null && nowMs < shiftEndMs + OVERNIGHT_CHECKOUT_WINDOW_MS) return null;
+
+  let closeMs: number;
+  if (shiftEndMs !== null && shiftEndMs > lastPunchMs) closeMs = shiftEndMs;
+  else if (endOfDayMs > lastPunchMs) closeMs = endOfDayMs;
+  else closeMs = lastPunchMs;
+
+  if (closeMs > nowMs) return null;
+
+  const checkOutAt = new Date(closeMs).toISOString();
+  let workingMinutes: number;
+  let breakMinutes: number;
+  if (punches.length > 0) {
+    // The synthetic OUT also ends a break that was still running.
+    const durations = calculatePunchDurations(
+      [...punches, { punch_type: 'OUT', punched_at: checkOutAt } as AttendancePunch],
+      closeMs
+    );
+    workingMinutes = durations.liveWorkingMinutes;
+    breakMinutes = Math.max(record.total_break_minutes || 0, durations.completedBreakMinutes);
+  } else {
+    breakMinutes = record.total_break_minutes || 0;
+    const totalMinutes = Math.max(0, Math.floor((closeMs - checkInMs) / 60000));
+    workingMinutes = Math.max(0, totalMinutes - breakMinutes);
+  }
+
+  const overtimeMinutes =
+    expectedShiftMinutes !== null && workingMinutes > expectedShiftMinutes
+      ? workingMinutes - expectedShiftMinutes
+      : 0;
+
+  return { checkOutAt, workingMinutes, breakMinutes, overtimeMinutes };
+}
+
+/**
+ * Closes every session that is still open from a day before today. Safe to run
+ * from several places at once: each record is re-read, calculated and closed
+ * under the user's attendance lock, the same one manual punches take.
+ * Returns how many records were closed.
+ */
+export async function closeStaleOpenSessions(
+  options: { userId?: string; nowMs?: number } = {}
+): Promise<number> {
+  const nowMs = options.nowMs ?? Date.now();
+  const today = getAttendanceDateStr(new Date(nowMs));
+  const stale = await repository.findStaleOpenRecords(today, options.userId);
+  let closed = 0;
+  for (const rec of stale) {
+    const updated = await repository.withUserAttendanceLock(rec.tenant_id, rec.user_id, async (db) => {
+      const current = await repository.lockStaleOpenRecord(rec.id, db);
+      if (!current) return null;
+      const punches = await repository.getPunchesForRecord(current.id, db);
+      const plan = planAutoCheckout(current, punches, nowMs);
+      if (!plan) return null;
+      return repository.autoCloseAttendanceRecord(
+        { recordId: current.id, tenantId: current.tenant_id, remark: AUTO_CHECKOUT_REMARK, ...plan },
+        db
+      );
+    });
+    if (updated) closed++;
+  }
+  if (closed > 0) {
+    logger.info({ closed, userId: options.userId }, '[Attendance] Auto checked-out sessions left open on a past day');
+  }
+  return closed;
+}
+
+const GLOBAL_SWEEP_MIN_INTERVAL_MS = 60_000;
+let lastGlobalSweepMs = 0;
+let globalSweep: Promise<number> | null = null;
+
+/**
+ * Runs before attendance is read or punched so no past-day session is ever
+ * shown or counted as still running. A user-scoped call always runs; the
+ * all-users call (admin views) runs at most once a minute and shares an
+ * in-flight sweep. A failure is logged and never blocks the request.
+ */
+async function ensureStaleSessionsClosed(userId?: string): Promise<void> {
+  try {
+    if (userId) {
+      await closeStaleOpenSessions({ userId });
+      return;
+    }
+    if (globalSweep) {
+      await globalSweep;
+      return;
+    }
+    if (Date.now() - lastGlobalSweepMs < GLOBAL_SWEEP_MIN_INTERVAL_MS) return;
+    lastGlobalSweepMs = Date.now();
+    globalSweep = closeStaleOpenSessions();
+    try {
+      await globalSweep;
+    } finally {
+      globalSweep = null;
+    }
+  } catch (err) {
+    logger.warn({ err, userId }, '[Attendance] Could not auto check-out stale sessions');
+  }
+}
+
+/** Periodic sweep so stale sessions are closed even when nobody opens attendance. */
+export class AttendanceAutoCheckoutWorker {
+  private timer: NodeJS.Timeout | null = null;
+  private startupTimer: NodeJS.Timeout | null = null;
+  private running = false;
+
+  public start(intervalMs: number = 15 * 60 * 1000): void {
+    if (this.timer) return;
+    this.startupTimer = setTimeout(() => void this.runOnce(), 15_000);
+    this.timer = setInterval(() => void this.runOnce(), intervalMs);
+  }
+
+  public stop(): void {
+    if (this.startupTimer) clearTimeout(this.startupTimer);
+    if (this.timer) clearInterval(this.timer);
+    this.startupTimer = null;
+    this.timer = null;
+  }
+
+  public async runOnce(): Promise<number> {
+    if (this.running) return 0;
+    this.running = true;
+    try {
+      return await closeStaleOpenSessions();
+    } catch (err) {
+      logger.warn({ err }, '[Attendance] Auto check-out sweep failed');
+      return 0;
+    } finally {
+      this.running = false;
+    }
+  }
+}
+
+export const attendanceAutoCheckoutWorker = new AttendanceAutoCheckoutWorker();
+
+// ----------------------------------------------------
+// Shift context (from the centralized Shift Management resolver)
+// ----------------------------------------------------
+
+/** The shift shown to the user: what they work today, or what their open record was worked under. */
+export interface ActiveShiftInfo {
+  id: string | null;
+  name: string;
+  code: string | null;
+  start_time: string;
+  end_time: string;
+  break_minutes: number;
+  grace_period_minutes: number;
+  crosses_midnight: boolean;
+  working_minutes: number;
+}
+
+function shiftInfoFromResolved(r: ResolvedShift): ActiveShiftInfo | null {
+  if (r.status !== 'ASSIGNED' || !r.shift) return null;
+  const t = shiftTiming(r.shift.start_time, r.shift.end_time, r.shift.break_minutes);
+  return {
+    id: r.shift.id,
+    name: r.shift.name,
+    code: r.shift.code,
+    start_time: r.shift.start_time,
+    end_time: r.shift.end_time,
+    break_minutes: r.shift.break_minutes ?? 0,
+    grace_period_minutes: r.shift.grace_period_minutes ?? 0,
+    crosses_midnight: t.crossesMidnight,
+    working_minutes: t.workingMinutes,
+  };
+}
+
+function shiftInfoFromRecord(record: AttendanceRecord): ActiveShiftInfo | null {
+  if (!record.shift_name || !record.shift_start_time || !record.shift_end_time) return null;
+  const t = shiftTiming(record.shift_start_time, record.shift_end_time, record.shift_break_minutes ?? 0);
+  return {
+    id: record.shift_id ?? null,
+    name: record.shift_name,
+    code: record.shift_code ?? null,
+    start_time: record.shift_start_time,
+    end_time: record.shift_end_time,
+    break_minutes: record.shift_break_minutes ?? 0,
+    grace_period_minutes: record.shift_grace_minutes ?? 0,
+    crosses_midnight: t.crossesMidnight,
+    working_minutes: t.workingMinutes,
+  };
+}
+
+interface DutyContext {
+  /** Attendance date the current punch / status belongs to. */
+  dutyDate: string;
+  record: AttendanceRecord | null;
+  resolved: ResolvedShift;
+}
+
+/**
+ * Which attendance day "now" belongs to. Normally today; but an overnight shift
+ * (e.g. 21:30-07:30) that started yesterday and has not ended yet still belongs
+ * to yesterday, so its check-out, breaks and status land on the same record.
+ */
+async function resolveDutyContext(userId: string, tenantId: string, nowMs = Date.now()): Promise<DutyContext> {
+  const today = getAttendanceDateStr(new Date(nowMs));
+  const yesterday = addCalendarDays(today, -1);
+  const [todayRecord, yesterdayRecord] = await Promise.all([
+    repository.findAttendanceRecord(userId, today, tenantId),
+    repository.findAttendanceRecord(userId, yesterday, tenantId),
+  ]);
+  const isOpen = (r: AttendanceRecord | null) => Boolean(r?.check_in_time && !r.check_out_time);
+
+  if (isOpen(todayRecord)) {
+    return { dutyDate: today, record: todayRecord, resolved: await resolveShiftForUser(userId, today, tenantId) };
+  }
+  // Sessions from earlier days are closed by the auto check-out before this
+  // runs, so an open record from yesterday is a night shift still in progress.
+  if (isOpen(yesterdayRecord)) {
+    return { dutyDate: yesterday, record: yesterdayRecord, resolved: await resolveShiftForUser(userId, yesterday, tenantId) };
+  }
+  if (!yesterdayRecord?.check_in_time && !todayRecord?.check_in_time) {
+    const prev = await resolveShiftForUser(userId, yesterday, tenantId);
+    if (
+      prev.status === 'ASSIGNED' &&
+      prev.shift?.crosses_midnight &&
+      nowMs < attendanceWallClockToUtcMs(yesterday, prev.shift.end_time, 1)
+    ) {
+      return { dutyDate: yesterday, record: null, resolved: prev };
+    }
+  }
+  return { dutyDate: today, record: todayRecord, resolved: await resolveShiftForUser(userId, today, tenantId) };
+}
+
 export async function getTodayStatus(
   userId: string,
   userType: UserType = 'STAFF',
@@ -110,7 +444,10 @@ export async function getTodayStatus(
   isCheckedIn: boolean;
   isOnBreak: boolean;
   record: AttendanceRecord | null;
-  activeShift: AttendanceShift | null;
+  activeShift: ActiveShiftInfo | null;
+  /** ASSIGNED, WEEK_OFF or UNASSIGNED, from Shift Management. */
+  shiftStatus: ShiftResolutionStatus;
+  dutyDate: string;
   user: {
     id: string;
     name: string;
@@ -123,14 +460,19 @@ export async function getTodayStatus(
   punches: AttendancePunch[];
   elapsedWorkingMinutes: number;
 }> {
-  const todayStr = getTodayDateStr();
-  const [record, userProfile] = await Promise.all([
-    repository.findAttendanceRecord(userId, todayStr, tenantId),
+  await ensureStaleSessionsClosed(userId);
+  const [{ dutyDate, record, resolved }, userProfile] = await Promise.all([
+    resolveDutyContext(userId, tenantId),
     repository.getUserProfile(userId),
   ]);
+  void userType;
 
-  const effectiveUserType = userProfile?.userType || userType;
-  const activeShift = await repository.getUserShiftForDate(userId, todayStr, effectiveUserType);
+  // A record keeps the shift it was worked under; otherwise show today's assignment.
+  const recordShift = record ? shiftInfoFromRecord(record) : null;
+  const activeShift = recordShift ?? shiftInfoFromResolved(resolved);
+  const shiftStatus: ShiftResolutionStatus = recordShift
+    ? 'ASSIGNED'
+    : ((record?.shift_status as ShiftResolutionStatus | null | undefined) ?? resolved.status);
 
   if (!record) {
     return {
@@ -138,6 +480,8 @@ export async function getTodayStatus(
       isOnBreak: false,
       record: null,
       activeShift,
+      shiftStatus,
+      dutyDate,
       user: userProfile,
       punches: [],
       elapsedWorkingMinutes: 0,
@@ -190,13 +534,15 @@ export async function getTodayStatus(
       total_break_minutes: effectiveBreakMinutes,
     },
     activeShift,
+    shiftStatus,
+    dutyDate,
     user: userProfile,
     punches,
     elapsedWorkingMinutes,
   };
 }
 
-export async function punch(data: {
+interface PunchInput {
   userId: string;
   userType: UserType;
   punchType: PunchType;
@@ -206,39 +552,66 @@ export async function punch(data: {
   device?: string | null | undefined;
   hospitalId?: string | undefined;
   tenantId?: string | undefined;
-}): Promise<{
+}
+
+interface PunchResult {
   punch: AttendancePunch;
   record: AttendanceRecord;
   message: string;
-}> {
-  const { userId, userType, punchType, location, ip, device, hospitalId, tenantId = repository.DEFAULT_TENANT_ID } = data;
-  const todayStr = getTodayDateStr();
+}
+
+export async function punch(data: PunchInput): Promise<PunchResult> {
+  const { userId, userType, tenantId = repository.DEFAULT_TENANT_ID } = data;
+  // Close a session forgotten on a previous day before today's punch, so the
+  // new day always starts fresh and no hours carry over.
+  await ensureStaleSessionsClosed(userId);
 
   // Resolve user profile to ensure accurate role categorization (ADMIN, DOCTOR, STAFF)
   const userProfile = await repository.getUserProfile(userId);
   const effectiveUserType: UserType = userProfile?.userType || userType || 'STAFF';
 
-  // 1. Get or create today's attendance record
-  let record = await repository.findAttendanceRecord(userId, todayStr, tenantId);
-  const activeShift = await repository.getUserShiftForDate(userId, todayStr, effectiveUserType);
+  // The attendance day this punch belongs to, and the shift assigned for it in
+  // Shift Management (no default shift).
+  const { dutyDate, resolved } = await resolveDutyContext(userId, tenantId);
+  return repository.withUserAttendanceLock(tenantId, userId, (db) =>
+    recordPunch(db, { ...data, tenantId, userType: effectiveUserType }, dutyDate, resolved)
+  );
+}
 
+/** Checks and saves one punch. Runs under the user's attendance lock. */
+async function recordPunch(
+  db: PoolClient,
+  data: PunchInput & { tenantId: string },
+  todayStr: string,
+  resolved: ResolvedShift
+): Promise<PunchResult> {
+  const { userId, userType: effectiveUserType, punchType, location, ip, device, hospitalId, tenantId } = data;
+  // Read again under the lock: another punch, a correction or the automatic
+  // check-out may have changed the record since the duty day was worked out.
+  let record = await repository.lockAttendanceRecord(userId, todayStr, tenantId, db);
+  // Taken after the wait for the lock, so punches are always in time order.
   const now = new Date();
 
   if (punchType === 'IN') {
     if (record && record.check_in_time && !record.check_out_time) {
       throw new BadRequestError('You are already checked in for today.');
     }
+    // One working day per date: after clocking out, the same day cannot be
+    // started again. Without this, a second IN overwrote the day's check-in
+    // time while keeping the old check-out.
+    if (record && record.check_in_time && record.check_out_time) {
+      throw new BadRequestError('Your shift for today is already completed. You can clock in again tomorrow.');
+    }
 
-    // Determine initial status based on shift start and grace period
+    // Late when checking in after the assigned shift's start plus its grace
+    // period (attendance time zone). Unassigned / weekly-off days are never late.
+    const assignedShift = resolved.status === 'ASSIGNED' ? resolved.shift : null;
     let initialStatus: AttendanceStatus = 'PRESENT';
-    if (activeShift) {
-      const parts = (activeShift.start_time || '08:00:00').split(':');
-      const shiftHour = parseInt(parts[0] || '8', 10);
-      const shiftMinute = parseInt(parts[1] || '0', 10);
-      const shiftStartTime = new Date();
-      shiftStartTime.setHours(shiftHour, shiftMinute + (activeShift.grace_period_minutes || 15), 0, 0);
-
-      if (now > shiftStartTime) {
+    if (assignedShift) {
+      const lateAfterMs =
+        attendanceWallClockToUtcMs(todayStr, assignedShift.start_time) +
+        (assignedShift.grace_period_minutes ?? 0) * 60_000;
+      if (now.getTime() > lateAfterMs) {
         initialStatus = 'LATE';
       }
     }
@@ -249,14 +622,29 @@ export async function punch(data: {
       userId,
       user_type: effectiveUserType,
       date: todayStr,
-      shift_id: activeShift?.id || null,
+      shift_id: assignedShift?.id || null,
+      // Snapshot: history keeps these even if the shift is edited later.
+      shift_name: assignedShift?.name ?? null,
+      shift_code: assignedShift?.code ?? null,
+      shift_start_time: assignedShift?.start_time ?? null,
+      shift_end_time: assignedShift?.end_time ?? null,
+      shift_break_minutes: assignedShift ? assignedShift.break_minutes ?? 0 : null,
+      shift_grace_minutes: assignedShift ? assignedShift.grace_period_minutes ?? 0 : null,
+      shift_assignment_id: resolved.assignment?.id ?? null,
+      shift_status: resolved.status,
+      remarks:
+        resolved.status === 'WEEK_OFF'
+          ? 'Checked in on a weekly off day.'
+          : resolved.status === 'UNASSIGNED'
+            ? 'Checked in without an assigned shift.'
+            : null,
       check_in_time: now.toISOString(),
       status: initialStatus,
       check_in_method: data.method || 'WEB_PORTAL',
       check_in_ip: ip ?? null,
       check_in_device: device ?? null,
       check_in_location: location ?? null,
-    });
+    }, db);
 
     const punchRecord = await repository.insertPunch(
       record.id,
@@ -265,7 +653,9 @@ export async function punch(data: {
       ip ?? null,
       device ?? null,
       'VERIFIED',
-      tenantId
+      tenantId,
+      now.toISOString(),
+      db
     );
 
     return {
@@ -287,7 +677,7 @@ export async function punch(data: {
       throw new BadRequestError('You have already checked out for today.');
     }
 
-    const existingPunches = await repository.getPunchesForRecord(record.id);
+    const existingPunches = await repository.getPunchesForRecord(record.id, db);
     const punchRecord = await repository.insertPunch(
       record.id,
       'OUT',
@@ -296,7 +686,8 @@ export async function punch(data: {
       device ?? null,
       'VERIFIED',
       tenantId,
-      now.toISOString()
+      now.toISOString(),
+      db
     );
     const allPunches = [...existingPunches, punchRecord];
     const durations = calculatePunchDurations(allPunches, now.getTime());
@@ -319,21 +710,7 @@ export async function punch(data: {
         ? record.status
         : 'PRESENT';
 
-    // Overtime calculation
-    let overtimeMinutes = 0;
-    if (activeShift) {
-      const startParts = (activeShift.start_time || '08:00:00').split(':');
-      const endParts = (activeShift.end_time || '16:00:00').split(':');
-      const startH = parseInt(startParts[0] || '8', 10);
-      const startM = parseInt(startParts[1] || '0', 10);
-      const endH = parseInt(endParts[0] || '16', 10);
-      const endM = parseInt(endParts[1] || '0', 10);
-
-      const expectedMinutes = (endH * 60 + endM) - (startH * 60 + startM);
-      if (workingMinutes > expectedMinutes) {
-        overtimeMinutes = workingMinutes - expectedMinutes;
-      }
-    }
+    const overtimeMinutes = overtimeAgainstShift(record, workingMinutes);
 
     record = await repository.upsertAttendanceRecord({
       tenant_id: tenantId,
@@ -347,7 +724,7 @@ export async function punch(data: {
       overtime_minutes: overtimeMinutes,
       status: finalStatus,
       check_out_location: location ?? null,
-    });
+    }, db);
 
     return {
       punch: punchRecord,
@@ -357,7 +734,10 @@ export async function punch(data: {
   }
 
   // Handle BREAK_START & BREAK_END
-  const punches = await repository.getPunchesForRecord(record.id);
+  if (record.check_out_time) {
+    throw new BadRequestError('You have already checked out for today.');
+  }
+  const punches = await repository.getPunchesForRecord(record.id, db);
   const lastPunch = punches[punches.length - 1];
 
   if (punchType === 'BREAK_START') {
@@ -373,7 +753,8 @@ export async function punch(data: {
       device ?? null,
       'VERIFIED',
       tenantId,
-      now.toISOString()
+      now.toISOString(),
+      db
     );
 
     return {
@@ -402,7 +783,8 @@ export async function punch(data: {
       device ?? null,
       'VERIFIED',
       tenantId,
-      now.toISOString()
+      now.toISOString(),
+      db
     );
 
     const durations = calculatePunchDurations([...punches, punchRecord], breakEndMs);
@@ -417,7 +799,7 @@ export async function punch(data: {
       user_type: effectiveUserType,
       date: todayStr,
       total_break_minutes: newTotalBreakMinutes,
-    });
+    }, db);
 
     const breakLabel =
       additionalBreakMs < 60000
@@ -455,6 +837,7 @@ export async function getMyHistory(
   const start = startDate || new Date(now.getFullYear(), now.getMonth(), 1).toISOString().split('T')[0] || getTodayDateStr();
   const end = endDate || new Date(now.getFullYear(), now.getMonth() + 1, 0).toISOString().split('T')[0] || getTodayDateStr();
 
+  await ensureStaleSessionsClosed(userId);
   const history = await repository.getUserAttendanceHistory(userId, start, end, tenantId);
 
   let presentDays = 0;
@@ -497,6 +880,7 @@ export async function getAdminDashboardSummary(
   tenantId = repository.DEFAULT_TENANT_ID
 ): Promise<AttendanceDashboardSummary> {
   const targetDate = date || getTodayDateStr();
+  await ensureStaleSessionsClosed();
   return repository.getAdminDashboardStats(targetDate, tenantId);
 }
 
@@ -504,6 +888,7 @@ export async function getAdminRecords(
   filters: AttendanceFilterParams,
   tenantId = repository.DEFAULT_TENANT_ID
 ): Promise<{ records: AttendanceRecord[]; total: number }> {
+  await ensureStaleSessionsClosed();
   return repository.getAdminAttendanceRecords(filters, tenantId);
 }
 
@@ -548,65 +933,47 @@ export async function createManualEntry(
     workingMinutes = Math.max(0, Math.floor((outMs - inMs) / 60000));
   }
 
-  const existing = await repository.findAttendanceRecord(data.userId, data.date, data.tenantId || repository.DEFAULT_TENANT_ID);
-  let finalStatus = data.status;
-  if (existing && existing.status === 'PRESENT') {
-    finalStatus = 'PRESENT';
-  }
-
   const userProfile = await repository.getUserProfile(data.userId);
   const effectiveUserType: UserType =
     (data.userType && data.userType !== 'STAFF')
       ? data.userType
       : (userProfile?.userType || data.userType || 'STAFF');
 
-  const record = await repository.upsertAttendanceRecord({
-    tenant_id: data.tenantId || repository.DEFAULT_TENANT_ID,
-    hospital_id: data.hospitalId || 'default',
-    userId: data.userId,
-    user_type: effectiveUserType,
-    date: data.date,
-    shift_id: data.shiftId || null,
-    check_in_time: normalizedIn ?? null,
-    check_out_time: normalizedOut ?? null,
-    total_working_minutes: workingMinutes,
-    status: finalStatus,
-    check_in_method: 'MANUAL_ADMIN',
-    is_manual_entry: true,
-    manual_reason: data.reason.trim(),
-    approved_by: adminUserId,
-    remarks: data.remarks ?? null,
+  const tenantId = data.tenantId || repository.DEFAULT_TENANT_ID;
+  // The record and its punches change together, or not at all.
+  return repository.withUserAttendanceLock(tenantId, data.userId, async (db) => {
+    const existing = await repository.lockAttendanceRecord(data.userId, data.date, tenantId, db);
+    const record = await repository.upsertAttendanceRecord(
+      {
+        tenant_id: tenantId,
+        hospital_id: data.hospitalId || 'default',
+        userId: data.userId,
+        user_type: effectiveUserType,
+        date: data.date,
+        shift_id: data.shiftId || null,
+        check_in_time: normalizedIn ?? null,
+        check_out_time: normalizedOut ?? null,
+        total_working_minutes: workingMinutes,
+        status: existing?.status === 'PRESENT' ? 'PRESENT' : data.status,
+        check_in_method: 'MANUAL_ADMIN',
+        is_manual_entry: true,
+        manual_reason: data.reason.trim(),
+        approved_by: adminUserId,
+        remarks: data.remarks ?? null,
+      },
+      db
+    );
+
+    if (normalizedIn) {
+      const addPunch = (type: PunchType, at: string) =>
+        repository.insertPunch(record.id, type, null, null, 'Manual Admin Entry', 'VERIFIED', record.tenant_id, at, db);
+      await repository.clearPunchesForRecord(record.id, db);
+      await addPunch('IN', record.check_in_time || normalizedIn);
+      if (normalizedOut) await addPunch('OUT', record.check_out_time || normalizedOut);
+    }
+
+    return record;
   });
-
-  if (normalizedIn) {
-    try {
-      await repository.clearPunchesForRecord(record.id);
-      await repository.insertPunch(
-        record.id,
-        'IN',
-        null,
-        null,
-        'Manual Admin Entry',
-        'VERIFIED',
-        record.tenant_id,
-        record.check_in_time || normalizedIn
-      );
-      if (normalizedOut) {
-        await repository.insertPunch(
-          record.id,
-          'OUT',
-          null,
-          null,
-          'Manual Admin Entry',
-          'VERIFIED',
-          record.tenant_id,
-          record.check_out_time || normalizedOut
-        );
-      }
-    } catch (_e) {}
-  }
-
-  return record;
 }
 
 export async function deleteAttendanceRecord(recordId: string, tenantId = repository.DEFAULT_TENANT_ID): Promise<boolean> {
@@ -646,6 +1013,16 @@ export async function assignUserShift(data: {
 }
 
 // Regularization
+const isClockTime = (value?: string | null) => /^([01]\d|2[0-3]):[0-5]\d(:[0-5]\d)?$/.test(value?.trim() ?? '');
+
+/** The form sends a clock time ("11:00") or an empty string; a full timestamp is accepted too. */
+function requestedTimeToIso(date: string, value?: string | null): string | null {
+  if (!value?.trim()) return null;
+  const iso = normalizeToIsoWithTz(isClockTime(value) ? `${date}T${value.trim()}` : value);
+  if (!iso || Number.isNaN(new Date(iso).getTime())) throw new BadRequestError('Invalid check-in or check-out time.');
+  return iso;
+}
+
 export async function submitRegularization(data: {
   userId: string;
   recordId?: string | null | undefined;
@@ -659,7 +1036,25 @@ export async function submitRegularization(data: {
   if (!data.reason || !data.reason.trim()) {
     throw new BadRequestError('Reason is required for attendance regularization.');
   }
-  return repository.createRegularizationRequest(data);
+
+  const requestedCheckIn = requestedTimeToIso(data.date, data.requestedCheckIn);
+  let requestedCheckOut = requestedTimeToIso(data.date, data.requestedCheckOut);
+  if (requestedCheckOut) {
+    const tenantId = data.tenantId ?? repository.DEFAULT_TENANT_ID;
+    const record = await repository.findAttendanceRecord(data.userId, data.date, tenantId);
+    const checkInMs = toMs(requestedCheckIn ?? record?.check_in_time);
+    if (checkInMs !== null && new Date(requestedCheckOut).getTime() <= checkInMs) {
+      // A bare "06:30" on a night shift means the next morning.
+      const shift = record?.shift_start_time
+        ? shiftInfoFromRecord(record)
+        : shiftInfoFromResolved(await resolveShiftForUser(data.userId, data.date, tenantId));
+      if (!isClockTime(data.requestedCheckOut) || !shift?.crosses_midnight) {
+        throw new BadRequestError('Check-out must be after the check-in.');
+      }
+      requestedCheckOut = requestedTimeToIso(addCalendarDays(data.date, 1), data.requestedCheckOut);
+    }
+  }
+  return repository.createRegularizationRequest({ ...data, requestedCheckIn, requestedCheckOut });
 }
 
 export async function getMyRegularizations(
@@ -682,31 +1077,120 @@ export async function reviewRegularization(
   reviewerId: string,
   rejectionReason?: string | undefined
 ): Promise<AttendanceRegularization> {
-  const updated = await repository.updateRegularizationStatus(id, status, reviewerId, rejectionReason);
-  if (!updated) throw new NotFoundError('Regularization request not found.');
+  const request = await repository.findRegularization(id);
+  if (!request) throw new NotFoundError('Regularization request not found.');
+  const profile = status === 'APPROVED' ? await repository.getUserProfile(request.user_id) : null;
 
-  // If approved, update or create the attendance record
-  if (status === 'APPROVED' && updated.date) {
-    let workingMinutes = 0;
-    if (updated.requested_check_in && updated.requested_check_out) {
-      const inMs = new Date(updated.requested_check_in).getTime();
-      const outMs = new Date(updated.requested_check_out).getTime();
-      workingMinutes = Math.max(0, Math.floor((outMs - inMs) / 60000));
+  // The decision, the record and its punches are saved together, or not at all.
+  return repository.withUserAttendanceLock(request.tenant_id, request.user_id, async (db) => {
+    const updated = await repository.updateRegularizationStatus(id, status, reviewerId, rejectionReason, db);
+    if (!updated) throw new NotFoundError('Regularization request not found.');
+    if (status === 'APPROVED' && updated.date) {
+      await applyCorrection(updated, reviewerId, profile?.userType, db);
     }
+    return updated;
+  });
+}
 
-    await repository.upsertAttendanceRecord({
-      tenant_id: updated.tenant_id,
-      userId: updated.user_id,
-      date: updated.date,
-      check_in_time: updated.requested_check_in ?? null,
-      check_out_time: updated.requested_check_out ?? null,
-      total_working_minutes: workingMinutes,
-      status: 'PRESENT',
-      is_manual_entry: true,
-      manual_reason: `Regularization approved: ${updated.reason}`,
-      approved_by: reviewerId,
-    });
+/** Writes an approved correction to the record and to the punches its hours are counted from. */
+async function applyCorrection(
+  request: AttendanceRegularization,
+  reviewerId: string,
+  userType: UserType | undefined,
+  db: PoolClient
+): Promise<void> {
+  const existing = await repository.lockAttendanceRecord(request.user_id, request.date, request.tenant_id, db);
+  // A side the request leaves empty keeps the time already recorded.
+  const checkInMs = toMs(request.requested_check_in ?? existing?.check_in_time);
+  const checkOutMs = toMs(request.requested_check_out ?? existing?.check_out_time);
+  if (checkInMs !== null && checkOutMs !== null && checkOutMs <= checkInMs) {
+    throw new BadRequestError('The corrected check-out must be after the check-in.');
   }
 
-  return updated;
+  const punches = existing ? await repository.getPunchesForRecord(existing.id, db) : [];
+  const corrected = correctPunches(punches, checkInMs, checkOutMs);
+  const durations = calculatePunchDurations(corrected as AttendancePunch[]);
+  // An open day has no total yet; it is counted at check-out.
+  const workingMinutes = checkOutMs === null ? 0 : durations.liveWorkingMinutes;
+
+  const record = await repository.upsertAttendanceRecord(
+    {
+      tenant_id: request.tenant_id,
+      userId: request.user_id,
+      user_type: existing?.user_type ?? userType ?? 'STAFF',
+      date: request.date,
+      check_in_time: toIso(checkInMs),
+      check_out_time: toIso(checkOutMs),
+      total_working_minutes: workingMinutes,
+      total_break_minutes: durations.completedBreakMinutes,
+      overtime_minutes: existing ? overtimeAgainstShift(existing, workingMinutes) : 0,
+      status: 'PRESENT',
+      check_in_method: existing?.check_in_method ?? 'WEB_PORTAL',
+      is_manual_entry: true,
+      manual_reason: `Regularization approved: ${request.reason}`,
+      approved_by: reviewerId,
+    },
+    db
+  );
+
+  const kept = new Set(corrected.map((p) => p.id));
+  const removed = punches.filter((p) => !kept.has(p.id)).map((p) => p.id);
+  if (removed.length > 0) await repository.deletePunches(removed, db);
+  for (const p of corrected) {
+    if (p.id) continue;
+    await repository.insertPunch(
+      record.id, p.punch_type, null, null, 'Approved Correction', 'VERIFIED', record.tenant_id, p.punched_at, db
+    );
+  }
+}
+
+const toMs = (value: string | Date | null | undefined): number | null =>
+  value ? new Date(value).getTime() : null;
+const toIso = (ms: number | null): string | null => (ms === null ? null : new Date(ms).toISOString());
+
+type CorrectedPunch = Pick<AttendancePunch, 'punch_type' | 'punched_at'> & { id?: string };
+
+/**
+ * The day's punches with its check-in and check-out moved to the given times.
+ * Punches between them stay as they are; those outside are dropped. A break that
+ * was running at the new check-in starts there, and one still running at the new
+ * check-out ends there. Entries without an id are new.
+ */
+export function correctPunches(
+  punches: AttendancePunch[],
+  checkInMs: number | null,
+  checkOutMs: number | null
+): CorrectedPunch[] {
+  const at = (p: AttendancePunch) => new Date(p.punched_at).getTime();
+  const middle = punches.filter((p) => !Number.isNaN(at(p))).sort((a, b) => at(a) - at(b));
+  const oldIn = middle[0]?.punch_type === 'IN' ? middle.shift() : undefined;
+  const oldOut = middle[middle.length - 1]?.punch_type === 'OUT' ? middle.pop() : undefined;
+
+  const result: CorrectedPunch[] = [];
+  const boundary = (type: 'IN' | 'OUT', ms: number, old: AttendancePunch | undefined) =>
+    result.push(old && at(old) === ms ? old : { punch_type: type, punched_at: new Date(ms).toISOString() });
+
+  if (checkInMs !== null) {
+    boundary('IN', checkInMs, oldIn);
+    const lastBefore = middle.filter((p) => at(p) <= checkInMs).pop();
+    if (lastBefore?.punch_type === 'BREAK_START') {
+      // 1 ms later, because punches are ordered by time and IN has to come first.
+      result.push({ punch_type: 'BREAK_START', punched_at: new Date(checkInMs + 1).toISOString() });
+    }
+  }
+  result.push(
+    ...middle.filter((p) => (checkInMs === null || at(p) > checkInMs) && (checkOutMs === null || at(p) < checkOutMs))
+  );
+  if (checkOutMs !== null) boundary('OUT', checkOutMs, oldOut);
+  return result;
+}
+
+/** Overtime against the shift the record was worked under (its snapshot), without the break. No shift, no overtime. */
+function overtimeAgainstShift(
+  record: Pick<AttendanceRecord, 'shift_start_time' | 'shift_end_time' | 'shift_break_minutes'>,
+  workingMinutes: number
+): number {
+  if (!record.shift_start_time || !record.shift_end_time) return 0;
+  const expected = shiftTiming(record.shift_start_time, record.shift_end_time, record.shift_break_minutes ?? 0);
+  return Math.max(0, workingMinutes - expected.workingMinutes);
 }

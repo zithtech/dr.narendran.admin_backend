@@ -93,6 +93,16 @@ export interface AttendanceRecord {
   approved_by_name?: string | null | undefined;
   remarks?: string | null | undefined;
   punches?: AttendancePunch[] | undefined;
+  // Snapshot of the shift this day was worked under (kept even if the shift is edited later).
+  shift_name?: string | null | undefined;
+  shift_code?: string | null | undefined;
+  shift_start_time?: string | null | undefined;
+  shift_end_time?: string | null | undefined;
+  shift_break_minutes?: number | null | undefined;
+  shift_grace_minutes?: number | null | undefined;
+  shift_assignment_id?: string | null | undefined;
+  /** ASSIGNED, WEEK_OFF or UNASSIGNED at check-in. */
+  shift_status?: string | null | undefined;
   created_at: string;
   updated_at: string;
 }

@@ -56,6 +56,7 @@ import {
   blockedDateExpr,
   isAllDayBlock,
 } from '@/modules/doctor_availability/blockedDateRules.js';
+import { lockDoctorSchedule } from '@/modules/doctor_availability/scheduleLock.js';
 
 import { formatAppointmentDateTime } from './appointments.formatter.js';
 import type {
@@ -1257,7 +1258,10 @@ export async function getDoctorDailySchedules(params?: {
   const targetDate = params?.date || formatDateKey(new Date());
 
   // 1. Fetch registered doctors
-  const docConditions: string[] = ["d.status = 'ACTIVE'"];
+  // Only active doctors appear in Today's Schedule. "Active" is the doctor's
+  // status, the same field the Doctors list shows; the legacy is_active flag is
+  // not used because it can be stale (status ACTIVE with is_active false).
+  const docConditions: string[] = ["UPPER(d.status) = 'ACTIVE'"];
   const docValues: any[] = [];
 
   if (params?.doctorId) {
@@ -2005,6 +2009,8 @@ export async function upsertAvailabilityRules(
   const client = await pool.connect();
   try {
     await client.query('BEGIN');
+    // Without this, two saves at once each delete the old rows and both insert.
+    await lockDoctorSchedule(client, doctorId);
 
     let targetLocationId = locationId;
     if (!targetLocationId) {

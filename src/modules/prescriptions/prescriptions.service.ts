@@ -1632,8 +1632,8 @@ export class PrescriptionsService {
                WHERE ua.id::text = $2
                  AND (
                    (pat.email IS NOT NULL AND TRIM(pat.email) <> '' AND LOWER(pat.email) = LOWER(ua.username))
-                   OR (pat.phone IS NOT NULL AND REGEXP_REPLACE(pat.phone, '\\D', '', 'g') <> ''
-                       AND REGEXP_REPLACE(pat.phone, '\\D', '', 'g') = REGEXP_REPLACE(ua.username, '\\D', '', 'g'))
+                   OR (LENGTH(REGEXP_REPLACE(pat.phone, '[^0-9]', '', 'g')) >= 10
+                       AND RIGHT(REGEXP_REPLACE(pat.phone, '[^0-9]', '', 'g'), 10) = RIGHT(REGEXP_REPLACE(ua.username, '[^0-9]', '', 'g'), 10))
                  )
              )
              OR EXISTS (
@@ -1641,8 +1641,8 @@ export class PrescriptionsService {
                WHERE u.id::text = $2 AND u.deleted_at IS NULL
                  AND (
                    (pat.email IS NOT NULL AND u.email IS NOT NULL AND TRIM(pat.email) <> '' AND LOWER(pat.email) = LOWER(u.email))
-                   OR (pat.phone IS NOT NULL AND u.phone IS NOT NULL AND REGEXP_REPLACE(pat.phone, '\\D', '', 'g') <> ''
-                       AND REGEXP_REPLACE(pat.phone, '\\D', '', 'g') = REGEXP_REPLACE(u.phone, '\\D', '', 'g'))
+                   OR (LENGTH(REGEXP_REPLACE(pat.phone, '[^0-9]', '', 'g')) >= 10
+                       AND RIGHT(REGEXP_REPLACE(pat.phone, '[^0-9]', '', 'g'), 10) = RIGHT(REGEXP_REPLACE(u.phone, '[^0-9]', '', 'g'), 10))
                  )
              )
            )

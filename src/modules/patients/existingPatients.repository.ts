@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 
 import { pool } from '@/db/pool.js';
+import { toStoredPhone } from '@/lib/phone.js';
 import { ValidationError } from '@/http/errors.js';
 
 import { ensurePreviousVisitsSchema } from './previousVisitsSchema.js';
@@ -344,7 +345,7 @@ export class ExistingPatientsRepository {
         RETURNING *`,
         [
           data.name.trim(),
-          data.phone?.trim() || null,
+          toStoredPhone(data.phone),
           data.email?.trim() || null,
           data.date_of_birth || null,
           data.gender || null,
@@ -395,7 +396,7 @@ export class ExistingPatientsRepository {
       }
       if (data.phone !== undefined) {
         updates.push(`phone = $${pIdx++}`);
-        params.push(data.phone ? data.phone.trim() : null);
+        params.push(toStoredPhone(data.phone));
       }
       if (data.email !== undefined) {
         updates.push(`email = $${pIdx++}`);

@@ -1,5 +1,6 @@
 import { mapDatabaseError } from '@/db/errors.js';
 import { query, queryOne } from '@/db/query.js';
+import { normalizeContactPhones, toMobile, toStoredPhone } from '@/lib/phone.js';
 
 import type {
   EmergencyContact,
@@ -91,17 +92,18 @@ export async function upsertProfile(
   data: UpdateProfileData,
 ): Promise<PatientProfile> {
   try {
-    // 1. Update user_accounts table username if provided
-    if (data.mobileNumber || data.email) {
+    // 1. Follow a genuine change of mobile number in the login username. A
+    //    username holding the same number in another format, or an email, stays.
+    const mobile = toMobile(data.mobileNumber);
+    if (mobile) {
       await query(
         `UPDATE user_accounts
-         SET username = COALESCE($2, username),
+         SET username = $2,
              updated_at = now()
-         WHERE id = $1`,
-        [
-          userId,
-          data.mobileNumber ?? data.email ?? null,
-        ],
+         WHERE id = $1
+           AND username ~ '^[0-9+(). -]+$'
+           AND RIGHT(REGEXP_REPLACE(username, '[^0-9]', '', 'g'), 10) <> $2`,
+        [userId, mobile],
       );
     }
 
@@ -119,7 +121,7 @@ export async function upsertProfile(
     const maritalStatusVal = data.maritalStatus ?? data.marital_status ?? null;
     const bloodGroupVal = data.bloodGroup ?? data.blood_group ?? null;
     const addressVal = data.addressLine1 ?? (data as Record<string, unknown>)['address'] ?? null;
-    const emergencyContactsVal = data.emergencyContacts ? JSON.stringify(data.emergencyContacts) : null;
+    const emergencyContactsVal = data.emergencyContacts ? JSON.stringify(normalizeContactPhones(data.emergencyContacts)) : null;
 
     await query(
       `INSERT INTO patients (
@@ -146,7 +148,7 @@ export async function upsertProfile(
         fullNameToSave,
         dobVal,
         data.gender ?? null,
-        data.mobileNumber ?? null,
+        toStoredPhone(data.mobileNumber),
         data.email ?? null,
         heightVal,
         weightVal,

@@ -5,6 +5,7 @@ import {
   ValidationError,
 } from '@/http/errors.js';
 import { logger } from '@/lib/logger.js';
+import { toMobile } from '@/lib/phone.js';
 import { notificationService } from '@/modules/notifications/notification.service.js';
 import { NotificationType } from '@/modules/notifications/notification.types.js';
 import { s3Service } from '@/modules/s3/s3.service.js';
@@ -275,17 +276,18 @@ export class ChatService {
 
       const { rows: fallbackPatientRows } = await client.query(
         `SELECT id, name, user_account_id, phone, email FROM patients
-         WHERE (phone IS NOT NULL AND $1::text IS NOT NULL AND phone = $1::text)
+         WHERE ($1::text IS NOT NULL AND (phone = $1::text OR RIGHT(REGEXP_REPLACE(phone, '[^0-9]', '', 'g'), 10) = $4::text))
             OR (email IS NOT NULL AND $2::text IS NOT NULL AND lower(email) = lower($2::text))
             OR ($3::text IS NOT NULL AND name ILIKE $3::text)
          LIMIT 1`,
-        [pPhone || null, pEmail || null, pName || null],
+        [pPhone || null, pEmail || null, pName || null, toMobile(pPhone)],
       );
 
 
       if (fallbackPatientRows.length > 0) {
         const p = fallbackPatientRows[0];
-        if (!p.user_account_id) {
+        // Never hand a patient record to a doctor login that shares the number.
+        if (!p.user_account_id && accountRole !== 'doctor') {
           try {
             await client.query(
               `UPDATE patients SET user_account_id = $1, updated_at = NOW() WHERE id = $2`,

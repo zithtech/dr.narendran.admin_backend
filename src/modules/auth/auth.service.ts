@@ -6,6 +6,7 @@ import argon2 from 'argon2';
 import { query, queryOne } from '@/db/query.js';
 import { NotFoundError, UnauthorizedError } from '@/http/errors.js';
 import { logger } from '@/lib/logger.js';
+import { toStoredPhone } from '@/lib/phone.js';
 import { doctorsService } from '@/modules/doctors/doctors.service.js';
 import { scheduleOnboardingEmail } from '@/modules/onboarding/onboardingEmail.service.js';
 import * as usersRepository from '@/modules/users/users.repository.js';
@@ -20,6 +21,10 @@ import type {
   VerifyOtpInput,
 } from './auth.schema.js';
 import * as otpRepository from './otp.repository.js';
+import {
+  findOrCreatePatientAccount,
+  linkPatientAccount,
+} from './patientAccount.js';
 import { signAccessToken } from './tokens.js';
 
 const DUMMY_HASH =
@@ -253,6 +258,19 @@ export async function verifyOtp(
     contactEmail?: string | null;
   }
 
+  const requestedRole = input.role?.toLowerCase();
+
+  /* The OTP is verified at this point, which is what makes linking safe. Only
+     for the patient app: a doctor signing in must not touch patient records. */
+  let linkedAccountId: string | null = null;
+  if (requestedRole === 'patient') {
+    try {
+      linkedAccountId = await linkPatientAccount(phone);
+    } catch (err) {
+      logger.warn({ err }, 'Could not link patient account during verifyOtp');
+    }
+  }
+
   let user: UserOtpQueryResult | null = null;
   let patientRecord: any = null;
 
@@ -269,8 +287,6 @@ export async function verifyOtp(
   } catch (err) {
     logger.warn({ err }, 'Error querying patients during verifyOtp');
   }
-
-  const requestedRole = input.role?.toLowerCase();
 
   try {
     user = await queryOne<UserOtpQueryResult>(
@@ -308,16 +324,18 @@ export async function verifyOtp(
            RIGHT(REGEXP_REPLACE(COALESCE(d.phone, ''), '\\\D', '', 'g'), 10) = $2 OR
            RIGHT(REGEXP_REPLACE(COALESCE(u.username, ''), '\\\D', '', 'g'), 10) = $2
          ))
+         OR u.id::text = $4
       )
        ORDER BY (
          CASE
+           WHEN u.id::text = $4 THEN -1
            WHEN $3 = 'doctor' AND (LOWER(COALESCE(u.role, '')) = 'doctor' OR d.id IS NOT NULL) THEN 0
            WHEN $3 = 'patient' AND (LOWER(COALESCE(u.role, '')) = 'patient' OR p.id IS NOT NULL) THEN 0
            ELSE 1
          END
        ) ASC
        LIMIT 1`,
-      [phoneVariants, last10, requestedRole || ''],
+      [phoneVariants, last10, requestedRole || '', linkedAccountId],
     );
   } catch (err) {
     logger.warn({ err }, 'Error querying user by phone during verifyOtp');
@@ -448,51 +466,27 @@ export async function registerPatient(
   } | null = null;
 
   try {
-    user = await queryOne<{
-      id: string;
-      email: string;
-      fullName: string;
-      role: string;
-      tokenVersion: number;
-    }>(
-      `SELECT id, username AS "email", username AS "fullName", role, 0 AS "tokenVersion"
-       FROM user_accounts
-       WHERE (username = $1 OR username = $2)`,
-      [phone, phone.replace(/\s+/g, '')],
-    );
+    const accountId = await findOrCreatePatientAccount(phone);
+    user = accountId
+      ? await queryOne(
+          `SELECT id, username AS "email", username AS "fullName", role, 0 AS "tokenVersion"
+           FROM user_accounts
+           WHERE id = $1`,
+          [accountId],
+        )
+      : null;
   } catch (err) {
-    logger.warn({ err }, 'Query for existing user in registerPatient failed');
+    logger.warn({ err }, 'Patient account lookup in registerPatient failed');
   }
 
   if (!user) {
-    const fallbackEmail =
-      profile.email?.trim() ?? phone;
-    try {
-      user = await queryOne<{
-        id: string;
-        email: string;
-        fullName: string;
-        role: string;
-        tokenVersion: number;
-      }>(
-        `INSERT INTO user_accounts (username, password_hash, role)
-         VALUES ($1, $2, 'patient')
-         RETURNING id, username AS "email", username AS "fullName", role, 0 AS "tokenVersion"`,
-        [phone, DUMMY_HASH],
-      );
-    } catch (err) {
-      logger.warn(
-        { err },
-        'User insert in registerPatient failed, creating fallback user object',
-      );
-      user = {
-        id: `usr_${Date.now()}`,
-        email: fallbackEmail,
-        fullName: profile.fullName,
-        role: 'patient',
-        tokenVersion: 0,
-      };
-    }
+    user = {
+      id: `usr_${Date.now()}`,
+      email: profile.email?.trim() ?? phone,
+      fullName: profile.fullName,
+      role: 'patient',
+      tokenVersion: 0,
+    };
   }
 
   if (user?.id) {
@@ -518,7 +512,7 @@ export async function registerPatient(
           profile.fullName,
           profile.dob ?? null,
           normalizedGender,
-          phone,
+          toStoredPhone(phone),
           profile.email ?? null,
         ],
       );

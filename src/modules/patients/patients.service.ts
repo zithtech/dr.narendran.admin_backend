@@ -1,4 +1,5 @@
 import { pool } from '@/db/pool.js';
+import { normalizeContactPhones, toStoredPhone } from '@/lib/phone.js';
 import { s3Service } from '@/modules/s3/s3.service.js';
 import { normalizeProfileImageReference } from './patientProfileImage.service.js';
 import { ConflictError, ValidationError } from '@/http/errors.js';
@@ -492,7 +493,7 @@ export class PatientsService {
           targetHospitalId,
           data.branch_id || null,
           data.name,
-          data.phone || null,
+          toStoredPhone(data.phone),
           data.email || null,
           data.date_of_birth || null,
           data.gender || null,
@@ -508,7 +509,7 @@ export class PatientsService {
           data.weight_kg || null,
           data.blood_group || null,
           data.marital_status || null,
-          data.emergency_contacts ? JSON.stringify(data.emergency_contacts) : null,
+          data.emergency_contacts ? JSON.stringify(normalizeContactPhones(data.emergency_contacts)) : null,
           normalizeProfileImageReference(data.profile_image_url),
           data.is_active !== undefined ? data.is_active : true,
           data.blood_pressure || null,
@@ -623,7 +624,7 @@ export class PatientsService {
           data.hospital_id,
           data.branch_id || null,
           data.name,
-          data.phone || null,
+          toStoredPhone(data.phone),
           data.email || null,
           data.date_of_birth || null,
           data.gender || null,
@@ -639,7 +640,7 @@ export class PatientsService {
           data.weight_kg || null,
           data.blood_group || null,
           data.marital_status || null,
-          data.emergency_contacts ? JSON.stringify(data.emergency_contacts) : null,
+          data.emergency_contacts ? JSON.stringify(normalizeContactPhones(data.emergency_contacts)) : null,
           normalizeProfileImageReference(data.profile_image_url),
           data.is_active !== undefined ? data.is_active : true,
           data.blood_pressure || null,

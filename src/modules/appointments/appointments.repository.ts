@@ -51,6 +51,7 @@ export function getKolkataDateAndTime(dateInput: string | Date): { dateStr: stri
 import crypto from 'crypto';
 
 import { pool } from '@/db/pool.js';
+import { toStoredPhone } from '@/lib/phone.js';
 import {
   blockCoversTimeSql,
   blockedDateExpr,
@@ -1021,7 +1022,7 @@ export async function createAppointmentTx(params: {
         params.purpose,
         params.patientNote ?? null,
         patientName,
-        patientPhone ?? null,
+        toStoredPhone(patientPhone),
       ],
     );
 
@@ -1691,7 +1692,7 @@ export async function updateAppointmentTx(params: {
     }
     if (params.patientPhone !== undefined) {
       updates.push(`patient_phone = $${idx++}`);
-      values.push(params.patientPhone);
+      values.push(toStoredPhone(params.patientPhone));
     }
     if (params.rescheduleReason !== undefined) {
       updates.push(`reschedule_reason = $${idx++}`);

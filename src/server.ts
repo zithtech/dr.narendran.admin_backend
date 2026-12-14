@@ -15,6 +15,7 @@ import { medicineDoseSchedulerService } from '@/modules/prescriptions/medicineDo
 import { appointmentReminderService } from '@/modules/appointments/appointmentReminder.service.js';
 import { medicineReminderService } from '@/modules/prescriptions/medicineReminder.service.js';
 import { onboardingEmailWorker } from '@/modules/onboarding/onboardingEmail.jobs.js';
+import { attendanceAutoCheckoutWorker } from '@/modules/attendance/attendance.service.js';
 
 const SHUTDOWN_GRACE_MS = 15_000;
 
@@ -50,6 +51,12 @@ if (env.ENABLE_SCHEDULERS) {
    use atomic claims, so several instances can run it without duplicate emails. */
 onboardingEmailWorker.start();
 
+/* Closes attendance sessions left open on a past day (forgotten check-outs).
+   Like the onboarding worker it runs regardless of ENABLE_SCHEDULERS: the main
+   backend has no such job, and each close is a guarded transaction, so several
+   instances can run it without double check-outs. */
+attendanceAutoCheckoutWorker.start();
+
 server.keepAliveTimeout = 65_000;
 server.headersTimeout = 66_000;
 
@@ -58,6 +65,7 @@ const shutdown = createShutdownHandler({
     new Promise<void>((resolve, reject) => {
       void stopChatRelay();
       onboardingEmailWorker.stop();
+      attendanceAutoCheckoutWorker.stop();
       if (env.ENABLE_SCHEDULERS) {
         appointmentReminderService.stopReminderWorker();
         medicineReminderService.stopWorker();

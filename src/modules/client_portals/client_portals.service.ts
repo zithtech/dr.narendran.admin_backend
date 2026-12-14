@@ -6,7 +6,7 @@ import type { PoolClient } from 'pg';
 
 import { env } from '@/config/env.js';
 import { pool } from '@/db/pool.js';
-import { NotFoundError, ValidationError } from '@/http/errors.js';
+import { ConflictError, NotFoundError, ValidationError } from '@/http/errors.js';
 import { labPortalService } from '@/modules/lab_portal/lab_portal.service.js';
 import { buildClientPortalLoginUrl, type PortalUrlContext } from '@/utils/portalUrl.js';
 
@@ -28,6 +28,21 @@ export interface ClientPortalInput {
   password?: string | undefined;
   role?: string | undefined;
   status: 'ACTIVE' | 'INACTIVE';
+  sendEmail?: boolean | undefined;
+}
+
+/**
+ * Turns a unique-key violation on `lab_portal_users` into a 409. The pre-checks
+ * cover the normal case; this covers two requests racing past them (the table is
+ * UNIQUE on lab_id and on username), which would otherwise surface as a 500.
+ */
+function toConflictError(err: unknown, username: string): unknown {
+  const pgErr = err as { code?: string; constraint?: string } | null;
+  if (pgErr?.code !== '23505') return err;
+  if (pgErr.constraint?.includes('lab_id')) {
+    return new ConflictError('A Client Portal already exists for this lab.');
+  }
+  return new ConflictError(`Username "${username}" is already taken. Please choose another.`);
 }
 
 function buildClientLoginUrl(portalToken: string, urlContext?: PortalUrlContext): string {
@@ -320,18 +335,24 @@ export const clientPortalsService = {
     }
 
     const email = (data.email || data.username).trim().toLowerCase();
-    const result = await labPortalService.createPortalAccount(
-      data.lab_id,
-      {
-        username: data.username.trim(),
-        email,
-        password: data.password,
-        status: data.status,
-        sendEmail: true,
-        ...(urlContext?.portalBaseUrl ? { portalBaseUrl: urlContext.portalBaseUrl } : {}),
-      },
-      urlContext,
-    );
+    let result: Awaited<ReturnType<typeof labPortalService.createPortalAccount>>;
+    try {
+      // Rejects a lab that already has a portal and a username already in use.
+      result = await labPortalService.createPortalAccount(
+        data.lab_id,
+        {
+          username: data.username.trim(),
+          email,
+          password: data.password,
+          status: data.status,
+          sendEmail: data.sendEmail ?? true,
+          ...(urlContext?.portalBaseUrl ? { portalBaseUrl: urlContext.portalBaseUrl } : {}),
+        },
+        urlContext,
+      );
+    } catch (err) {
+      throw toConflictError(err, data.username.trim());
+    }
 
     return {
       ...result.account,
@@ -346,6 +367,16 @@ export const clientPortalsService = {
     try {
       const cleanUsername = data.username.trim().toLowerCase();
       const cleanEmail = (data.email || data.username).trim().toLowerCase();
+      if (data.password && data.password.length < 6) {
+        throw new ValidationError('Password must be at least 6 characters.');
+      }
+      const { rows: taken } = await client.query(
+        'SELECT id FROM lab_portal_users WHERE LOWER(username) = $1 AND id <> $2',
+        [cleanUsername, id],
+      );
+      if (taken.length > 0) {
+        throw new ConflictError(`Username "${data.username.trim()}" is already taken. Please choose another.`);
+      }
       let query: string;
       let params: unknown[];
 
@@ -368,10 +399,20 @@ export const clientPortalsService = {
         params = [cleanUsername, cleanEmail, data.status, id];
       }
 
-      const { rows } = await client.query(query, params);
+      let rows: any[];
+      try {
+        ({ rows } = await client.query(query, params));
+      } catch (err) {
+        throw toConflictError(err, data.username.trim());
+      }
       if (rows.length === 0) {
-        const legacy = await updateLegacyAccount(client, id, data, cleanEmail);
-        if (!legacy) throw new NotFoundError('Client portal record not found');
+        let legacy;
+        try {
+          legacy = await updateLegacyAccount(client, id, data, cleanEmail);
+        } catch (err) {
+          throw toConflictError(err, cleanEmail);
+        }
+        if (!legacy) throw new NotFoundError('Client portal record');
         return {
           ...legacy,
           lab_id: null,
@@ -412,7 +453,7 @@ export const clientPortalsService = {
           [id],
         );
         if (res.rowCount === 0) {
-          throw new NotFoundError('Client portal record not found');
+          throw new NotFoundError('Client portal record');
         }
         await retireLegacySourceAccount(client, String(res.rows[0].id), res.rows[0].portal_token ?? null);
         await client.query('COMMIT');
@@ -424,6 +465,61 @@ export const clientPortalsService = {
     } finally {
       client.release();
     }
+  },
+
+  async resetPassword(
+    id: string,
+    input: { newPassword: string; sendEmail?: boolean | undefined; portalBaseUrl?: string | undefined },
+    urlContext?: PortalUrlContext,
+  ) {
+    if (!input.newPassword || input.newPassword.length < 6) {
+      throw new ValidationError('New password must be at least 6 characters.');
+    }
+
+    const { rows } = await pool.query(
+      'SELECT id, lab_id FROM lab_portal_users WHERE id = $1',
+      [id],
+    );
+    if (rows.length > 0) {
+      return labPortalService.resetPortalPassword(
+        rows[0].lab_id,
+        {
+          newPassword: input.newPassword,
+          ...(input.sendEmail !== undefined ? { sendEmail: input.sendEmail } : {}),
+          ...(input.portalBaseUrl ? { portalBaseUrl: input.portalBaseUrl } : {}),
+        },
+        urlContext,
+      );
+    }
+
+    await ensureClientPortalsTable();
+    const passwordHash = await argon2.hash(input.newPassword);
+    const { rows: legacyRows } = await pool.query(
+      `UPDATE client_portals
+       SET password_hash = $1, portal_token = COALESCE(portal_token, $3), updated_at = now()
+       WHERE id = $2
+       RETURNING id, username, role, portal_token`,
+      [passwordHash, id, crypto.randomBytes(24).toString('hex')],
+    );
+    if (legacyRows.length === 0) {
+      throw new NotFoundError('Client portal record');
+    }
+
+    const legacy = legacyRows[0];
+    if (input.sendEmail !== false) {
+      await sendPortalInvitationEmail({
+        toEmail: legacy.username,
+        role: legacy.role,
+        password: input.newPassword,
+        portalToken: legacy.portal_token,
+        isResend: true,
+        urlContext: {
+          ...urlContext,
+          portalBaseUrl: input.portalBaseUrl || urlContext?.portalBaseUrl,
+        },
+      });
+    }
+    return { success: true, message: 'Password reset successfully.' };
   },
 
   async resendInvite(id: string, urlContext?: PortalUrlContext) {
@@ -459,7 +555,7 @@ export const clientPortalsService = {
       [id, crypto.randomBytes(24).toString('hex')],
     );
     if (legacyRows.length === 0) {
-      throw new NotFoundError('Client portal record not found');
+      throw new NotFoundError('Client portal record');
     }
     const legacy = legacyRows[0];
     await sendPortalInvitationEmail({

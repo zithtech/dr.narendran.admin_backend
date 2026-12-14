@@ -240,6 +240,67 @@ export class LabPortalService {
     }
   }
 
+  async updatePortalAccount(
+    labId: string,
+    input: {
+      username: string;
+      email: string;
+      status?: 'ACTIVE' | 'INACTIVE';
+    },
+    urlContext?: PortalUrlContext,
+  ) {
+    const cleanUsername = (input.username || '').trim().toLowerCase();
+    const cleanEmail = (input.email || '').trim().toLowerCase();
+    const status: 'ACTIVE' | 'INACTIVE' = input.status === 'INACTIVE' ? 'INACTIVE' : 'ACTIVE';
+
+    if (cleanUsername.length < 3) {
+      throw new ValidationError('Username must be at least 3 characters.');
+    }
+    if (!cleanEmail || !cleanEmail.includes('@')) {
+      throw new ValidationError('Valid email address is required.');
+    }
+
+    const client = await pool.connect();
+    try {
+      const { rows: labRows } = await client.query('SELECT id FROM labs WHERE id = $1', [labId]);
+      if (labRows.length === 0) {
+        throw new NotFoundError('Lab not found.');
+      }
+
+      const { rows: existingRows } = await client.query(
+        'SELECT id FROM lab_portal_users WHERE lab_id = $1',
+        [labId],
+      );
+      if (existingRows.length === 0) {
+        throw new NotFoundError('No Client Portal account found for this lab.');
+      }
+      const portalId = existingRows[0].id;
+
+      const { rows: takenRows } = await client.query(
+        'SELECT id FROM lab_portal_users WHERE LOWER(username) = $1 AND id <> $2',
+        [cleanUsername, portalId],
+      );
+      if (takenRows.length > 0) {
+        throw new ConflictError(`Username "${input.username.trim()}" is already taken. Please choose another.`);
+      }
+
+      const { rows: updatedRows } = await client.query(
+        `UPDATE lab_portal_users
+         SET username = $1, email = $2, status = $3, updated_at = NOW()
+         WHERE id = $4
+         RETURNING id, lab_id, username, email, status, must_change_password, last_login_at, created_at, updated_at`,
+        [cleanUsername, cleanEmail, status, portalId],
+      );
+
+      return {
+        account: updatedRows[0],
+        login_url: getClientPortalLoginUrl(urlContext),
+      };
+    } finally {
+      client.release();
+    }
+  }
+
   async resetPortalPassword(
     labId: string,
     input: { newPassword: string; sendEmail?: boolean; portalBaseUrl?: string },

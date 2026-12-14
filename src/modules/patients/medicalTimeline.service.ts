@@ -1,7 +1,8 @@
-import { s3Service } from '@/modules/s3/s3.service.js';
 
-import * as repo from './medicalTimeline.repository.js';
+import { signStoredUrl } from '@/modules/s3/signStoredUrl.js';
+
 import { medicalSummaryService } from './medicalSummary.service.js';
+import * as repo from './medicalTimeline.repository.js';
 import type {
   GetMedicalTimelineQuery,
   HealthSummary,
@@ -65,47 +66,7 @@ function calculateAge(dobStr: string | null | undefined): number | null {
 async function signUrl(
   urlOrKey: string | null | undefined,
 ): Promise<string | undefined> {
-  if (!urlOrKey || typeof urlOrKey !== 'string') return undefined;
-  const trimmed = urlOrKey.trim();
-  if (!trimmed) return undefined;
-
-  // If already a presigned URL with active signature, return as-is
-  if (trimmed.includes('X-Amz-Signature') || trimmed.includes('X-Amz-Algorithm')) {
-    return trimmed;
-  }
-
-  // If it's a full Amazon S3 URL, extract the key
-  if (trimmed.includes('amazonaws.com/')) {
-    try {
-      const parts = trimmed.split('.amazonaws.com/');
-      if (parts[1]) {
-        const key = parts[1].split('?')[0];
-        if (key) {
-          return await s3Service.getReadUrl(decodeURIComponent(key), 86400);
-        }
-      }
-    } catch {
-      return trimmed;
-    }
-  }
-
-  // If it's a raw storage key (e.g. 'lab_reports/...', 'prescriptions/...')
-  if (
-    !trimmed.startsWith('http://') &&
-    !trimmed.startsWith('https://') &&
-    !trimmed.startsWith('data:') &&
-    !trimmed.startsWith('blob:')
-  ) {
-    try {
-      const cleanKey = trimmed.replace(/^\/+/, '');
-      return await s3Service.getReadUrl(cleanKey, 86400);
-    } catch (err) {
-      console.warn('signUrl failed for key:', trimmed, err);
-      return trimmed;
-    }
-  }
-
-  return trimmed;
+  return (await signStoredUrl(urlOrKey)) ?? undefined;
 }
 
 export class MedicalTimelineService {

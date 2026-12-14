@@ -1,5 +1,3 @@
-import fs from 'node:fs';
-import path from 'node:path';
 import type { Readable } from 'node:stream';
 import { env } from '@/config/env.js';
 import { logger } from '@/lib/logger.js';
@@ -348,8 +346,7 @@ export class MedicalRecordsService {
     const key = validStorageKey(record.storageKey) ?? keyFromBucketUrl(documentUrl);
     const otherBucket = /^https:\/\//i.test(documentUrl) && !isLocalDocumentUrl(documentUrl) && !keyFromBucketUrl(documentUrl);
 
-    // A record saved by the old local-disk fallback must not be served from disk.
-    if (!key || (isLocalDocumentUrl(documentUrl) && s3Service.hasLocalFile(key))) {
+    if (!key) {
       throw new ConflictError(REQUIRES_MIGRATION_MESSAGE, { details: { requiresMigration: true } });
     }
 
@@ -389,8 +386,7 @@ export class MedicalRecordsService {
    * object is first opened exactly as the streaming endpoint does, so a record
    * that is missing from S3 or needs migration fails here with the same error.
    * `url` is null when no direct S3 link can be given (a type that must not be
-   * rendered, or a legacy file still served from the server); the client then
-   * uses the streaming endpoint instead.
+   * rendered); the client then uses the streaming endpoint instead.
    */
   async getPreviewUrl(id: string): Promise<{ url: string | null; expiresIn: number; fileName: string; fileType: string }> {
     const doc = await this.getRecordStream(id);
@@ -403,10 +399,7 @@ export class MedicalRecordsService {
 }
 
 /**
- * Upload a medical document with the existing S3 upload method, keeping S3 as
- * the only storage. That method also writes a local safety copy and, when the
- * cloud call fails, returns a local proxy URL instead of throwing. The copy is
- * removed straight away, and anything other than an S3 URL in the configured
+ * Upload a medical document to S3. Anything other than an S3 URL in the configured
  * bucket is treated as a failed upload, so the caller never saves a record.
  */
 export async function uploadDocumentToS3(
@@ -420,8 +413,6 @@ export async function uploadDocumentToS3(
     uploadResult = await s3Service.uploadBuffer(storageKey, buffer, mimeType);
   } catch (err) {
     uploadError = err;
-  } finally {
-    await removeLocalCopy(storageKey);
   }
   if (!uploadResult || keyFromBucketUrl(uploadResult.fileUrl) !== storageKey) {
     logger.error(
@@ -433,28 +424,6 @@ export async function uploadDocumentToS3(
     );
   }
   return uploadResult;
-}
-
-/** Remove the local safety copy the shared upload method writes before the S3 call. */
-async function removeLocalCopy(storageKey: string): Promise<void> {
-  const localPath = s3Service.getLocalFilePath(storageKey);
-  try {
-    await fs.promises.unlink(localPath);
-  } catch (err) {
-    if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') {
-      logger.warn({ storageKey, cause: String(err) }, '[MedicalRecordsService] Could not remove local copy');
-    }
-  }
-  // Drop the now-empty <patient>/<folder> directories it created (rmdir never removes a non-empty one).
-  let dir = path.dirname(localPath);
-  for (let level = 0; level < 2; level++) {
-    try {
-      await fs.promises.rmdir(dir);
-    } catch {
-      break;
-    }
-    dir = path.dirname(dir);
-  }
 }
 
 export const medicalRecordsService = new MedicalRecordsService();

@@ -1,21 +1,18 @@
 import type { Request, Response } from "express";
 
 import { ForbiddenError, ValidationError } from "@/http/errors.js";
+import { toAppError } from "@/http/toAppError.js";
 
 import { PrescriptionTemplatesService } from "../prescription_templates/prescription_templates.service.js";
 import { prescriptionsService } from "./prescriptions.service.js";
 
 /**
- * Body of a failed create / update. A missing or invalid required field puts
- * its message in `error`, which the admin app shows, and names the field;
- * other failures keep the generic message. `details` is the message as before.
+ * Body of a create / update rejected for a missing or invalid field. The admin
+ * app shows `error` and uses `field` to highlight the input.
  */
-function prescriptionErrorBody(fallback: string, err: any) {
-  if (err instanceof ValidationError) {
-    const field = (err.details as { field?: string } | undefined)?.field;
-    return { error: err.message, details: err.message, ...(field ? { field } : {}) };
-  }
-  return { error: fallback, details: err?.message };
+function prescriptionErrorBody(err: ValidationError) {
+  const field = (err.details as { field?: string } | undefined)?.field;
+  return { error: err.message, details: err.message, ...(field ? { field } : {}) };
 }
 
 export const PrescriptionsController = {
@@ -52,8 +49,8 @@ export const PrescriptionsController = {
         offset,
       });
       res.json({ status: "success", data: prescriptions });
-    } catch (err: any) {
-      res.status(500).json({ error: "Failed to fetch prescriptions", details: err.message });
+    } catch (err) {
+      throw toAppError(err, "Failed to fetch prescriptions");
     }
   },
 
@@ -65,8 +62,8 @@ export const PrescriptionsController = {
       const patient_id = typeof req.query["patient_id"] === "string" ? req.query["patient_id"] : undefined;
       const prescriptions = await prescriptionsService.getPrescriptions({ user_id, patient_id, tab: "history" });
       res.json({ status: "success", data: prescriptions });
-    } catch (err: any) {
-      res.status(500).json({ error: "Failed to fetch prescription history", details: err.message });
+    } catch (err) {
+      throw toAppError(err, "Failed to fetch prescription history");
     }
   },
 
@@ -79,8 +76,8 @@ export const PrescriptionsController = {
       }
       const prescriptions = await prescriptionsService.getPrescriptions({ patient_id: patientId });
       res.json({ status: "success", data: prescriptions });
-    } catch (err: any) {
-      res.status(500).json({ error: "Failed to fetch patient prescriptions", details: err.message });
+    } catch (err) {
+      throw toAppError(err, "Failed to fetch patient prescriptions");
     }
   },
 
@@ -93,8 +90,8 @@ export const PrescriptionsController = {
       }
       const prescriptions = await prescriptionsService.getPrescriptions({ appointment_id: appointmentId });
       res.json({ status: "success", data: prescriptions });
-    } catch (err: any) {
-      res.status(500).json({ error: "Failed to fetch appointment prescriptions", details: err.message });
+    } catch (err) {
+      throw toAppError(err, "Failed to fetch appointment prescriptions");
     }
   },
 
@@ -120,12 +117,8 @@ export const PrescriptionsController = {
       }
 
       res.json({ status: "success", data: prescription });
-    } catch (err: any) {
-      if (err?.statusCode === 403) {
-        res.status(403).json({ error: err.message });
-        return;
-      }
-      res.status(500).json({ error: "Failed to fetch prescription details", details: err.message });
+    } catch (err) {
+      throw toAppError(err, "Failed to fetch prescription details");
     }
   },
 
@@ -148,12 +141,8 @@ export const PrescriptionsController = {
 
       const medicines = await prescriptionsService.getMedicinesByPrescriptionId(id);
       res.json({ status: "success", data: medicines });
-    } catch (err: any) {
-      if (err?.statusCode === 403) {
-        res.status(403).json({ error: err.message });
-        return;
-      }
-      res.status(500).json({ error: "Failed to fetch medicines", details: err.message });
+    } catch (err) {
+      throw toAppError(err, "Failed to fetch medicines");
     }
   },
 
@@ -162,8 +151,12 @@ export const PrescriptionsController = {
       const actorUserId = (req as any).user?.id;
       const created = await prescriptionsService.createPrescription(req.body, actorUserId);
       res.status(201).json({ status: "success", data: created });
-    } catch (err: any) {
-      res.status(400).json(prescriptionErrorBody("Failed to create prescription", err));
+    } catch (err) {
+      if (err instanceof ValidationError) {
+        res.status(400).json(prescriptionErrorBody(err));
+        return;
+      }
+      throw toAppError(err, "Failed to create prescription");
     }
   },
 
@@ -176,8 +169,12 @@ export const PrescriptionsController = {
       }
       const updated = await prescriptionsService.updatePrescription(id, req.body);
       res.json({ status: "success", data: updated });
-    } catch (err: any) {
-      res.status(400).json(prescriptionErrorBody("Failed to update prescription", err));
+    } catch (err) {
+      if (err instanceof ValidationError) {
+        res.status(400).json(prescriptionErrorBody(err));
+        return;
+      }
+      throw toAppError(err, "Failed to update prescription");
     }
   },
 
@@ -195,8 +192,8 @@ export const PrescriptionsController = {
       res.setHeader("Content-Disposition", `${disposition}; filename="${safeFilename}"`);
       res.setHeader("Access-Control-Expose-Headers", "Content-Disposition");
       res.send(pdfBuffer);
-    } catch (err: any) {
-      res.status(500).json({ error: "Failed to generate prescription PDF", details: err.message });
+    } catch (err) {
+      throw toAppError(err, "Failed to generate prescription PDF");
     }
   },
 
@@ -210,8 +207,8 @@ export const PrescriptionsController = {
       const html = await prescriptionsService.generatePrescriptionHtml(id);
       res.setHeader("Content-Type", "text/html");
       res.send(html);
-    } catch (err: any) {
-      res.status(500).json({ error: "Failed to generate prescription HTML", details: err.message });
+    } catch (err) {
+      throw toAppError(err, "Failed to generate prescription HTML");
     }
   },
 
@@ -233,8 +230,8 @@ export const PrescriptionsController = {
       res.setHeader("Content-Disposition", `attachment; filename="${safeFilename}"`);
       res.setHeader("Access-Control-Expose-Headers", "Content-Disposition");
       res.send(pdfBuffer);
-    } catch (err: any) {
-      res.status(500).json({ error: "Failed to render PDF", details: err.message });
+    } catch (err) {
+      throw toAppError(err, "Failed to render PDF");
     }
   },
 };

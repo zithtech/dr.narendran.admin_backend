@@ -1,5 +1,8 @@
 import type { Request, Response } from 'express';
 import { z } from 'zod';
+
+import { toAppError } from '@/http/toAppError.js';
+
 import { allianceDoctorsRepository } from './allianceDoctors.repository.js';
 import { createAllianceDoctorSchema, updateAllianceDoctorSchema } from './allianceDoctors.schema.js';
 
@@ -27,9 +30,8 @@ export const AllianceDoctorsController = {
         data: doctors,
         total,
       });
-    } catch (err: any) {
-      console.error('AllianceDoctorsController.getAll error:', err);
-      res.status(500).json({ error: 'Failed to fetch alliance doctors', details: err.message });
+    } catch (err) {
+      throw toAppError(err, 'Failed to fetch alliance doctors');
     }
   },
 
@@ -48,9 +50,8 @@ export const AllianceDoctorsController = {
       }
 
       res.json({ status: 'success', data: doctor });
-    } catch (err: any) {
-      console.error('AllianceDoctorsController.getById error:', err);
-      res.status(500).json({ error: 'Failed to fetch alliance doctor details', details: err.message });
+    } catch (err) {
+      throw toAppError(err, 'Failed to fetch alliance doctor details');
     }
   },
 

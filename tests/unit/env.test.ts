@@ -104,4 +104,77 @@ describe('env validation', () => {
     expect(env.RATE_LIMIT_MAX).toBe(500);
     expect(env.SKIP_RATE_LIMIT).toBe(true);
   });
+
+  it('refuses to start when NODE_ENV is not set', async () => {
+    await expect(loadEnvWith({NODE_ENV: ''})).rejects.toThrow(
+      /NODE_ENV: must be set to development, test or production/,
+    );
+  });
+});
+
+describe('production settings', () => {
+  const PRODUCTION = {
+    NODE_ENV: 'production',
+    JWT_SECRET: 'x'.repeat(48),
+    AWS_ACCESS_KEY_ID: 'key',
+    AWS_SECRET_ACCESS_KEY: 'secret',
+    S3_BUCKET_NAME: 'bucket',
+    SYSTEM_EMAIL: 'mail@clinic.test',
+    SYSTEM_APP_PASSWORD: 'password',
+    SYSTEM_HOST: 'smtp.clinic.test',
+    INTERNAL_SERVICE_SECRET: 'y'.repeat(48),
+    TRUST_PROXY_HOPS: '1',
+  };
+
+  it('starts when everything is set', async () => {
+    const {env} = await loadEnvWith(PRODUCTION);
+    expect(env.IS_PRODUCTION).toBe(true);
+    expect(env.TRUST_PROXY_HOPS).toBe(1);
+  });
+
+  it.each([
+    'AWS_ACCESS_KEY_ID',
+    'AWS_SECRET_ACCESS_KEY',
+    'S3_BUCKET_NAME',
+    'SYSTEM_APP_PASSWORD',
+    'SYSTEM_HOST',
+    'INTERNAL_SERVICE_SECRET',
+  ])('refuses to start without %s', async (name) => {
+    await expect(loadEnvWith({...PRODUCTION, [name]: ''})).rejects.toThrow(
+      new RegExp(`${name}: is required in production`),
+    );
+  });
+
+  it.each([
+    ['JWT_SECRET', 'replace-me-with-at-least-32-random-characters'],
+    ['SYSTEM_EMAIL', 'system@example.com'],
+    ['SYSTEM_APP_PASSWORD', 'change_me'],
+    ['SYSTEM_HOST', 'smtp.example.com'],
+    ['INTERNAL_SERVICE_SECRET', 'dr-narendran-internal-key-secret'],
+  ])('refuses the example value of %s', async (name, value) => {
+    await expect(loadEnvWith({...PRODUCTION, [name]: value})).rejects.toThrow(
+      new RegExp(`${name}: still has the example value`),
+    );
+  });
+
+  it('refuses to start as if there were no proxy in front', async () => {
+    await expect(loadEnvWith({...PRODUCTION, TRUST_PROXY_HOPS: '0'})).rejects.toThrow(
+      /TRUST_PROXY_HOPS: must be at least 1/,
+    );
+  });
+
+  it('accepts R2 storage in place of S3', async () => {
+    const r2 = {
+      ...PRODUCTION,
+      S3_BUCKET_NAME: '',
+      AWS_ACCESS_KEY_ID: '',
+      AWS_SECRET_ACCESS_KEY: '',
+      R2_ACCOUNT_ID: 'acc',
+      R2_BUCKET_NAME: 'b',
+      R2_ACCESS_KEY_ID: 'k',
+      R2_SECRET_ACCESS_KEY: 's',
+    };
+    expect((await loadEnvWith(r2)).env.IS_PRODUCTION).toBe(true);
+    await expect(loadEnvWith({...r2, R2_BUCKET_NAME: ''})).rejects.toThrow(/S3_BUCKET_NAME/);
+  });
 });

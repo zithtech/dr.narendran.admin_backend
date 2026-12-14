@@ -1,5 +1,7 @@
 import { Router } from "express";
 
+import { toAppError } from "@/http/toAppError.js";
+
 import { PharmacyController } from "./pharmacy.controller.js";
 
 export const pharmacyRouter: Router = Router();
@@ -20,7 +22,7 @@ pharmacyRouter.patch("/orders/:id/status", async (req, res) => {
     const { ordersService } = await import("../orders/orders.service.js");
     const result = await ordersService.updateOrderStatus(id, status, { note });
     res.json({ status: "success", data: result });
-  } catch (err: any) {
-    res.status(500).json({ error: "Failed to update order status", details: err.message });
+  } catch (err) {
+    throw toAppError(err, "Failed to update order status");
   }
 });

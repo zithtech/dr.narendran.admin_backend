@@ -60,7 +60,7 @@ describe('Chat Attachments Unit Tests', () => {
     });
 
     const file = {
-      buffer: Buffer.from('fake-image-bytes'),
+      buffer: Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10]),
       fileName: 'xray.jpg',
       mimeType: 'image/jpeg',
       fileSize: 1024 * 50,
@@ -312,7 +312,7 @@ describe('Chat Attachments Unit Tests', () => {
     });
 
     const file = {
-      buffer: Buffer.from('fake-excel-data'),
+      buffer: Buffer.from('PK\x03\x04fake-excel-data', 'latin1'),
       fileName: 'metrics.xlsx',
       mimeType: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
       fileSize: 1024 * 80,

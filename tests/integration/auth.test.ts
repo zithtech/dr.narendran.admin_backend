@@ -116,6 +116,28 @@ describe('GET /api/auth/me', () => {
     expect(res.status).toBe(401);
   });
 
+  it('401s when a valid token is sent in the URL instead of the header', async () => {
+    vi.mocked(usersRepository.findAuthContextById).mockResolvedValue(
+      makeAuthContext(),
+    );
+
+    const res = await request(app).get(`/api/auth/me?token=${tokenFor()}`);
+
+    expect(res.status).toBe(401);
+    expect(usersRepository.findAuthContextById).not.toHaveBeenCalled();
+  });
+
+  it('logs the full request path without the query string', async () => {
+    const log = vi.spyOn(console, 'log').mockImplementation(() => undefined);
+
+    await request(app).get('/api/auth/me?token=secret-value');
+    const lines = log.mock.calls.map((args) => String(args[0]));
+    log.mockRestore();
+
+    expect(lines.some((l) => l.startsWith('[GET] /api/auth/me - 401'))).toBe(true);
+    expect(lines.join('\n')).not.toContain('secret-value');
+  });
+
   it.each([
     ['malformed token', 'Bearer not.a.jwt'],
     ['wrong scheme', 'Basic abcdef'],

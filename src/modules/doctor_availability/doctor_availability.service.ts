@@ -1,7 +1,7 @@
-import type {PoolClient} from 'pg';
+import type { PoolClient } from 'pg';
 
-import {pool} from '@/db/pool.js';
-import {ConflictError, ValidationError} from '@/http/errors.js';
+import { pool } from '@/db/pool.js';
+import { ConflictError, ValidationError } from '@/http/errors.js';
 import { getDoctorAvailability as getDoctorAvailabilityRepo } from '@/modules/appointments/appointments.repository.js';
 
 import { isAllDayBlock } from './blockedDateRules.js';
@@ -126,10 +126,10 @@ async function withDoctorScheduleLock<T>(
     return result;
   } catch (err) {
     await client.query('ROLLBACK').catch(() => undefined);
-    if ((err as {code?: string}).code === '23505') {
+    if ((err as { code?: string }).code === '23505') {
       throw new ConflictError(
         'This doctor already has an identical schedule for this day, time and branch.',
-        {cause: err},
+        { cause: err },
       );
     }
     throw err;
@@ -148,7 +148,7 @@ async function assertNoScheduleConflict(
   entry: ScheduleEntry,
   ignoreId?: string,
 ): Promise<void> {
-  const {rows} = await db.query<ScheduleRow>(
+  const { rows } = await db.query<ScheduleRow>(
     `SELECT id, branch_id, day_of_week, start_time, end_time, status
      FROM doctor_availability
      WHERE doctor_id = $1 AND day_of_week = $2 AND ($3::uuid IS NULL OR id <> $3::uuid)
@@ -163,8 +163,7 @@ async function assertNoScheduleConflict(
   if (duplicate) {
     const inactive = duplicate.status.toUpperCase() !== 'ACTIVE';
     throw new ConflictError(
-      `A schedule for ${day} (${range(entry.start_time, entry.end_time)}) already exists at this branch${
-        inactive ? ' and is inactive. Edit that schedule instead.' : '.'
+      `A schedule for ${day} (${range(entry.start_time, entry.end_time)}) already exists at this branch${inactive ? ' and is inactive. Edit that schedule instead.' : '.'
       }`,
     );
   }
@@ -208,7 +207,7 @@ export class DoctorAvailabilityService {
   async getAllAvailabilities(doctorId?: string) {
     const client = await pool.connect();
     try {
-      const {rows} = await client.query(
+      const { rows } = await client.query(
         `
         SELECT 
           a.id,
@@ -267,7 +266,7 @@ export class DoctorAvailabilityService {
   async getAvailabilityByDoctor(doctorId: string) {
     const client = await pool.connect();
     try {
-      const {rows} = await client.query(
+      const { rows } = await client.query(
         `
         SELECT 
           a.id,
@@ -326,7 +325,7 @@ export class DoctorAvailabilityService {
     const entry = toScheduleEntry(data);
     return withDoctorScheduleLock(data.doctor_id, async (db) => {
       await assertNoScheduleConflict(db, data.doctor_id, entry);
-      const {rows} = await db.query(
+      const { rows } = await db.query(
         `INSERT INTO doctor_availability (doctor_id, branch_id, day_of_week, start_time, end_time, status, slot_length, created_at, updated_at) 
          VALUES ($1, $2, $3, $4, $5, $6, $7, NOW(), NOW()) RETURNING *`,
         [
@@ -347,7 +346,7 @@ export class DoctorAvailabilityService {
     const entry = toScheduleEntry(data);
     // The entry keeps its own doctor, so the check must use that one and not
     // whichever doctor_id the request carries.
-    const {rows: owner} = await pool.query<{doctor_id: string}>(
+    const { rows: owner } = await pool.query<{ doctor_id: string }>(
       'SELECT doctor_id FROM doctor_availability WHERE id = $1',
       [id],
     );
@@ -355,7 +354,7 @@ export class DoctorAvailabilityService {
     if (!doctorId) return null;
 
     return withDoctorScheduleLock(doctorId, async (db) => {
-      const {rows: currentRows} = await db.query<ScheduleRow>(
+      const { rows: currentRows } = await db.query<ScheduleRow>(
         `SELECT id, branch_id, day_of_week, start_time, end_time, status
          FROM doctor_availability WHERE id = $1`,
         [id],
@@ -373,7 +372,7 @@ export class DoctorAvailabilityService {
         await assertNoScheduleConflict(db, doctorId, entry, id);
       }
 
-      const {rows} = await db.query(
+      const { rows } = await db.query(
         `UPDATE doctor_availability 
          SET branch_id = $1, day_of_week = $2, start_time = $3, end_time = $4, status = $5, slot_length = $6, updated_at = NOW() 
          WHERE id = $7 RETURNING *`,
@@ -394,7 +393,7 @@ export class DoctorAvailabilityService {
   async updateSlotLengthForDoctor(doctorId: string, slotLength: number) {
     const client = await pool.connect();
     try {
-      const {rows} = await client.query(
+      const { rows } = await client.query(
         `UPDATE doctor_availability 
          SET slot_length = $1, updated_at = NOW() 
          WHERE doctor_id = $2 
@@ -412,7 +411,7 @@ export class DoctorAvailabilityService {
     try {
       await client.query('BEGIN');
       await deleteHiddenCopies(client, id);
-      const {rowCount} = await client.query(
+      const { rowCount } = await client.query(
         'DELETE FROM doctor_availability WHERE id = $1',
         [id],
       );
@@ -613,21 +612,20 @@ export class DoctorAvailabilityService {
         const isExAllDay = isAllDayBlock(exStart, exEnd);
 
         if (isExAllDay || isNewAllDay) {
-          throw new Error(
-            `This date (${normalizedDate}) is already blocked for this doctor${
-              ex.reason ? ` (${ex.reason})` : ''
+          throw new ConflictError(
+            `This date (${normalizedDate}) is already blocked for this doctor${ex.reason ? ` (${ex.reason})` : ''
             }. Duplicate blocked dates are not allowed.`
           );
         }
 
         if (exStart === startTime && exEnd === endTime) {
-          throw new Error(
+          throw new ConflictError(
             `This time slot (${startTime.slice(0, 5)} - ${endTime.slice(0, 5)}) is already blocked on ${normalizedDate}.`
           );
         }
 
         if (startTime < exEnd && endTime > exStart) {
-          throw new Error(
+          throw new ConflictError(
             `Blocked time overlaps with an existing block on ${normalizedDate} (${exStart.slice(0, 5)} - ${exEnd.slice(0, 5)}).`
           );
         }
@@ -717,15 +715,14 @@ export class DoctorAvailabilityService {
             const isExAllDay = isAllDayBlock(exStart, exEnd);
 
             if (isExAllDay || isNewAllDay) {
-              throw new Error(
-                `This date (${targetDate}) is already blocked for this doctor${
-                  ex.reason ? ` (${ex.reason})` : ''
+              throw new ConflictError(
+                `This date (${targetDate}) is already blocked for this doctor${ex.reason ? ` (${ex.reason})` : ''
                 }.`
               );
             }
 
             if (targetStart < exEnd && targetEnd > exStart) {
-              throw new Error(
+              throw new ConflictError(
                 `Blocked time overlaps with an existing block on ${targetDate} (${exStart.slice(0, 5)} - ${exEnd.slice(0, 5)}).`
               );
             }

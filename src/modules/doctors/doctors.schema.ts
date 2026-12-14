@@ -167,7 +167,6 @@ export const doctorSchema = z.object({
     .union([z.string().trim().max(20), z.literal(''), z.null()])
     .optional()
     .nullable(),
-  is_active: z.boolean().optional().nullable(),
 });
 
 export type DoctorInput = z.infer<typeof doctorSchema>;

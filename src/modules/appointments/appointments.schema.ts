@@ -153,7 +153,15 @@ export const AvailabilityRuleSchema = z.object({
 export const UpdateAvailabilitySchema = z.object({
   location_id: z.string().uuid('Invalid location ID').nullable().optional(),
   slot_duration_minutes: z.number().int().min(10).max(120).default(30),
-  rules: z.array(AvailabilityRuleSchema).max(7),
+  rules: z
+    .array(AvailabilityRuleSchema)
+    .max(7)
+    .refine(
+      (rules) =>
+        new Set(rules.map((r) => `${r.day_of_week}|${r.start_time_1}|${r.end_time_1}`)).size ===
+        rules.length,
+      'The same day and time is listed more than once.',
+    ),
 });
 
 export const AddBlockedDateSchema = z.object({

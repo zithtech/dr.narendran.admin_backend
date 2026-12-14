@@ -4,9 +4,14 @@ import crypto from 'node:crypto';
 import argon2 from 'argon2';
 
 import { query, queryOne } from '@/db/query.js';
-import { NotFoundError, UnauthorizedError } from '@/http/errors.js';
+import {
+  ConflictError,
+  NotFoundError,
+  UnauthorizedError,
+  ValidationError,
+} from '@/http/errors.js';
 import { logger } from '@/lib/logger.js';
-import { toStoredPhone } from '@/lib/phone.js';
+import { toMobile, toStoredPhone } from '@/lib/phone.js';
 import { doctorsService } from '@/modules/doctors/doctors.service.js';
 import { scheduleOnboardingEmail } from '@/modules/onboarding/onboardingEmail.service.js';
 import * as usersRepository from '@/modules/users/users.repository.js';
@@ -457,92 +462,85 @@ export async function registerPatient(
   const phone = input.phone.trim();
   const profile = input.profile;
 
-  let user: {
-    id: string;
-    email: string;
-    fullName: string;
-    role: string;
-    tokenVersion: number;
-  } | null = null;
-
-  try {
-    const accountId = await findOrCreatePatientAccount(phone);
-    user = accountId
-      ? await queryOne(
-          `SELECT id, username AS "email", username AS "fullName", role, 0 AS "tokenVersion"
-           FROM user_accounts
-           WHERE id = $1`,
-          [accountId],
-        )
-      : null;
-  } catch (err) {
-    logger.warn({ err }, 'Patient account lookup in registerPatient failed');
+  /* Patient logins are Indian mobiles only (see findOrCreatePatientAccount).
+     Say so up front instead of failing later with a half-made account. */
+  if (!toMobile(phone)) {
+    throw new ValidationError('Enter a valid Indian mobile number.');
   }
 
+  const accountId = await findOrCreatePatientAccount(phone);
+  const user = accountId
+    ? await queryOne<{
+        id: string;
+        email: string;
+        fullName: string;
+        role: string;
+        tokenVersion: number;
+      }>(
+        `SELECT id, username AS "email", username AS "fullName", role, 0 AS "tokenVersion"
+         FROM user_accounts
+         WHERE id = $1`,
+        [accountId],
+      )
+    : null;
+  /* Every form of this number is taken by a doctor's login. Never fall back
+     to an id that exists nowhere: the app would hold a token for nobody. */
   if (!user) {
-    user = {
-      id: `usr_${Date.now()}`,
-      email: profile.email?.trim() ?? phone,
-      fullName: profile.fullName,
-      role: 'patient',
-      tokenVersion: 0,
-    };
+    throw new ConflictError(
+      'This mobile number cannot be registered. Please contact the clinic.',
+    );
   }
 
-  if (user?.id) {
+  const normalizedGender = profile.gender
+    ? profile.gender.toLowerCase() === 'female'
+      ? 'female'
+      : profile.gender.toLowerCase() === 'male'
+        ? 'male'
+        : 'other'
+    : 'other';
+
+  // Not caught: registration succeeds only once the patient record exists.
+  await query(
+    `INSERT INTO patients (user_account_id, name, date_of_birth, gender, phone, email)
+     VALUES ($1, $2, $3, $4, $5, $6)
+     ON CONFLICT (user_account_id) DO UPDATE
+     SET name = EXCLUDED.name,
+         date_of_birth = EXCLUDED.date_of_birth,
+         gender = EXCLUDED.gender,
+         updated_at = now()`,
+    [
+      user.id,
+      profile.fullName,
+      profile.dob ?? null,
+      normalizedGender,
+      toStoredPhone(phone),
+      profile.email ?? null,
+    ],
+  );
+
+  if (input.consents.records) {
     try {
-      const normalizedGender = profile.gender
-        ? profile.gender.toLowerCase() === 'female'
-          ? 'female'
-          : profile.gender.toLowerCase() === 'male'
-            ? 'male'
-            : 'other'
-        : 'other';
-
       await query(
-        `INSERT INTO patients (user_account_id, name, date_of_birth, gender, phone, email)
-         VALUES ($1, $2, $3, $4, $5, $6)
-         ON CONFLICT (user_account_id) DO UPDATE
-         SET name = EXCLUDED.name,
-             date_of_birth = EXCLUDED.date_of_birth,
-             gender = EXCLUDED.gender,
-             updated_at = now()`,
-        [
-          user.id,
-          profile.fullName,
-          profile.dob ?? null,
-          normalizedGender,
-          toStoredPhone(phone),
-          profile.email ?? null,
-        ],
+        `INSERT INTO user_consents (user_id, consent_type, version) VALUES ($1, 'records', '1.0')`,
+        [user.id],
       );
-
-      if (input.consents.records) {
-        await query(
-          `INSERT INTO user_consents (user_id, consent_type, version) VALUES ($1, 'records', '1.0')`,
-          [user.id],
-        );
-      }
     } catch (err) {
-      logger.warn(
-        { err },
-        'Could not insert patients or user_consents record',
-      );
+      logger.error({ err }, 'Could not record patient consent during registration');
     }
   }
 
-  await createUserSession(user!.id);
+  await createUserSession(user.id);
   const token = signAccessToken({
-    sub: user!.id,
-    email: user!.email || `${user!.id}@patient.app`,
+    sub: user.id,
+    email: user.email || `${user.id}@patient.app`,
     role: 'patient',
-    tokenVersion: user!.tokenVersion ?? 0,
+    tokenVersion: user.tokenVersion ?? 0,
   });
 
   return {
     token,
     user: {
-      id: user!.id,
+      id: user.id,
       phone,
       fullName: profile.fullName,
       email: profile.email,

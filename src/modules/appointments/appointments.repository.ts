@@ -51,6 +51,7 @@ export function getKolkataDateAndTime(dateInput: string | Date): { dateStr: stri
 import crypto from 'crypto';
 
 import { pool } from '@/db/pool.js';
+import { toStoredPhone } from '@/lib/phone.js';
 import { BadRequestError, ConflictError, NotFoundError } from '@/http/errors.js';
 import {
   blockCoversTimeSql,
@@ -1018,7 +1019,7 @@ export async function createAppointmentTx(params: {
         params.purpose,
         params.patientNote ?? null,
         patientName,
-        patientPhone ?? null,
+        toStoredPhone(patientPhone),
       ],
     );
 
@@ -1693,7 +1694,7 @@ export async function updateAppointmentTx(params: {
     }
     if (params.patientPhone !== undefined) {
       updates.push(`patient_phone = $${idx++}`);
-      values.push(params.patientPhone);
+      values.push(toStoredPhone(params.patientPhone));
     }
     if (params.rescheduleReason !== undefined) {
       updates.push(`reschedule_reason = $${idx++}`);
@@ -1844,7 +1845,7 @@ export async function getDoctorIdByUserId(userId: string): Promise<string | null
       );
       if (rows[0]?.id) return rows[0].id;
     }
-  } catch (_e) {}
+  } catch (_e) { }
 
   // 2. Try user_accounts table (admin portal / doctor users)
   try {
@@ -1862,7 +1863,7 @@ export async function getDoctorIdByUserId(userId: string): Promise<string | null
       );
       if (rows[0]?.id) return rows[0].id;
     }
-  } catch (_e) {}
+  } catch (_e) { }
 
   // 3. Fallback: try direct user_account_id match on doctors
   const { rows } = await pool.query(

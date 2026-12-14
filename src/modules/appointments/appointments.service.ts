@@ -6,6 +6,7 @@ function formatDateKey(date: Date): string {
   return `${year}-${month}-${day}`;
 }
 import { BadRequestError, ConflictError, NotFoundError } from '@/http/errors.js';
+import { toStoredPhone } from '@/lib/phone.js';
 import { logger } from '@/lib/logger.js';
 import { isActiveDoctorStatus } from '@/modules/doctors/doctorStatus.js';
 import { notificationService } from '@/modules/notifications/notification.service.js';
@@ -150,7 +151,7 @@ export async function createAppointment(
               `INSERT INTO patients (name, phone, hospital_id, branch_id, status, created_at, updated_at)
                VALUES ($1, $2, $3, $4, 'ACTIVE', NOW(), NOW())
                RETURNING id`,
-              [input.patientName, input.patientPhone || null, hospitalId, branchId || null],
+              [input.patientName, toStoredPhone(input.patientPhone), hospitalId, branchId || null],
             );
             if (newPat.rows[0]) {
               effectivePatientId = newPat.rows[0].id;

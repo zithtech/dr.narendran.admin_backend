@@ -1,5 +1,6 @@
 import type { Request, Response } from "express";
 
+import { toAppError } from "@/http/toAppError.js";
 import { logger } from "@/lib/logger.js";
 import { s3Service } from "@/modules/s3/s3.service.js";
 
@@ -66,9 +67,8 @@ export class PrescriptionTemplatesController {
       }
 
       res.json({ template, data: template });
-    } catch (e: any) {
-      logger.error({ err: e }, "Failed to get prescription template by ID");
-      res.status(500).json({ error: e?.message || "Internal Server Error" });
+    } catch (e) {
+      throw toAppError(e, "Failed to get prescription template by ID");
     }
   }
 
@@ -105,9 +105,8 @@ export class PrescriptionTemplatesController {
         data: created,
         template: created,
       });
-    } catch (e: any) {
-      logger.error({ err: e }, "Failed to create prescription template");
-      res.status(500).json({ error: "Internal Server Error", details: e?.message });
+    } catch (e) {
+      throw toAppError(e, "Failed to create prescription template");
     }
   }
 
@@ -149,9 +148,8 @@ export class PrescriptionTemplatesController {
         layout_config: updated.layout_config,
         updated_at: updated.updated_at,
       });
-    } catch (e: any) {
-      logger.error({ err: e }, "Failed to update prescription template");
-      res.status(500).json({ error: "Internal Server Error", details: e?.message });
+    } catch (e) {
+      throw toAppError(e, "Failed to update prescription template");
     }
   }
 
@@ -172,9 +170,8 @@ export class PrescriptionTemplatesController {
         message: "Prescription template activated successfully",
         data: activated,
       });
-    } catch (e: any) {
-      logger.error({ err: e }, "Failed to activate prescription template");
-      res.status(500).json({ error: e?.message || "Internal Server Error" });
+    } catch (e) {
+      throw toAppError(e, "Failed to activate prescription template");
     }
   }
 
@@ -197,9 +194,8 @@ export class PrescriptionTemplatesController {
         message: "Template duplicated as draft",
         data: duplicated,
       });
-    } catch (e: any) {
-      logger.error({ err: e }, "Failed to duplicate prescription template");
-      res.status(500).json({ error: e?.message || "Internal Server Error" });
+    } catch (e) {
+      throw toAppError(e, "Failed to duplicate prescription template");
     }
   }
 
@@ -224,9 +220,8 @@ export class PrescriptionTemplatesController {
         status: "success",
         message: "Prescription template deleted successfully",
       });
-    } catch (e: any) {
-      logger.error({ err: e }, "Failed to delete prescription template");
-      res.status(500).json({ error: e?.message || "Internal Server Error" });
+    } catch (e) {
+      throw toAppError(e, "Failed to delete prescription template");
     }
   }
 
@@ -253,7 +248,7 @@ export class PrescriptionTemplatesController {
         const userId = (req as any).user?.id || "preview";
         const key = `prescriptions/previews/${userId}/preview_${Date.now()}.pdf`;
         const { fileUrl } = await s3Service.uploadBuffer(key, pdfBuffer, "application/pdf");
-        const signedUrl = await s3Service.getReadUrl(key, 86400);
+        const signedUrl = await s3Service.getReadUrl(key);
 
         const { prescriptionId, appointmentId } = req.body || {};
         const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -292,9 +287,8 @@ export class PrescriptionTemplatesController {
       res.setHeader("Content-Type", "application/pdf");
       res.setHeader("Content-Disposition", 'attachment; filename="prescription_preview.pdf"');
       res.send(pdfBuffer);
-    } catch (e: any) {
-      logger.error({ err: e }, "Failed to generate preview PDF");
-      res.status(500).json({ error: "Failed to generate preview PDF", details: e?.message });
+    } catch (e) {
+      throw toAppError(e, "Failed to generate preview PDF");
     }
   }
 
@@ -307,10 +301,10 @@ export class PrescriptionTemplatesController {
       }
 
       const mime = file.mimetype.toLowerCase();
-      const ALLOWED = ["image/jpeg", "image/png", "image/webp", "image/gif", "image/svg+xml"];
-      if (!ALLOWED.includes(mime) && !mime.startsWith("image/")) {
+      const ALLOWED = ["image/jpeg", "image/png", "image/webp", "image/gif"];
+      if (!ALLOWED.includes(mime)) {
         res.status(400).json({
-          error: `Unsupported image format (${file.mimetype}). Allowed formats: JPG, PNG, WEBP, SVG.`,
+          error: `Unsupported image format (${file.mimetype}). Allowed formats: JPG, PNG, WEBP, GIF.`,
         });
         return;
       }
@@ -328,7 +322,7 @@ export class PrescriptionTemplatesController {
       const uploadResult = await s3Service.uploadBuffer(
         storageKey,
         file.buffer,
-        file.mimetype || "image/png"
+        mime
       );
 
       res.status(200).json({
@@ -341,9 +335,8 @@ export class PrescriptionTemplatesController {
           mimeType: file.mimetype,
         },
       });
-    } catch (e: any) {
-      logger.error({ err: e }, "Failed to upload prescription template image");
-      res.status(500).json({ error: "Failed to upload image", details: e?.message });
+    } catch (e) {
+      throw toAppError(e, "Failed to upload prescription template image");
     }
   }
 }

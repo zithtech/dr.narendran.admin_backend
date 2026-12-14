@@ -149,7 +149,7 @@ describe('Chat Search Feature Unit Tests', () => {
     );
 
     expect(results).toHaveLength(1);
-    expect(s3Service.getReadUrl).toHaveBeenCalledWith('chats/lab_report.pdf', 86400);
+    expect(s3Service.getReadUrl).toHaveBeenCalledWith('chats/lab_report.pdf');
     expect(results[0]!.attachment_url).toBe('https://signed.s3.com/chats/lab_report.pdf');
     expect(results[0]!.attachment_name).toBe('Lab_Report.pdf');
   });

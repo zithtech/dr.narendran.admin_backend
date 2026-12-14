@@ -1,7 +1,8 @@
 import type {Request, Response} from 'express';
-import {z} from 'zod';
 
-import { AppError } from '@/http/errors.js';
+import { BadRequestError } from '@/http/errors.js';
+import { toAppError } from '@/http/toAppError.js';
+
 import {patientSchema, patientSettingsUpdateSchema} from './patients.schema.js';
 import {patientsService} from './patients.service.js';
 
@@ -15,9 +16,8 @@ export const PatientsController = {
         null;
       const result = await patientsService.checkPhoneAvailability(phone, excludePatientId);
       res.json(result);
-    } catch (err: unknown) {
-      const message = (err as any)?.message || 'Failed to check phone number availability';
-      res.status(500).json({ error: message, message });
+    } catch (err) {
+      throw toAppError(err, 'Failed to check phone number availability');
     }
   },
   async getAll(req: Request, res: Response) {
@@ -50,8 +50,8 @@ export const PatientsController = {
       const hospitalId = typeof hospitalIdParam === 'string' && hospitalIdParam.trim() ? hospitalIdParam.trim() : undefined;
       const settings = await patientsService.getPatientSettings(hospitalId);
       res.json(settings);
-    } catch (err: any) {
-      res.status(500).json({ error: err?.message || 'Failed to fetch patient settings' });
+    } catch (err) {
+      throw toAppError(err, 'Failed to fetch patient settings');
     }
   },
 
@@ -60,13 +60,8 @@ export const PatientsController = {
       const parsed = patientSettingsUpdateSchema.parse(req.body);
       const settings = await patientsService.updatePatientSettings(parsed.hospital_id, parsed.prefix);
       res.json(settings);
-    } catch (err: unknown) {
-      if (err instanceof z.ZodError) {
-        res.status(400).json({ error: (err as any).issues[0]?.message || 'Invalid input data' });
-        return;
-      }
-      const message = (err as any)?.message || 'Failed to update patient settings';
-      res.status(400).json({ error: message });
+    } catch (err) {
+      throw toAppError(err, 'Failed to update patient settings');
     }
   },
 
@@ -105,25 +100,11 @@ export const PatientsController = {
       };
       const patient = await patientsService.createPatient(cleanData);
       res.status(201).json(patient);
-    } catch (err: unknown) {
-      if (err instanceof z.ZodError) {
-        res.status(400).json({error: (err as any).issues[0].message, message: (err as any).issues[0].message});
-        return;
+    } catch (err) {
+      if ((err as { code?: string })?.code === '23505') {
+        throw new BadRequestError('User account or patient code already exists', { cause: err });
       }
-      if (err instanceof AppError || (err as any).statusCode) {
-        const statusCode = (err as any).statusCode || 400;
-        const msg = (err as any).message;
-        res.status(statusCode).json({ error: msg, message: msg });
-        return;
-      }
-      if ((err as any).code === '23505') {
-        res
-          .status(400)
-          .json({error: 'User account or patient code already exists', message: 'User account or patient code already exists'});
-        return;
-      }
-      const message = (err as any)?.message || 'Failed to create patient';
-      res.status(500).json({error: message, message});
+      throw toAppError(err, 'Failed to create patient');
     }
   },
 
@@ -171,29 +152,11 @@ export const PatientsController = {
         return;
       }
       res.json(patient);
-    } catch (err: unknown) {
-      if (err instanceof z.ZodError) {
-        const msg = (err as any).issues?.[0]?.message || 'Validation error';
-        res.status(400).json({ error: msg, message: msg });
-        return;
+    } catch (err) {
+      if ((err as { code?: string })?.code === '23505') {
+        throw new BadRequestError('User account is already linked to another patient', { cause: err });
       }
-      if (err instanceof AppError || (err as any).statusCode) {
-        const statusCode = (err as any).statusCode || 400;
-        const msg = (err as any).message;
-        res.status(statusCode).json({ error: msg, message: msg });
-        return;
-      }
-      if ((err as any).code === '23505') {
-        res
-          .status(400)
-          .json({
-            error: 'User account is already linked to another patient',
-            message: 'User account is already linked to another patient',
-          });
-        return;
-      }
-      const message = (err as any)?.message || 'Failed to update patient';
-      res.status(500).json({ error: message, message });
+      throw toAppError(err, 'Failed to update patient');
     }
   },
 

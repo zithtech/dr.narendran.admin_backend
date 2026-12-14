@@ -5,6 +5,7 @@ import { hash, verify } from 'argon2';
 import { pool } from '@/db/pool.js';
 import { getTenantPool } from '@/db/tenant-pool.js';
 import { env } from '@/config/env.js';
+import { BadRequestError, ForbiddenError, UnauthorizedError } from '@/http/errors.js';
 import {
   generatePasswordResetEmailHtml,
   generatePasswordResetEmailText,
@@ -77,17 +78,17 @@ export class TenantAuthService {
       );
 
       if (rows.length === 0) {
-        throw new Error('Invalid credentials');
+        throw new UnauthorizedError('Invalid credentials');
       }
 
       const user = rows[0];
       if (user.status !== 'ACTIVE') {
-        throw new Error('Account is inactive');
+        throw new UnauthorizedError('Account is inactive');
       }
 
       const isValid = await verifyPasswordSafe(user.password_hash, passwordPlain);
       if (!isValid) {
-        throw new Error('Invalid credentials');
+        throw new UnauthorizedError('Invalid credentials');
       }
 
       return {
@@ -122,10 +123,10 @@ export class TenantAuthService {
           const isValid = await verifyPasswordSafe(user.password_hash, passwordPlain);
           if (isValid) {
             if (user.status && user.status.toUpperCase() !== 'ACTIVE') {
-              throw new Error('Account is inactive');
+              throw new UnauthorizedError('Account is inactive');
             }
             if (user.role !== 'SUPER_ADMIN' && user.is_system_role === false) {
-              throw new Error('Client portal accounts cannot access the Admin Portal. Please use the Client Portal login page.');
+              throw new UnauthorizedError('Client portal accounts cannot access the Admin Portal. Please use the Client Portal login page.');
             }
             return {
               id: user.id,
@@ -155,7 +156,7 @@ export class TenantAuthService {
           const isValid = await verifyPasswordSafe(user.password_hash, passwordPlain);
           if (isValid) {
             if (user.status && user.status.toUpperCase() !== 'ACTIVE') {
-              throw new Error('Account is inactive');
+              throw new UnauthorizedError('Account is inactive');
             }
             return {
               id: user.id,
@@ -184,7 +185,7 @@ export class TenantAuthService {
           const isValid = await verifyPasswordSafe(user.password_hash, passwordPlain);
           if (isValid) {
             if (user.status && user.status.toUpperCase() !== 'ACTIVE') {
-              throw new Error('Account is inactive');
+              throw new UnauthorizedError('Account is inactive');
             }
             return {
               id: user.id,
@@ -213,7 +214,7 @@ export class TenantAuthService {
           const isValid = await verifyPasswordSafe(user.password_hash, passwordPlain);
           if (isValid) {
             if (user.status && user.status.toUpperCase() !== 'ACTIVE') {
-              throw new Error('Account is inactive');
+              throw new UnauthorizedError('Account is inactive');
             }
             return {
               id: user.id,
@@ -257,7 +258,7 @@ export class TenantAuthService {
         // ignore
       }
 
-      throw new Error('Invalid credentials');
+      throw new UnauthorizedError('Invalid credentials');
     } finally {
       client.release();
     }
@@ -287,10 +288,10 @@ export class TenantAuthService {
         if (isValid) {
           const roleUpper = (account.role || '').trim().toUpperCase();
           if (roleUpper !== 'PATIENT' && !roleUpper.includes('PATIENT')) {
-            throw new Error('Only Patient accounts are permitted on Patient Login.');
+            throw new ForbiddenError('Only Patient accounts are permitted on Patient Login.');
           }
           if (account.status && account.status.toUpperCase() !== 'ACTIVE') {
-            throw new Error('Account is inactive');
+            throw new UnauthorizedError('Account is inactive');
           }
           return {
             id: account.id,
@@ -319,7 +320,7 @@ export class TenantAuthService {
         if (isValid) {
           const roleUpper = (user.role || 'patient').trim().toUpperCase();
           if (roleUpper !== 'PATIENT' && !roleUpper.includes('PATIENT')) {
-            throw new Error('Only Patient accounts are permitted on Patient Login.');
+            throw new ForbiddenError('Only Patient accounts are permitted on Patient Login.');
           }
           return {
             id: user.id,
@@ -329,7 +330,7 @@ export class TenantAuthService {
         }
       }
 
-      throw new Error('Invalid credentials');
+      throw new UnauthorizedError('Invalid credentials');
     } finally {
       client.release();
     }
@@ -669,14 +670,14 @@ export class TenantAuthService {
   async resetPasswordWithToken(token: string, newPasswordPlain: string): Promise<boolean> {
     const cleanToken = (token || '').trim();
     if (!cleanToken) {
-      throw new Error('Reset token is required.');
+      throw new BadRequestError('Reset token is required.');
     }
 
     // Validate password strength:
     // Minimum 8 characters, at least 1 uppercase, 1 lowercase, 1 number, 1 special character
     const strength = validatePasswordStrength(newPasswordPlain);
     if (!strength.isValid) {
-      throw new Error(strength.errors.join(' '));
+      throw new BadRequestError(strength.errors.join(' '));
     }
 
     const client = await pool.connect();
@@ -691,7 +692,7 @@ export class TenantAuthService {
       );
 
       if (rows.length === 0 || rows[0].used || new Date(rows[0].expires_at) <= new Date()) {
-        throw new Error('This password reset link is invalid, expired, or has already been used.');
+        throw new BadRequestError('This password reset link is invalid, expired, or has already been used.');
       }
 
       const tokenRecord = rows[0];

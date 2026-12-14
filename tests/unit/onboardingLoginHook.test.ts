@@ -16,6 +16,7 @@ vi.mock('@/db/query.js', () => ({
   queryOne: vi.fn().mockResolvedValue(null),
 }));
 
+import { UnauthorizedError } from '@/http/errors.js';
 import { login } from '@/modules/auth/auth.service.js';
 import { scheduleOnboardingEmail } from '@/modules/onboarding/onboardingEmail.service.js';
 import { TenantAuthController } from '@/modules/tenant/tenant.auth.controller.js';
@@ -123,15 +124,17 @@ describe('POST /tenant/auth/admin-login hook', () => {
   });
 
   it('does not schedule anything when the login fails', async () => {
-    vi.mocked(tenantAuthService.adminLogin).mockRejectedValue(new Error('Invalid credentials'));
-    const res = fakeRes();
-
-    await TenantAuthController.adminLogin(
-      fakeReq({ username: 'someone', password: 'bad' }) as never,
-      res as never,
+    vi.mocked(tenantAuthService.adminLogin).mockRejectedValue(
+      new UnauthorizedError('Invalid credentials'),
     );
 
-    expect(res.statusCode).toBe(401);
+    /* The central error handler turns this into the 401 response. */
+    await expect(
+      TenantAuthController.adminLogin(
+        fakeReq({ username: 'someone', password: 'bad' }) as never,
+        fakeRes() as never,
+      ),
+    ).rejects.toMatchObject({ statusCode: 401, message: 'Invalid credentials' });
     expect(scheduleOnboardingEmail).not.toHaveBeenCalled();
   });
 });

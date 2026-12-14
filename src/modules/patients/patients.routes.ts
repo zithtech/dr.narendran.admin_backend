@@ -1,10 +1,12 @@
 import {Router} from 'express';
-import multer from 'multer';
 
 import {requireAuth} from '@/http/middleware/authenticate.js';
 import {requirePermission} from '@/http/middleware/rbac.middleware.js';
+import { uploadSingle } from '@/http/middleware/uploadSingle.js';
+import { PATIENT_DOCUMENT_FILE_TYPES } from '@/modules/chat/fileValidation.js';
 import {proxyImage} from '@/modules/proxy/proxy.controller.js';
 
+import {ExistingPatientsController} from './existingPatients.controller.js';
 import {MedicalTimelineController} from './medicalTimeline.controller.js';
 import {PatientMedicalHistoryController} from './patientMedicalHistory.controller.js';
 import {
@@ -13,11 +15,10 @@ import {
   uploadProfileImage,
 } from './patientProfileImage.controller.js';
 import {PatientsController} from './patients.controller.js';
-import {ExistingPatientsController} from './existingPatients.controller.js';
 
-const upload = multer({
-  storage: multer.memoryStorage(),
-  limits: { fileSize: 10 * 1024 * 1024 },
+const uploadFile = uploadSingle('file', {
+  allowed: PATIENT_DOCUMENT_FILE_TYPES,
+  maxBytes: 10 * 1024 * 1024,
 });
 
 export const patientsRouter = Router();
@@ -99,7 +100,7 @@ patientsRouter.get(
 patientsRouter.post(
   '/:patientId/medical-documents',
   requirePermission('PATIENTS', 'create', ['PRESCRIPTIONS']),
-  upload.single('file'),
+  uploadFile,
   PatientMedicalHistoryController.uploadDocument,
 );
 patientsRouter.delete(

@@ -1,6 +1,7 @@
 import { pool } from "@/db/pool.js";
 import { BadRequestError, ForbiddenError, NotFoundError } from "@/http/errors.js";
 import { logger } from "@/lib/logger.js";
+import { signStoredUrl } from '@/modules/s3/signStoredUrl.js';
 
 import { patientBackendDeliveryClient } from "./delivery.client.js";
 import type { DeliveryDetails } from "./delivery.types.js";
@@ -679,7 +680,7 @@ export class OrdersService {
                 specialization: row.doctor_specialization || null,
               }
               : null,
-            prescription_url: row.prescription_url || null,
+            prescription_url: await signStoredUrl(row.prescription_url),
           }
           : null,
         delivery: {

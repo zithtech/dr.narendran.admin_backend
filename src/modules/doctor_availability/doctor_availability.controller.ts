@@ -1,6 +1,9 @@
 import type {Request, Response} from 'express';
 import {z} from 'zod';
 
+import {AppError} from '@/http/errors.js';
+import {logger} from '@/lib/logger.js';
+
 import {doctorAvailabilityService} from './doctor_availability.service.js';
 
 const availabilitySchema = z.object({
@@ -73,6 +76,11 @@ export const DoctorAvailabilityController = {
         res.status(400).json({error: (err as any).issues[0].message});
         return;
       }
+      if (err instanceof AppError) {
+        res.status(err.statusCode).json({error: err.message});
+        return;
+      }
+      logger.error({err}, 'Failed to create availability');
       res.status(500).json({error: 'Failed to create availability'});
     }
   },
@@ -102,6 +110,11 @@ export const DoctorAvailabilityController = {
         res.status(400).json({error: (err as any).issues[0].message});
         return;
       }
+      if (err instanceof AppError) {
+        res.status(err.statusCode).json({error: err.message});
+        return;
+      }
+      logger.error({err}, 'Failed to update availability');
       res.status(500).json({error: 'Failed to update availability'});
     }
   },
@@ -219,7 +232,13 @@ export const DoctorAvailabilityController = {
         return;
       }
       console.error('Error creating blocked date:', err);
-      res.status(500).json({ error: (err as any)?.message || 'Failed to create blocked date' });
+      const msg = (err as any)?.message || 'Failed to create blocked date';
+      const isConflict =
+        msg.toLowerCase().includes('already blocked') ||
+        msg.toLowerCase().includes('duplicate') ||
+        msg.toLowerCase().includes('overlap') ||
+        msg.toLowerCase().includes('already exists');
+      res.status(isConflict ? 409 : 500).json({ error: msg });
     }
   },
 
@@ -268,7 +287,13 @@ export const DoctorAvailabilityController = {
           .json({ error: (err as any).issues[0]?.message || 'Validation error' });
         return;
       }
-      res.status(500).json({ error: 'Failed to update blocked date' });
+      const msg = (err as any)?.message || 'Failed to update blocked date';
+      const isConflict =
+        msg.toLowerCase().includes('already blocked') ||
+        msg.toLowerCase().includes('duplicate') ||
+        msg.toLowerCase().includes('overlap') ||
+        msg.toLowerCase().includes('already exists');
+      res.status(isConflict ? 409 : 500).json({ error: msg });
     }
   },
 

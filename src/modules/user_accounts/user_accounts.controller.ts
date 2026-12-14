@@ -1,6 +1,8 @@
 import type {Request, Response} from 'express';
 import {z} from 'zod';
 
+import {ValidationError} from '@/http/errors.js';
+
 import {
   createUserAccountSchema,
   updateUserAccountSchema,
@@ -26,6 +28,10 @@ export const UserAccountsController = {
     } catch (err: unknown) {
       if (err instanceof z.ZodError) {
         res.status(400).json({error: (err as any).issues[0].message, errors: err.issues});
+        return;
+      }
+      if (err instanceof ValidationError) {
+        res.status(400).json({error: err.message});
         return;
       }
       // Check for unique constraint violation on username
@@ -57,6 +63,10 @@ export const UserAccountsController = {
     } catch (err: unknown) {
       if (err instanceof z.ZodError) {
         res.status(400).json({error: (err as any).issues[0].message, errors: err.issues});
+        return;
+      }
+      if (err instanceof ValidationError) {
+        res.status(400).json({error: err.message});
         return;
       }
       if ((err as any).code === '23505') {

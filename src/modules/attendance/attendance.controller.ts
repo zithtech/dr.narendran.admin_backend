@@ -255,6 +255,76 @@ export async function reviewRegularization(req: Request, res: Response): Promise
   res.status(200).json({ status: 'success', data: result });
 }
 
+function escapeCsvCell(value: unknown): string {
+  const str = String(value ?? '').replace(/\r?\n/g, ' ');
+  return `"${str.replace(/"/g, '""')}"`;
+}
+
+function formatExcelTextCell(value: string): string {
+  const safe = value.replace(/\r?\n/g, ' ').replace(/"/g, '""');
+  return `"=""${safe}"""`;
+}
+
+function formatCsvDate(dateValue: unknown): string {
+  if (!dateValue) return '-';
+  if (dateValue instanceof Date) {
+    return dateValue.toISOString().slice(0, 10);
+  }
+  const str = String(dateValue).trim();
+  if (!str) return '-';
+  return /^\d{4}-\d{2}-\d{2}/.test(str) ? str.slice(0, 10) : str;
+}
+
+function formatCsvTime(timeValue: unknown): string {
+  if (!timeValue) return '-';
+  const parsed = new Date(timeValue as string | Date);
+  if (Number.isNaN(parsed.getTime())) return '-';
+  return parsed.toLocaleTimeString('en-US', {
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: true,
+    timeZone: 'Asia/Kolkata',
+  });
+}
+
+export function buildAttendanceCsv(records: AttendanceFilterParams extends never ? never : any[]): string {
+  const header = [
+    'Date',
+    'User Name',
+    'Role',
+    'Department',
+    'Shift',
+    'Check In',
+    'Check Out',
+    'Working Hours',
+    'Status',
+    'Method',
+  ];
+
+  const rows = records.map((r) => {
+    const formattedDate = formatCsvDate(r.date);
+    const formattedIn = formatCsvTime(r.check_in_time);
+    const formattedOut = formatCsvTime(r.check_out_time);
+    const workingMinutes = Math.max(0, Number(r.total_working_minutes) || 0);
+
+    return [
+      formattedDate === '-' ? '-' : formatExcelTextCell(formattedDate),
+      escapeCsvCell(r.user_name || ''),
+      escapeCsvCell(r.user_role || ''),
+      escapeCsvCell(r.department || ''),
+      escapeCsvCell(r.shift?.name || 'General'),
+      formattedIn === '-' ? '-' : formatExcelTextCell(formattedIn),
+      formattedOut === '-' ? '-' : formatExcelTextCell(formattedOut),
+      escapeCsvCell(`${Math.floor(workingMinutes / 60)}h ${workingMinutes % 60}m`),
+      escapeCsvCell(r.status || ''),
+      escapeCsvCell(r.check_in_method || ''),
+    ].join(',');
+  });
+
+  // Prefix UTF-8 BOM so Microsoft Excel preserves UTF-8 encoding and parses cells accurately
+  return `\uFEFF${[header.map(escapeCsvCell).join(','), ...rows].join('\n')}`;
+}
+
 export async function exportAttendanceReport(req: Request, res: Response): Promise<void> {
   const { startDate, endDate, userType } = req.query as Record<string, string>;
   const filters: AttendanceFilterParams = {
@@ -265,25 +335,9 @@ export async function exportAttendanceReport(req: Request, res: Response): Promi
   if (userType) filters.userType = userType as any;
 
   const result = await service.getAdminRecords(filters);
+  const csvContent = buildAttendanceCsv(result.records);
 
-  // Construct CSV stream
-  const header = ['Date', 'User Name', 'Role', 'Department', 'Shift', 'Check In', 'Check Out', 'Working Hours', 'Status', 'Method'];
-  const rows = result.records.map((r) => [
-    r.date,
-    `"${r.user_name || ''}"`,
-    `"${r.user_role || ''}"`,
-    `"${r.department || ''}"`,
-    `"${r.shift?.name || 'General'}"`,
-    r.check_in_time ? new Date(r.check_in_time).toLocaleTimeString() : '-',
-    r.check_out_time ? new Date(r.check_out_time).toLocaleTimeString() : '-',
-    `${Math.floor(r.total_working_minutes / 60)}h ${r.total_working_minutes % 60}m`,
-    r.status,
-    r.check_in_method,
-  ]);
-
-  const csvContent = [header.join(','), ...rows.map((e) => e.join(','))].join('\n');
-
-  res.setHeader('Content-Type', 'text/csv');
+  res.setHeader('Content-Type', 'text/csv; charset=utf-8');
   res.setHeader('Content-Disposition', `attachment; filename=attendance_report_${Date.now()}.csv`);
   res.status(200).send(csvContent);
 }

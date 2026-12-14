@@ -87,7 +87,7 @@ export const HospitalBranchesController = {
         sendNotFound(res, 'Branch');
         return;
       }
-      res.status(204).send();
+      sendSuccess(res, { status: 'success', message: 'Branch deleted successfully', id });
     } catch (err: unknown) {
       handleControllerError(res, err, 'Failed to delete branch');
     }

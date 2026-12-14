@@ -1,5 +1,5 @@
-import { type Request, type Response } from 'express';
-import { type z } from 'zod';
+import {type Request, type Response} from 'express';
+import {z} from 'zod';
 
 import {
   ForbiddenError,
@@ -10,14 +10,40 @@ import {
 
 import { rbacService } from '@/modules/rbac/rbac.service.js';
 
-import { notificationRepository } from './notification.repository.js';
-import { notificationService } from './notification.service.js';
+import {isNotificationCategory} from './notification.categories.js';
+import {notificationPreferences} from './notification.preferences.js';
+import {publishNotificationEvent} from './notification.realtime.js';
+import {notificationRepository} from './notification.repository.js';
+import {notificationService} from './notification.service.js';
 import {
   registerDeviceTokenSchema,
   sendNotificationSchema,
   testNotificationSchema,
   unregisterDeviceTokenSchema,
 } from './notification.types.js';
+
+const notificationPreferencesSchema = z
+  .object({
+    appointments: z.boolean().optional(),
+    reminders: z.boolean().optional(),
+    prescriptions: z.boolean().optional(),
+    records: z.boolean().optional(),
+    chat: z.boolean().optional(),
+    announcements: z.boolean().optional(),
+    // Accepted so a client can send back what GET returned; system cannot be turned off.
+    system: z.boolean().optional(),
+  })
+  .strict();
+
+function queryString(value: unknown): string | undefined {
+  const first = Array.isArray(value) ? value[0] : value;
+  return typeof first === 'string' && first.trim() ? first.trim() : undefined;
+}
+
+function routeId(req: Request): string | undefined {
+  const raw = req.params['id'];
+  return Array.isArray(raw) ? raw[0] : raw;
+}
 
 function parseWithValidation<T>(schema: z.ZodType<T>, data: unknown): T {
   const result = schema.safeParse(data);
@@ -183,20 +209,35 @@ export const notificationController = {
       Math.max(parseInt((req.query['limit'] as string) || '20', 10), 1),
       100,
     );
-    const page = Math.max(parseInt((req.query['page'] as string) || '1', 10), 1);
+    const page = Math.max(
+      parseInt((req.query['page'] as string) || '1', 10),
+      1,
+    );
     const offset = (page - 1) * limit;
 
     let isRead: boolean | undefined = undefined;
     if (req.query['isRead'] === 'true') isRead = true;
     else if (req.query['isRead'] === 'false') isRead = false;
 
-    const userIds = await notificationService.resolveUserIdsForContext(req.user);
+    const userIds = await notificationService.resolveUserIdsForContext(
+      req.user,
+    );
+
+    const type = queryString(req.query['type']);
+    const search = queryString(req.query['search']);
+    const categoryParam = queryString(req.query['category']);
+    const category =
+      categoryParam && isNotificationCategory(categoryParam)
+        ? categoryParam
+        : undefined;
 
     const result = await notificationRepository.getUserNotifications(
       userIds,
       limit,
       offset,
       isRead,
+      type,
+      {search, category},
     );
 
     res.status(200).json({
@@ -219,7 +260,9 @@ export const notificationController = {
     if (!req.user) {
       throw new UnauthorizedError('Authentication required.');
     }
-    const userIds = await notificationService.resolveUserIdsForContext(req.user);
+    const userIds = await notificationService.resolveUserIdsForContext(
+      req.user,
+    );
     const count = await notificationRepository.getUnreadCount(userIds);
     res.status(200).json({
       success: true,
@@ -239,10 +282,14 @@ export const notificationController = {
       ? req.params['id'][0]
       : req.params['id'];
     if (!notificationId) {
-      res.status(400).json({ success: false, message: 'Notification ID is required' });
+      res
+        .status(400)
+        .json({success: false, message: 'Notification ID is required'});
       return;
     }
-    const userIds = await notificationService.resolveUserIdsForContext(req.user);
+    const userIds = await notificationService.resolveUserIdsForContext(
+      req.user,
+    );
     const success = await notificationRepository.markAsRead(
       userIds,
       notificationId,
@@ -250,6 +297,11 @@ export const notificationController = {
     if (!success) {
       throw new NotFoundError('Notification not found or access denied');
     }
+    void publishNotificationEvent({
+      kind: 'read',
+      userIds,
+      ids: [notificationId],
+    });
     res.status(200).json({
       success: true,
       message: 'Notification marked as read',
@@ -264,8 +316,13 @@ export const notificationController = {
     if (!req.user) {
       throw new UnauthorizedError('Authentication required.');
     }
-    const userIds = await notificationService.resolveUserIdsForContext(req.user);
+    const userIds = await notificationService.resolveUserIdsForContext(
+      req.user,
+    );
     const count = await notificationRepository.markAllAsRead(userIds);
+    if (count > 0) {
+      void publishNotificationEvent({kind: 'read_all', userIds});
+    }
     res.status(200).json({
       success: true,
       message: 'All notifications marked as read',
@@ -285,17 +342,19 @@ export const notificationController = {
       ? req.params['id'][0]
       : req.params['id'];
     if (!notificationId) {
-      res.status(400).json({ success: false, message: 'Notification ID is required' });
+      res
+        .status(400)
+        .json({success: false, message: 'Notification ID is required'});
       return;
     }
 
-    const userIds = await notificationService.resolveUserIdsForContext(req.user);
-    const result = await notificationRepository.getUserNotifications(
-      userIds,
-      1,
-      0,
+    const userIds = await notificationService.resolveUserIdsForContext(
+      req.user,
     );
-    const notif = result.notifications.find((n) => n.id === notificationId);
+    const notif = await notificationRepository.getNotificationById(
+      userIds,
+      notificationId,
+    );
 
     if (!notif) {
       throw new NotFoundError('Notification not found or access denied');
@@ -324,5 +383,86 @@ export const notificationController = {
         data: notif.data,
       },
     });
+  },
+
+  /**
+   * Delete one of the user's notifications.
+   * DELETE /api/notifications/:id
+   */
+  async deleteNotification(req: Request, res: Response): Promise<void> {
+    if (!req.user) {
+      throw new UnauthorizedError('Authentication required.');
+    }
+    const notificationId = routeId(req);
+    if (!notificationId) {
+      res
+        .status(400)
+        .json({success: false, message: 'Notification ID is required'});
+      return;
+    }
+    const userIds = await notificationService.resolveUserIdsForContext(
+      req.user,
+    );
+    const deleted = await notificationRepository.deleteNotification(
+      userIds,
+      notificationId,
+    );
+    if (!deleted) {
+      throw new NotFoundError('Notification not found or access denied');
+    }
+    void publishNotificationEvent({
+      kind: 'deleted',
+      userIds,
+      ids: [notificationId],
+    });
+    res.status(200).json({success: true, message: 'Notification deleted'});
+  },
+
+  /**
+   * Delete all of the user's notifications.
+   * DELETE /api/notifications
+   */
+  async clearAll(req: Request, res: Response): Promise<void> {
+    if (!req.user) {
+      throw new UnauthorizedError('Authentication required.');
+    }
+    const userIds = await notificationService.resolveUserIdsForContext(
+      req.user,
+    );
+    const count = await notificationRepository.clearAll(userIds);
+    if (count > 0) {
+      void publishNotificationEvent({kind: 'cleared', userIds});
+    }
+    res
+      .status(200)
+      .json({success: true, message: 'All notifications cleared', count});
+  },
+
+  /**
+   * The user's notification category switches.
+   * GET /api/notifications/preferences
+   */
+  async getPreferences(req: Request, res: Response): Promise<void> {
+    if (!req.user) {
+      throw new UnauthorizedError('Authentication required.');
+    }
+    const data = await notificationPreferences.get(req.user.id);
+    res.status(200).json({success: true, data});
+  },
+
+  /**
+   * Change some of the user's notification category switches.
+   * PUT /api/notifications/preferences   body: { appointments?: boolean, ... }
+   */
+  async updatePreferences(req: Request, res: Response): Promise<void> {
+    if (!req.user) {
+      throw new UnauthorizedError('Authentication required.');
+    }
+    const changes = parseWithValidation(
+      notificationPreferencesSchema,
+      req.body ?? {},
+    );
+    const data = await notificationPreferences.update(req.user.id, changes);
+    res.status(200).json({success: true, data});
   },
 };

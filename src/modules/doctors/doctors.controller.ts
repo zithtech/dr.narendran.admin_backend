@@ -3,6 +3,7 @@ import type { Request, Response } from 'express';
 import { z } from 'zod';
 
 import { pool } from '@/db/pool.js';
+import { AppError } from '@/http/errors.js';
 import { logger } from '@/lib/logger.js';
 
 import { doctorSchema, doctorSettingsUpdateSchema } from './doctors.schema.js';
@@ -173,7 +174,6 @@ export const DoctorsController = {
           doctor.clinic_address ||
           [address_line_1, address_line_2, city, state, pincode].filter(Boolean).join(', ');
         const years_of_experience = data.experienceYears !== undefined ? data.experienceYears : (data.years_of_experience || data.yearsOfExperience || doctor.years_of_experience);
-        const is_active = data.is_active !== undefined ? data.is_active : doctor.is_active;
         const profile_image_url = data.profile_image_url !== undefined ? data.profile_image_url : (data.profileImageUrl !== undefined ? data.profileImageUrl : doctor.profile_image_url);
         const podcast_url = data.podcast_url !== undefined ? data.podcast_url : (data.podcastUrl !== undefined ? data.podcastUrl : doctor.podcast_url);
         const gender = data.gender !== undefined ? data.gender : doctor.gender;
@@ -197,7 +197,6 @@ export const DoctorsController = {
           state,
           pincode,
           years_of_experience,
-          is_active: is_active !== undefined && is_active !== null ? is_active : true,
           profile_image_url,
           podcast_url,
           gender,
@@ -527,6 +526,10 @@ export const DoctorsController = {
       res.status(400).json({ error: 'Location name is required' });
       return;
     }
+    if (!/^[A-Za-z0-9\s.,'\-()/]+$/.test(location_name.trim())) {
+      res.status(400).json({ error: 'Location / Clinic name cannot contain special characters such as @, #, $, %, &, or *' });
+      return;
+    }
     const client = await pool.connect();
     try {
       await client.query('BEGIN');
@@ -558,6 +561,20 @@ export const DoctorsController = {
           [targetDoctorId]
         );
       }
+
+      const duplicateCheck = await client.query(
+        `SELECT id FROM doctor_locations
+         WHERE (doctor_id::text = $1 OR doctor_id = (SELECT user_account_id FROM doctors WHERE id::text = $1) OR doctor_id = (SELECT id FROM doctors WHERE user_account_id::text = $1))
+           AND LOWER(TRIM(location_name)) = LOWER($2)
+         LIMIT 1`,
+        [targetDoctorId, location_name.trim()]
+      );
+      if (duplicateCheck.rows.length > 0) {
+        await client.query('ROLLBACK');
+        res.status(409).json({ error: 'A location with this name already exists for this doctor.' });
+        return;
+      }
+
       const { rows } = await client.query(
         `INSERT INTO doctor_locations (doctor_id, location_name, address, map_link, is_primary, status)
          VALUES ($1, $2, $3, $4, $5, $6) RETURNING *`,
@@ -600,6 +617,10 @@ export const DoctorsController = {
       res.status(400).json({ error: 'Location name cannot be empty' });
       return;
     }
+    if (location_name !== undefined && !/^[A-Za-z0-9\s.,'\-()/]+$/.test(location_name.trim())) {
+      res.status(400).json({ error: 'Location / Clinic name cannot contain special characters such as @, #, $, %, &, or *' });
+      return;
+    }
     const client = await pool.connect();
     try {
       await client.query('BEGIN');
@@ -611,6 +632,22 @@ export const DoctorsController = {
         return;
       }
       const targetDoctorId = existingLoc.rows[0].doctor_id;
+
+      if (location_name !== undefined) {
+        const duplicateCheck = await client.query(
+          `SELECT id FROM doctor_locations
+           WHERE (doctor_id::text = $1 OR doctor_id = (SELECT user_account_id FROM doctors WHERE id::text = $1) OR doctor_id = (SELECT id FROM doctors WHERE user_account_id::text = $1))
+             AND LOWER(TRIM(location_name)) = LOWER($2)
+             AND id::text != $3
+           LIMIT 1`,
+          [targetDoctorId, location_name.trim(), locationId]
+        );
+        if (duplicateCheck.rows.length > 0) {
+          await client.query('ROLLBACK');
+          res.status(409).json({ error: 'A location with this name already exists for this doctor.' });
+          return;
+        }
+      }
 
       if (is_primary) {
         await client.query(
@@ -827,13 +864,20 @@ export const DoctorsController = {
         profile_image_url: data.profile_image_url || null,
         podcast_url: data.podcast_url || null,
         gender: data.gender || null,
-        is_active: data.is_active !== undefined ? data.is_active : true,
       };
       const doctor = await doctorsService.createDoctor(cleanData);
       res.status(201).json({ status: 'success', data: doctor });
     } catch (err: unknown) {
       if (err instanceof z.ZodError) {
-        res.status(400).json({ error: (err as any).issues[0].message });
+        res.status(400).json({ error: (err as any).issues[0].message, message: (err as any).issues[0].message });
+        return;
+      }
+      if (err instanceof AppError) {
+        res.status(err.statusCode).json({ error: err.message, message: err.message });
+        return;
+      }
+      if (err instanceof Error) {
+        res.status(400).json({ error: err.message, message: err.message });
         return;
       }
       res.status(500).json({ error: 'Failed to create doctor' });
@@ -868,7 +912,6 @@ export const DoctorsController = {
         profile_image_url: data.profile_image_url || null,
         podcast_url: data.podcast_url || null,
         gender: data.gender || null,
-        is_active: data.is_active !== undefined ? data.is_active : true,
       };
       const doctor = await doctorsService.updateDoctor({ id, ...cleanData });
       if (!doctor) {
@@ -878,7 +921,15 @@ export const DoctorsController = {
       res.json({ status: 'success', data: doctor });
     } catch (err: unknown) {
       if (err instanceof z.ZodError) {
-        res.status(400).json({ error: (err as any).issues[0].message });
+        res.status(400).json({ error: (err as any).issues[0].message, message: (err as any).issues[0].message });
+        return;
+      }
+      if (err instanceof AppError) {
+        res.status(err.statusCode).json({ error: err.message, message: err.message });
+        return;
+      }
+      if (err instanceof Error) {
+        res.status(400).json({ error: err.message, message: err.message });
         return;
       }
       res.status(500).json({ error: 'Failed to update doctor' });

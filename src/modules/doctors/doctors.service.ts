@@ -1,5 +1,7 @@
 import { pool } from '@/db/pool.js';
+import { ConflictError } from '@/http/errors.js';
 import { s3Service } from '@/modules/s3/s3.service.js';
+import { isActiveDoctorStatus } from './doctorStatus.js';
 
 export async function signProfileUrl(url?: string | null): Promise<string | null> {
   if (!url || typeof url !== 'string' || !url.trim()) return null;
@@ -41,7 +43,6 @@ export interface CreateDoctorInput {
   profile_image_url?: string | null;
   podcast_url?: string | null;
   gender?: string | null;
-  is_active?: boolean | null;
 }
 
 export interface UpdateDoctorInput extends CreateDoctorInput {
@@ -192,7 +193,7 @@ export function formatDoctorInfo(row: any, hospitals: DoctorHospitalInfo[] = [])
     branch_id: row.branch_id,
     user_account_id: row.user_account_id,
     status: row.status,
-    is_active: row.is_active,
+    is_active: isActiveDoctorStatus(row.status),
     hospital_name: row.hospital_name,
     branch_name: row.branch_name,
     locations_count: Number(row.locations_count || 0),
@@ -308,7 +309,6 @@ export class DoctorsService {
           d.hospital_id,
           d.branch_id,
           d.medical_registration_number,
-          d.is_active,
           h.name as hospital_name,
           b.name as branch_name,
           d.qualification as qualifications,
@@ -351,8 +351,15 @@ export class DoctorsService {
       const params: any[] = [];
 
       if (filters?.status && filters.status.trim().length > 0 && filters.status.toLowerCase() !== 'all') {
-        params.push(filters.status.trim().toUpperCase());
-        query += ` AND UPPER(d.status) = $${params.length}`;
+        const statusVal = filters.status.trim().toUpperCase();
+        if (statusVal === 'ACTIVE') {
+          query += ` AND UPPER(COALESCE(d.status, 'ACTIVE')) = 'ACTIVE'`;
+        } else if (statusVal === 'INACTIVE') {
+          query += ` AND UPPER(d.status) = 'INACTIVE'`;
+        } else {
+          params.push(statusVal);
+          query += ` AND UPPER(d.status) = $${params.length}`;
+        }
       }
 
       if (filters?.speciality && filters.speciality.trim().length > 0) {
@@ -404,7 +411,6 @@ export class DoctorsService {
           d.hospital_id,
           d.branch_id,
           d.medical_registration_number,
-          d.is_active,
           h.name as hospital_name,
           b.name as branch_name,
           d.qualification as qualifications,
@@ -649,6 +655,17 @@ export class DoctorsService {
           .join(', ') ||
         null;
 
+      const cleanEmail = data.email?.trim().toLowerCase() || null;
+      if (cleanEmail) {
+        const existingEmail = await client.query(
+          `SELECT id, name FROM doctors WHERE LOWER(TRIM(email)) = $1 LIMIT 1`,
+          [cleanEmail],
+        );
+        if (existingEmail.rows.length > 0) {
+          throw new ConflictError(`A doctor with email address "${cleanEmail}" already exists.`);
+        }
+      }
+
       const { rows } = await client.query(
         `INSERT INTO doctors (
           user_account_id, hospital_id, branch_id, name, phone, email, specialization, status, 
@@ -677,7 +694,7 @@ export class DoctorsService {
           data.state || null,
           data.pincode || null,
           data.years_of_experience || null,
-          data.is_active !== undefined ? data.is_active : true,
+          isActiveDoctorStatus(data.status),
           data.profile_image_url || null,
           data.podcast_url || null,
           data.gender || null,
@@ -723,6 +740,17 @@ export class DoctorsService {
               .filter(Boolean)
               .join(', ') || null;
 
+      const cleanEmail = data.email?.trim().toLowerCase() || null;
+      if (cleanEmail) {
+        const existingEmail = await client.query(
+          `SELECT id, name FROM doctors WHERE LOWER(TRIM(email)) = $1 AND id != $2 LIMIT 1`,
+          [cleanEmail, data.id],
+        );
+        if (existingEmail.rows.length > 0) {
+          throw new ConflictError(`A doctor with email address "${cleanEmail}" already exists.`);
+        }
+      }
+
       const { rows } = await client.query(
         `UPDATE doctors 
          SET hospital_id = $1, branch_id = $2, name = $3, phone = $4, email = $5, specialization = $6, status = $7, 
@@ -748,7 +776,7 @@ export class DoctorsService {
           data.state || null,
           data.pincode || null,
           data.years_of_experience || null,
-          data.is_active !== undefined ? data.is_active : true,
+          isActiveDoctorStatus(data.status),
           data.profile_image_url || null,
           data.podcast_url || null,
           data.gender || null,

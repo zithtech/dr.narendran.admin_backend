@@ -1,4 +1,6 @@
 import { pool } from '@/db/pool.js';
+
+import { ensurePreviousVisitsSchema } from './previousVisitsSchema.js';
 import type {
   PatientMedicalDocument,
   PatientMedicalHistoryRecord,
@@ -385,13 +387,14 @@ export class PatientMedicalHistoryRepository {
     const client = await pool.connect();
     try {
       await ensureMedicalHistoryTables(client);
+      await ensurePreviousVisitsSchema(client);
       const resolvedPatientId = await resolvePatientUuid(client, patientId);
       const { rows } = await client.query(
         `INSERT INTO patient_medical_documents (
           patient_id, medical_history_id, document_type, title, file_name,
           file_url, storage_key, file_type, file_size, document_date, notes,
-          uploaded_by_id, uploaded_by_name, created_at, updated_at
-        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, NOW(), NOW())
+          uploaded_by_id, uploaded_by_name, previous_visit_id, created_at, updated_at
+        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, NOW(), NOW())
         RETURNING *`,
         [
           resolvedPatientId,
@@ -407,9 +410,29 @@ export class PatientMedicalHistoryRepository {
           docData.notes || null,
           user?.id || null,
           user?.fullName || user?.email || 'Staff',
+          docData.previous_visit_id || null,
         ],
       );
       return rows[0];
+    } finally {
+      client.release();
+    }
+  }
+
+  /** True when the visit exists and belongs to the given patient (UUID or patient code). */
+  async previousVisitBelongsToPatient(visitId: string, patientId: string): Promise<boolean> {
+    const client = await pool.connect();
+    try {
+      await ensurePreviousVisitsSchema(client);
+      const resolvedPatientId = await resolvePatientUuid(client, patientId);
+      const { rowCount } = await client.query(
+        // Visits live in patients.previous_visits (JSONB), not in a table.
+        `SELECT 1 FROM patients
+          WHERE id = $2
+            AND previous_visits @> jsonb_build_array(jsonb_build_object('id', $1::text))`,
+        [visitId, resolvedPatientId],
+      );
+      return (rowCount ?? 0) > 0;
     } finally {
       client.release();
     }

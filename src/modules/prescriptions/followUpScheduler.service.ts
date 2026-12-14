@@ -91,6 +91,7 @@ export class FollowUpSchedulerService {
             entityType: 'FOLLOW_UP',
             entityId: rx.prescription_id,
             route: 'BookAppointment',
+            idempotencyKey: `followup_3day:${rx.prescription_id}:${rx.follow_up_date ? new Date(rx.follow_up_date).toISOString().split('T')[0] : ''}`,
             data: {
               prescriptionId: rx.prescription_id,
               doctorId: rx.doctor_id ? String(rx.doctor_id) : '',
@@ -153,6 +154,7 @@ export class FollowUpSchedulerService {
             entityType: 'FOLLOW_UP',
             entityId: rx.prescription_id,
             route: 'BookAppointment',
+            idempotencyKey: `followup_sameday:${rx.prescription_id}:${rx.follow_up_date ? new Date(rx.follow_up_date).toISOString().split('T')[0] : ''}`,
             data: {
               prescriptionId: rx.prescription_id,
               doctorId: rx.doctor_id ? String(rx.doctor_id) : '',

@@ -1,6 +1,7 @@
 import type { Request, Response } from 'express';
 import { z } from 'zod';
-import { ValidationError } from '@/http/errors.js';
+import { NotFoundError, ValidationError } from '@/http/errors.js';
+import { s3Service } from '@/modules/s3/s3.service.js';
 import {
   createMedicalDocumentSchema,
   createPatientMedicalHistorySchema,
@@ -104,6 +105,13 @@ export const PatientMedicalHistoryController = {
     const title = body.title || file?.originalname || 'Medical Document';
     const notes = body.notes || null;
     const medicalHistoryId = body.medical_history_id || null;
+    const previousVisitId =
+      typeof body.previous_visit_id === 'string' && body.previous_visit_id.trim() !== ''
+        ? body.previous_visit_id.trim()
+        : null;
+    if (previousVisitId && !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(previousVisitId)) {
+      throw new ValidationError('previous_visit_id must be a valid visit ID');
+    }
     const documentDate = body.document_date || null;
     const fileUrl = body.file_url || null;
 
@@ -119,6 +127,7 @@ export const PatientMedicalHistoryController = {
         title,
         notes,
         medical_history_id: medicalHistoryId,
+        previous_visit_id: previousVisitId,
         document_date: documentDate,
         file_url: fileUrl,
       },
@@ -135,5 +144,75 @@ export const PatientMedicalHistoryController = {
     }
     const success = await patientMedicalHistoryService.deleteDocument(documentId);
     res.json({ success });
+  },
+
+  async downloadDocument(req: Request, res: Response): Promise<void> {
+    const documentId = getParam(req.params['documentId']);
+    if (!documentId) {
+      throw new ValidationError('Document ID is required');
+    }
+    const doc = await patientMedicalHistoryService.getDocumentById(documentId);
+    if (!doc) {
+      throw new NotFoundError('Medical document not found');
+    }
+
+    let key = doc.storage_key;
+    if (!key && doc.file_url) {
+      if (doc.file_url.includes('.amazonaws.com/')) {
+        const parts = doc.file_url.split('.amazonaws.com/');
+        key = parts[1]?.split('?')[0] || null;
+      } else if (doc.file_url.startsWith('http://') || doc.file_url.startsWith('https://')) {
+        try {
+          const parsed = new URL(doc.file_url);
+          key = parsed.pathname.replace(/^\/+/, '');
+        } catch {
+          // ignore
+        }
+      } else {
+        key = doc.file_url.replace(/^\/?(uploads\/)?/, '');
+      }
+    }
+
+    if (key) {
+      const cleanKey = decodeURIComponent(key).replace(/^\/+/, '');
+      try {
+        const { stream, contentType } = await s3Service.getObjectStream(cleanKey);
+        const fileName = doc.file_name || doc.title || 'medical-document';
+        res.setHeader('Content-Type', contentType || doc.file_type || 'application/octet-stream');
+        res.setHeader('Content-Disposition', `attachment; filename="${encodeURIComponent(fileName)}"`);
+        res.setHeader('Access-Control-Expose-Headers', 'Content-Disposition');
+
+        if (typeof (stream as any).pipe === 'function') {
+          (stream as any).pipe(res);
+          return;
+        } else if (typeof (stream as any).transformToByteArray === 'function') {
+          const bytes = await (stream as any).transformToByteArray();
+          res.send(Buffer.from(bytes));
+          return;
+        } else {
+          for await (const chunk of stream as any) {
+            res.write(chunk);
+          }
+          res.end();
+          return;
+        }
+      } catch (streamErr) {
+        console.warn('[downloadDocument] getObjectStream failed, trying getReadUrl fallback:', streamErr);
+        try {
+          const readUrl = await s3Service.getReadUrl(cleanKey, 3600);
+          res.redirect(readUrl);
+          return;
+        } catch (readErr) {
+          console.warn('[downloadDocument] getReadUrl fallback failed:', readErr);
+        }
+      }
+    }
+
+    if (doc.file_url) {
+      res.redirect(doc.file_url);
+      return;
+    }
+
+    throw new NotFoundError('File content could not be found');
   },
 };

@@ -31,8 +31,10 @@ export const hospitalSchema = z.object({
     ])
     .optional()
     .nullable(),
+  // Surrounding spaces are removed before validation; a blank value counts
+  // as no email (the field is optional).
   email: z
-    .union([
+    .preprocess((v) => (typeof v === 'string' ? v.trim() : v), z.union([
       z
         .string()
         .trim()
@@ -40,9 +42,7 @@ export const hospitalSchema = z.object({
         .max(150, 'Email address cannot exceed 150 characters'),
       z.literal(''),
       z.null(),
-    ])
-    .optional()
-    .nullable(),
+    ]).optional().nullable()),
   address: z.string().optional().nullable(),
   address_line_1: z
     .union([
@@ -108,3 +108,83 @@ export const hospitalSchema = z.object({
 
 export type HospitalInput = z.infer<typeof hospitalSchema>;
 
+
+/** An empty query value (`?page=`) counts as not sent, so its default applies. */
+const blankToUndefined = (v: unknown) => (typeof v === 'string' && v.trim() === '' ? undefined : v);
+
+/** Query of the paginated hospital list (`GET /hospitals?page=&limit=&search=&status=`). */
+export const hospitalListQuerySchema = z.object({
+  page: z.preprocess(
+    blankToUndefined,
+    z.coerce
+      .number({ message: 'page must be a whole number of 1 or more' })
+      .int('page must be a whole number of 1 or more')
+      .min(1, 'page must be a whole number of 1 or more')
+      .default(1),
+  ),
+  limit: z.preprocess(
+    blankToUndefined,
+    z.coerce
+      .number({ message: 'limit must be a whole number from 1 to 100' })
+      .int('limit must be a whole number from 1 to 100')
+      .min(1, 'limit must be a whole number from 1 to 100')
+      .max(100, 'limit must be a whole number from 1 to 100')
+      .default(25),
+  ),
+  search: z.preprocess(
+    blankToUndefined,
+    z.string().trim().max(100, 'search cannot exceed 100 characters').optional(),
+  ),
+  status: z.preprocess(
+    (v) => (typeof v === 'string' ? blankToUndefined(v.trim().toUpperCase()) : v),
+    z.enum(['ACTIVE', 'INACTIVE'], { message: 'status must be ACTIVE or INACTIVE' }).optional(),
+  ),
+  /** complete: email and phone; partial: one of them; missing: neither. */
+  contact: z.preprocess(
+    blankToUndefined,
+    z
+      .enum(['complete', 'partial', 'missing'], { message: 'contact must be complete, partial or missing' })
+      .optional(),
+  ),
+  /** Created at or after `from` and at or before `to` (ISO 8601 date-times). */
+  from: z.preprocess(
+    blankToUndefined,
+    z.iso.datetime({ offset: true, message: 'from must be an ISO 8601 date-time' }).optional(),
+  ),
+  to: z.preprocess(
+    blankToUndefined,
+    z.iso.datetime({ offset: true, message: 'to must be an ISO 8601 date-time' }).optional(),
+  ),
+  sortBy: z.preprocess(
+    blankToUndefined,
+    z
+      .enum(['name', 'hospital_code', 'status', 'created_at', 'updated_at'], {
+        message: 'sortBy must be name, hospital_code, status, created_at or updated_at',
+      })
+      .default('created_at'),
+  ),
+  sortOrder: z.preprocess(
+    (v) => (typeof v === 'string' ? blankToUndefined(v.trim().toLowerCase()) : v),
+    z.enum(['asc', 'desc'], { message: 'sortOrder must be asc or desc' }).default('desc'),
+  ),
+  /** IANA time zone the `added` facet counts months in (the viewer's own). */
+  tz: z.preprocess(
+    blankToUndefined,
+    z
+      .string()
+      .max(64)
+      .refine(isTimeZone, { message: 'tz must be an IANA time zone such as Asia/Kolkata' })
+      .default('UTC'),
+  ),
+});
+
+function isTimeZone(tz: string): boolean {
+  try {
+    new Intl.DateTimeFormat('en-US', { timeZone: tz });
+    return /^[A-Za-z][A-Za-z0-9_+\-/]*$/.test(tz);
+  } catch {
+    return false;
+  }
+}
+
+export type HospitalListQuery = z.infer<typeof hospitalListQuerySchema>;

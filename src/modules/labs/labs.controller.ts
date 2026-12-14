@@ -133,7 +133,7 @@ export const LabsController = {
         res.status(404).json({ error: 'Lab not found' });
         return;
       }
-      res.status(204).send();
+      res.json({ status: 'success', message: 'Lab deleted successfully', id });
     } catch (err: unknown) {
       res.status(500).json({ error: 'Failed to delete lab' });
     }

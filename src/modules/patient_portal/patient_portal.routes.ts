@@ -70,3 +70,15 @@ patientPortalRouter.get(
   requirePermission('PRESCRIPTIONS', 'read'),
   patientPortalController.getMyPrescriptionById,
 );
+
+patientPortalRouter.get(
+  '/medical-records',
+  requirePermission('PRESCRIPTIONS', 'read'),
+  patientPortalController.getMyMedicalRecords,
+);
+
+patientPortalRouter.get(
+  '/medical-records/:id/file',
+  requirePermission('PRESCRIPTIONS', 'read'),
+  patientPortalController.getMyMedicalRecordFile,
+);

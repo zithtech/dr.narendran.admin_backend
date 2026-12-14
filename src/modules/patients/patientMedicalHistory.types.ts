@@ -189,6 +189,7 @@ export interface PatientMedicalDocument {
   id: string;
   patient_id: string;
   medical_history_id?: string | null;
+  previous_visit_id?: string | null;
   document_type: MedicalDocumentType | string;
   title: string;
   file_name: string;

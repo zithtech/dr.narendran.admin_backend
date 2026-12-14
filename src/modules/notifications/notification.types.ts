@@ -1,4 +1,4 @@
-import { z } from 'zod';
+import {z} from 'zod';
 
 export enum NotificationType {
   // Patient — appointments
@@ -8,6 +8,8 @@ export enum NotificationType {
   APPOINTMENT_RESCHEDULED = 'APPOINTMENT_RESCHEDULED',
   APPOINTMENT_CANCELLED = 'APPOINTMENT_CANCELLED',
   APPOINTMENT_COMPLETED = 'APPOINTMENT_COMPLETED',
+  APPOINTMENT_UPDATED = 'APPOINTMENT_UPDATED',
+  APPOINTMENT_DOCTOR_CHANGED = 'APPOINTMENT_DOCTOR_CHANGED',
   DOCTOR_RESCHEDULE_PROPOSED = 'DOCTOR_RESCHEDULE_PROPOSED',
   DOCTOR_RESCHEDULE_WITHDRAWN = 'DOCTOR_RESCHEDULE_WITHDRAWN',
   DOCTOR_RESCHEDULE_EXPIRED = 'DOCTOR_RESCHEDULE_EXPIRED',
@@ -20,6 +22,7 @@ export enum NotificationType {
   LAB_REPORT_AVAILABLE = 'LAB_REPORT_AVAILABLE',
   MEDICAL_RECORD_AVAILABLE = 'MEDICAL_RECORD_AVAILABLE',
   MEDICAL_RECORD_UPDATED = 'MEDICAL_RECORD_UPDATED',
+  LAB_REPORT_UPDATED = 'LAB_REPORT_UPDATED',
 
   // Patient — medicines & orders
   MEDICINE_REMINDER = 'MEDICINE_REMINDER',
@@ -46,14 +49,35 @@ export enum NotificationType {
   RESCHEDULE_CONFIRMED = 'RESCHEDULE_CONFIRMED',
   RESCHEDULE_DECLINED = 'RESCHEDULE_DECLINED',
   RESCHEDULE_ALTERNATIVE_BOOKED = 'RESCHEDULE_ALTERNATIVE_BOOKED',
+  APPOINTMENT_UNASSIGNED = 'APPOINTMENT_UNASSIGNED',
+  PATIENT_REPORT_AVAILABLE = 'PATIENT_REPORT_AVAILABLE',
 
   // Chat
   NEW_CHAT_MESSAGE = 'NEW_CHAT_MESSAGE',
+  CHAT_MESSAGE = 'CHAT_MESSAGE',
+  CHAT_CONVERSATION_STARTED = 'CHAT_CONVERSATION_STARTED',
 
-  // Feedback & Reviews
+  // General
+  ANNOUNCEMENT = 'ANNOUNCEMENT',
+  ACCOUNT_UPDATE = 'ACCOUNT_UPDATE',
+
+  // Support
+  SUPPORT_TICKET_CREATED = 'SUPPORT_TICKET_CREATED',
+  SUPPORT_TICKET_UPDATE = 'SUPPORT_TICKET_UPDATE',
+  SUPPORT_TICKET_RESOLVED = 'SUPPORT_TICKET_RESOLVED',
+
+  // Feedback — Patient
   FEEDBACK_CONFIRMATION = 'FEEDBACK_CONFIRMATION',
-}
+  FEEDBACK_SUBMITTED = 'FEEDBACK_SUBMITTED',
+  FEEDBACK_REPORT_AVAILABLE = 'FEEDBACK_REPORT_AVAILABLE',
 
+  // Feedback — Doctor
+  NEW_FEEDBACK_SUBMITTED = 'NEW_FEEDBACK_SUBMITTED',
+  DOCTOR_FEEDBACK_RECEIVED = 'DOCTOR_FEEDBACK_RECEIVED',
+  FEEDBACK_RECEIVED = 'FEEDBACK_RECEIVED',
+  FEEDBACK_ESCALATION = 'FEEDBACK_ESCALATION',
+  FEEDBACK_OUTCOME_AVAILABLE = 'FEEDBACK_OUTCOME_AVAILABLE',
+}
 
 export enum PlatformType {
   ANDROID = 'ANDROID',
@@ -66,11 +90,7 @@ export enum AppType {
 }
 
 export type DeliveryStatus =
-  | 'PENDING'
-  | 'SENT'
-  | 'FAILED'
-  | 'PARTIAL'
-  | 'SKIPPED';
+  'PENDING' | 'SENT' | 'FAILED' | 'PARTIAL' | 'SKIPPED';
 
 export const registerDeviceTokenSchema = z.object({
   token: z.string().min(1, 'Token is required'),
@@ -83,8 +103,12 @@ export const unregisterDeviceTokenSchema = z.object({
   token: z.string().min(1, 'Token is required'),
 });
 
-export type RegisterDeviceTokenInput = z.infer<typeof registerDeviceTokenSchema>;
-export type UnregisterDeviceTokenInput = z.infer<typeof unregisterDeviceTokenSchema>;
+export type RegisterDeviceTokenInput = z.infer<
+  typeof registerDeviceTokenSchema
+>;
+export type UnregisterDeviceTokenInput = z.infer<
+  typeof unregisterDeviceTokenSchema
+>;
 
 export interface DeviceTokenRecord {
   id: string;
@@ -128,6 +152,8 @@ export interface InAppNotificationRecord {
   deliveryAttempts?: number;
   failureReason?: string | null;
   createdAt: Date;
+  /** Derived from `type` (see notification.categories.ts); not stored. */
+  category?: string;
 }
 
 export interface SendNotificationResult {
@@ -136,11 +162,10 @@ export interface SendNotificationResult {
   deactivatedTokens: string[];
 }
 
-
 export const testNotificationSchema = z.object({
   title: z.string().optional().default('Test Notification'),
   body: z.string().optional().default('Firebase notification is working!'),
-  data: z.record(z.string(), z.unknown()).optional().default({ type: 'GENERAL' }),
+  data: z.record(z.string(), z.unknown()).optional().default({type: 'GENERAL'}),
 });
 
 export type TestNotificationInput = z.infer<typeof testNotificationSchema>;

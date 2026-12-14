@@ -13,6 +13,7 @@ import {
   uploadProfileImage,
 } from './patientProfileImage.controller.js';
 import {PatientsController} from './patients.controller.js';
+import {ExistingPatientsController} from './existingPatients.controller.js';
 
 const upload = multer({
   storage: multer.memoryStorage(),
@@ -105,6 +106,65 @@ patientsRouter.delete(
   '/:patientId/medical-documents/:documentId',
   requirePermission('PATIENTS', 'delete'),
   PatientMedicalHistoryController.deleteDocument,
+);
+patientsRouter.get(
+  '/:patientId/medical-documents/:documentId/download',
+  requirePermission('PATIENTS', 'read', ['APPOINTMENTS', 'TODAYS_SCHEDULE', 'PRESCRIPTIONS']),
+  PatientMedicalHistoryController.downloadDocument,
+);
+patientsRouter.get(
+  '/medical-documents/:documentId/download',
+  requirePermission('PATIENTS', 'read', ['APPOINTMENTS', 'TODAYS_SCHEDULE', 'PRESCRIPTIONS']),
+  PatientMedicalHistoryController.downloadDocument,
+);
+
+// Existing Patients Endpoints (Registered before /:id to avoid shadowing)
+patientsRouter.get(
+  '/existing',
+  requirePermission('PATIENTS', 'read', ['APPOINTMENTS', 'TODAYS_SCHEDULE', 'PRESCRIPTIONS']),
+  ExistingPatientsController.list,
+);
+patientsRouter.post(
+  '/existing',
+  requirePermission('PATIENTS', 'create', ['PRESCRIPTIONS']),
+  ExistingPatientsController.create,
+);
+patientsRouter.get(
+  '/existing/:id',
+  requirePermission('PATIENTS', 'read', ['APPOINTMENTS', 'TODAYS_SCHEDULE', 'PRESCRIPTIONS']),
+  ExistingPatientsController.getById,
+);
+patientsRouter.put(
+  '/existing/:id',
+  requirePermission('PATIENTS', 'update', ['PRESCRIPTIONS']),
+  ExistingPatientsController.update,
+);
+patientsRouter.delete(
+  '/existing/:id',
+  requirePermission('PATIENTS', 'delete'),
+  PatientsController.delete,
+);
+
+// Previous Visits Endpoints
+patientsRouter.get(
+  '/:patientId/previous-visits',
+  requirePermission('PATIENTS', 'read', ['APPOINTMENTS', 'TODAYS_SCHEDULE', 'PRESCRIPTIONS']),
+  ExistingPatientsController.getVisits,
+);
+patientsRouter.post(
+  '/:patientId/previous-visits',
+  requirePermission('PATIENTS', 'create', ['PRESCRIPTIONS']),
+  ExistingPatientsController.addVisit,
+);
+patientsRouter.put(
+  '/:patientId/previous-visits/:visitId',
+  requirePermission('PATIENTS', 'update', ['PRESCRIPTIONS']),
+  ExistingPatientsController.updateVisit,
+);
+patientsRouter.delete(
+  '/:patientId/previous-visits/:visitId',
+  requirePermission('PATIENTS', 'delete'),
+  ExistingPatientsController.deleteVisit,
 );
 
 patientsRouter.get(

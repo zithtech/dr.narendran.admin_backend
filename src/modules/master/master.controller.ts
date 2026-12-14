@@ -4,8 +4,11 @@ import type { Request, Response } from 'express';
 import { z } from 'zod';
 import { pool } from '@/db/pool.js';
 import { MASTER_ADMIN_ROLE } from '@/modules/users/users.types.js';
-import { DATABASE_NAME_REGEX, masterService } from './master.service.js';
+import { extractRequestOrigin } from '@/utils/portalUrl.js';
+import { masterService } from './master.service.js';
 import { env } from '@/config/env.js';
+
+const DATABASE_NAME_REGEX = /^[a-z_][a-z0-9_]{1,62}$/;
 
 const loginSchema = z.object({
   email: z.string().min(1, 'Email or username is required').trim(),
@@ -472,10 +475,17 @@ export const MasterController = {
   },
 
   async forgotPassword(req: Request, res: Response) {
-    const schema = z.object({ email: z.string().email() });
+    // The reset destination is never taken from the request body: the emailed link
+    // carries a live reset token, so it must point at a configured, allowlisted
+    // origin (enforced again in resolveAppBaseUrl for the request origin).
+    const schema = z.object({
+      email: z.string().email(),
+    });
     try {
       const { email } = schema.parse(req.body);
-      await masterService.generatePasswordResetToken(email);
+      await masterService.generatePasswordResetToken(email, {
+        requestOrigin: extractRequestOrigin(req),
+      });
       res.json({ message: 'If the email exists, a reset link has been sent.' });
     } catch (err: any) {
       if (err.message === 'User not found or inactive') {

@@ -1,5 +1,6 @@
 import type { PoolClient } from 'pg';
 import { pool } from '@/db/pool.js';
+import { ValidationError } from '@/http/errors.js';
 import { logger } from '@/lib/logger.js';
 import * as repo from '../appointments/appointments.repository.js';
 import { notificationService } from '../notifications/notification.service.js';
@@ -80,7 +81,7 @@ export interface FormattedPrescription {
   patient_phone?: string | undefined;
   patient_gender?: string | undefined;
   patient_dob?: string | undefined;
-  appointment_id?: string | undefined;
+  appointment_id?: string | null | undefined;
   prescription_date: string;
   status: "active" | "completed" | "expired" | "cancelled";
   additional_notes?: string | undefined;
@@ -180,6 +181,41 @@ export interface UpdatePrescriptionInput {
   labTests?: CreatePrescriptionLabTestInput[] | undefined;
   vitals?: PrescriptionVitalsInput | undefined;
 }
+
+/**
+ * Required-field rules for the medicines and lab tests of a prescription, on
+ * create and on update. Throws a ValidationError whose message the client can
+ * show as is.
+ */
+function validatePrescriptionItems(input: {
+  medicines?: unknown;
+  labTests?: unknown;
+}): void {
+  if (input.medicines !== undefined && !Array.isArray(input.medicines)) {
+    throw new ValidationError('Medicines must be a list', { details: { field: 'medicines' } });
+  }
+  if (input.labTests !== undefined && !Array.isArray(input.labTests)) {
+    throw new ValidationError('Lab tests must be a list', { details: { field: 'labTests' } });
+  }
+  const medicines = (input.medicines ?? []) as Partial<CreatePrescriptionMedicineInput>[];
+  const labTests = (input.labTests ?? []) as Partial<CreatePrescriptionLabTestInput>[];
+  const text = (v: unknown) => (typeof v === 'string' ? v.trim() : '');
+
+  if (medicines.some((m) => !text(m?.name))) {
+    throw new ValidationError('Every medicine needs a name', { details: { field: 'medicines' } });
+  }
+  const missingFrequency = medicines.find((m) => !text(m.frequency));
+  if (missingFrequency) {
+    throw new ValidationError(`Please select the frequency for "${text(missingFrequency.name)}"`, {
+      details: { field: 'frequency' },
+    });
+  }
+  if (labTests.some((l) => !text(l?.testName))) {
+    throw new ValidationError('Every lab test needs a test name', { details: { field: 'labTests' } });
+  }
+}
+
+const NO_ITEMS_MESSAGE = 'At least one medicine or lab test is required for prescription';
 
 async function signS3DocumentUrl(rawUrl?: string | null): Promise<string | undefined> {
   if (!rawUrl) return undefined;
@@ -607,7 +643,7 @@ export class PrescriptionsService {
           patient_phone: r.patient_phone || undefined,
           patient_gender: r.patient_gender || undefined,
           patient_dob: r.patient_dob ? new Date(r.patient_dob).toISOString().split('T')[0] : undefined,
-          appointment_id: r.appointment_id || undefined,
+          appointment_id: r.appointment_id ?? null,
           prescription_date: dateStr,
           status: (r.status || "active").toLowerCase() as any,
           additional_notes: r.additional_notes || undefined,
@@ -837,7 +873,7 @@ export class PrescriptionsService {
         patient_phone: r.patient_phone || undefined,
         patient_gender: r.patient_gender || undefined,
         patient_dob: r.patient_dob ? new Date(r.patient_dob).toISOString().split('T')[0] : undefined,
-        appointment_id: r.appointment_id || undefined,
+        appointment_id: r.appointment_id ?? null,
         prescription_date: dateStr,
         status: (r.status || "active").toLowerCase() as any,
         additional_notes: r.additional_notes || undefined,
@@ -888,11 +924,15 @@ export class PrescriptionsService {
   ): Promise<FormattedPrescription> {
     const isUpload = input.prescriptionType === 'upload';
 
+    validatePrescriptionItems(input);
     if (!isUpload && !input.medicines?.length && !input.labTests?.length) {
-      throw new Error('At least one medicine or lab test is required for prescription');
+      throw new ValidationError(NO_ITEMS_MESSAGE, { details: { field: 'items' } });
+    }
+    if (!input.patientId?.trim() && !input.appointmentId?.trim()) {
+      throw new ValidationError('Patient ID is required', { details: { field: 'patientId' } });
     }
     if (isUpload && !input.imageUrl) {
-      throw new Error('Image URL is required for upload prescriptions');
+      throw new ValidationError('Image URL is required for upload prescriptions', { details: { field: 'imageUrl' } });
     }
 
     const client = await pool.connect();
@@ -910,7 +950,7 @@ export class PrescriptionsService {
       }
 
       if (!resolvedPatientId) {
-        throw new Error('Patient ID is required');
+        throw new ValidationError('Patient ID is required', { details: { field: 'patientId' } });
       }
 
       // Check patient exists
@@ -999,8 +1039,9 @@ export class PrescriptionsService {
         resolvedDoctorId = await repo.getDoctorIdByUserId(actorUserId);
       }
       if (!resolvedDoctorId) {
-        const defaultDocRes = await client.query('SELECT id FROM doctors WHERE is_active = true LIMIT 1');
-        resolvedDoctorId = defaultDocRes.rows[0]?.id ?? null;
+        // No doctor chosen, none on the appointment and the user is not a doctor:
+        // refuse instead of attaching the prescription to an arbitrary doctor.
+        throw new ValidationError('Prescribing doctor is required', { details: { field: 'doctorId' } });
       }
 
       // 3. Follow-up calculations
@@ -1094,6 +1135,7 @@ export class PrescriptionsService {
               phone: patientMeta.phone || '',
               gender: patientMeta.gender || '',
               date_of_birth: patientMeta.date_of_birth ? new Date(patientMeta.date_of_birth).toLocaleDateString('en-GB') : '',
+              dob: patientMeta.date_of_birth ?? null, // raw date, for the age
               blood_pressure: patientMeta.blood_pressure || '',
               blood_sugar: patientMeta.blood_sugar || '',
               body_temperature: patientMeta.body_temperature || '',
@@ -1294,6 +1336,7 @@ export class PrescriptionsService {
     id: string,
     input: UpdatePrescriptionInput
   ): Promise<FormattedPrescription> {
+    validatePrescriptionItems(input);
     const client = await pool.connect();
     try {
       await client.query('BEGIN');
@@ -1303,6 +1346,21 @@ export class PrescriptionsService {
         throw new Error('Prescription not found');
       }
       const current = existing.rows[0];
+
+      // The same rule as on create: a system prescription keeps at least one
+      // medicine or lab test. Lists not sent are left as they are.
+      if (current.prescription_type !== 'upload' && (input.medicines !== undefined || input.labTests !== undefined)) {
+        const countOf = async (sql: string) => Number((await client.query(sql, [id])).rows[0]?.n ?? 0);
+        const medicineCount =
+          input.medicines?.length ??
+          (await countOf('SELECT COUNT(*)::int AS n FROM prescription_medicines WHERE prescription_id = $1'));
+        const labTestCount =
+          input.labTests?.length ??
+          (await countOf('SELECT COUNT(*)::int AS n FROM prescription_lab_tests WHERE prescription_id = $1'));
+        if (medicineCount === 0 && labTestCount === 0) {
+          throw new ValidationError(NO_ITEMS_MESSAGE, { details: { field: 'items' } });
+        }
+      }
 
       // Update follow up if passed
       let calculatedFollowUpDate = current.follow_up_date;
@@ -1472,6 +1530,7 @@ export class PrescriptionsService {
           phone: rx.patient_phone || '',
           gender: rx.patient_gender || '',
           date_of_birth: rx.patient_dob ? new Date(rx.patient_dob).toLocaleDateString('en-GB') : '',
+          dob: rx.patient_dob ?? null, // raw date, for the age
           blood_pressure: rx.patient_blood_pressure || rx.vitals?.blood_pressure || '',
           blood_sugar: rx.patient_blood_sugar || rx.vitals?.blood_sugar || '',
           body_temperature: rx.patient_body_temperature || rx.vitals?.body_temperature || '',
@@ -1483,6 +1542,7 @@ export class PrescriptionsService {
         prescription: {
           prescription_id: rx.id ? String(rx.id).slice(0, 8).toUpperCase() : '',
           prescription_date: rx.prescription_date,
+          appointment_id: rx.appointment_id || '',
           diagnosis: rx.diagnosis || rx.additional_notes || '',
           additional_notes: rx.additional_notes || '',
           follow_up_days: rx.follow_up_days,

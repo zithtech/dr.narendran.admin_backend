@@ -1,5 +1,7 @@
+import { pipeline } from 'node:stream/promises';
 import type { Request, Response } from 'express';
 import { ValidationError } from '@/http/errors.js';
+import { logger } from '@/lib/logger.js';
 import {
   listMedicalRecordsQuerySchema,
   updateMedicalRecordBodySchema,
@@ -95,6 +97,18 @@ export class MedicalRecordsController {
     res.json(result);
   }
 
+  async getPreviewUrl(req: Request, res: Response): Promise<void> {
+    const rawId = req.params['id'];
+    const id = Array.isArray(rawId) ? rawId[0] : rawId;
+    if (!id) {
+      throw new ValidationError('Record ID is required');
+    }
+    const result = await medicalRecordsService.getPreviewUrl(id);
+    // The link itself grants access until it expires: never cache it.
+    res.setHeader('Cache-Control', 'private, no-store, max-age=0');
+    res.json(result);
+  }
+
   async viewRecord(req: Request, res: Response): Promise<void> {
     const rawId = req.params['id'];
     const id = Array.isArray(rawId) ? rawId[0] : rawId;
@@ -105,21 +119,35 @@ export class MedicalRecordsController {
     const docData = await medicalRecordsService.getRecordStream(id);
     const isDownload = req.query['download'] === 'true' || req.query['download'] === '1';
 
-    res.setHeader('Content-Type', docData.mimeType || 'application/pdf');
-    res.setHeader(
-      'Content-Disposition',
-      `${isDownload ? 'attachment' : 'inline'}; filename="${encodeURIComponent(docData.fileName)}"`
-    );
-    res.setHeader('Cache-Control', 'private, max-age=3600');
+    const disposition = isDownload || !docData.inlineAllowed ? 'attachment' : 'inline';
 
-    if (docData.buffer) {
-      res.send(docData.buffer);
-    } else if (docData.stream) {
-      docData.stream.pipe(res);
-    } else {
-      res.status(404).json({ error: 'Record content is currently unavailable.' });
+    res.setHeader('Content-Type', docData.mimeType);
+    res.setHeader('Content-Disposition', contentDisposition(disposition, docData.fileName));
+    // Patient documents: never kept in shared caches or on disk by the browser.
+    res.setHeader('Cache-Control', 'private, no-store, max-age=0');
+    res.setHeader('Pragma', 'no-cache');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+
+    try {
+      await pipeline(docData.stream, res);
+    } catch (err) {
+      logger.warn({ recordId: id, cause: err instanceof Error ? err.message : String(err) }, '[MedicalRecordsController] Streaming failed');
+      if (!res.headersSent) {
+        res.removeHeader('Content-Disposition');
+        res.status(502).json({ error: 'The document could not be streamed from storage. Please try again.' });
+      } else {
+        res.destroy();
+      }
     }
   }
+}
+
+/** `inline; filename="ascii"; filename*=UTF-8''<percent-encoded>` (RFC 6266 / 5987), keeping the original name. */
+export function contentDisposition(type: 'inline' | 'attachment', fileName: string): string {
+  const name = fileName.replace(/[\r\n"\\]/g, '_') || 'document';
+  const ascii = name.normalize('NFKD').replace(/[^\x20-\x7e]/g, '_');
+  const encoded = encodeURIComponent(name).replace(/['()*]/g, (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`);
+  return `${type}; filename="${ascii}"; filename*=UTF-8''${encoded}`;
 }
 
 export const medicalRecordsController = new MedicalRecordsController();

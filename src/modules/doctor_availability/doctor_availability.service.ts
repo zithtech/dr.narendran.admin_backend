@@ -1,5 +1,11 @@
+import type {PoolClient} from 'pg';
+
 import {pool} from '@/db/pool.js';
+import {ConflictError, ValidationError} from '@/http/errors.js';
 import { getDoctorAvailability as getDoctorAvailabilityRepo } from '@/modules/appointments/appointments.repository.js';
+
+import { isAllDayBlock } from './blockedDateRules.js';
+import { lockDoctorSchedule } from './scheduleLock.js';
 
 function formatLocalDate(date: Date): string {
   const year = date.getFullYear();
@@ -28,9 +34,7 @@ function formatBlockedDateRow<
   const bDate = normalizeDateString(row.blocked_date ?? row.start_date, todayStr);
   const sTime = (row.start_time || '00:00:00').slice(0, 5);
   const eTime = (row.end_time || '23:59:00').slice(0, 5);
-  const isAllDay =
-    (sTime <= '00:00' && eTime >= '23:59') ||
-    (sTime <= '09:00' && eTime >= '17:00');
+  const isAllDay = isAllDayBlock(sTime, eTime);
 
   let status: 'UPCOMING' | 'TODAY' | 'PAST' = 'UPCOMING';
   if (bDate === todayStr) {
@@ -57,6 +61,143 @@ export interface CreateAvailabilityInput {
   end_time: string;
   status: 'ACTIVE' | 'INACTIVE';
   slot_length?: number | undefined;
+}
+
+interface ScheduleEntry {
+  branch_id: string;
+  day_of_week: string;
+  start_time: string;
+  end_time: string;
+  status: 'ACTIVE' | 'INACTIVE';
+  slot_length: number;
+}
+
+interface ScheduleRow {
+  id: string;
+  branch_id: string | null;
+  day_of_week: string;
+  start_time: string;
+  end_time: string;
+  status: string;
+}
+
+const withSeconds = (time: string) => (time.length === 5 ? `${time}:00` : time);
+
+function toScheduleEntry(data: CreateAvailabilityInput): ScheduleEntry {
+  const start_time = withSeconds(data.start_time);
+  const end_time = withSeconds(data.end_time);
+  if (end_time <= start_time) {
+    throw new ValidationError('End time must be after the start time.');
+  }
+  return {
+    branch_id: data.branch_id,
+    day_of_week: data.day_of_week,
+    start_time,
+    end_time,
+    status: data.status,
+    slot_length: data.slot_length && data.slot_length > 0 ? data.slot_length : 30,
+  };
+}
+
+/** Same branch, day and times. Status is left out: an inactive copy is still a copy. */
+function isSameSchedule(row: ScheduleRow, entry: ScheduleEntry): boolean {
+  return (
+    row.branch_id?.toLowerCase() === entry.branch_id.toLowerCase() &&
+    row.day_of_week === entry.day_of_week &&
+    String(row.start_time).slice(0, 8) === entry.start_time &&
+    String(row.end_time).slice(0, 8) === entry.end_time
+  );
+}
+
+/**
+ * Runs `fn` in a transaction that holds the doctor's schedule lock, so two
+ * saves for one doctor cannot both pass the conflict check and then both write.
+ */
+async function withDoctorScheduleLock<T>(
+  doctorId: string,
+  fn: (db: PoolClient) => Promise<T>,
+): Promise<T> {
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    await lockDoctorSchedule(client, doctorId);
+    const result = await fn(client);
+    await client.query('COMMIT');
+    return result;
+  } catch (err) {
+    await client.query('ROLLBACK').catch(() => undefined);
+    if ((err as {code?: string}).code === '23505') {
+      throw new ConflictError(
+        'This doctor already has an identical schedule for this day, time and branch.',
+        {cause: err},
+      );
+    }
+    throw err;
+  } finally {
+    client.release();
+  }
+}
+
+/**
+ * Rejects an identical entry (same day, time and branch) whatever its status,
+ * and an active entry that overlaps another active one at any branch.
+ */
+async function assertNoScheduleConflict(
+  db: PoolClient,
+  doctorId: string,
+  entry: ScheduleEntry,
+  ignoreId?: string,
+): Promise<void> {
+  const {rows} = await db.query<ScheduleRow>(
+    `SELECT id, branch_id, day_of_week, start_time, end_time, status
+     FROM doctor_availability
+     WHERE doctor_id = $1 AND day_of_week = $2 AND ($3::uuid IS NULL OR id <> $3::uuid)
+     ORDER BY start_time`,
+    [doctorId, entry.day_of_week, ignoreId ?? null],
+  );
+  const day = entry.day_of_week.charAt(0) + entry.day_of_week.slice(1).toLowerCase();
+  const range = (from: string, to: string) =>
+    `${String(from).slice(0, 5)} - ${String(to).slice(0, 5)}`;
+
+  const duplicate = rows.find((row) => isSameSchedule(row, entry));
+  if (duplicate) {
+    const inactive = duplicate.status.toUpperCase() !== 'ACTIVE';
+    throw new ConflictError(
+      `A schedule for ${day} (${range(entry.start_time, entry.end_time)}) already exists at this branch${
+        inactive ? ' and is inactive. Edit that schedule instead.' : '.'
+      }`,
+    );
+  }
+
+  if (entry.status !== 'ACTIVE') return;
+  const overlapping = rows.find(
+    (row) =>
+      row.status.toUpperCase() === 'ACTIVE' &&
+      entry.start_time < String(row.end_time).slice(0, 8) &&
+      entry.end_time > String(row.start_time).slice(0, 8),
+  );
+  if (overlapping) {
+    throw new ConflictError(
+      `Schedule overlaps with an existing ${day} schedule (${range(overlapping.start_time, overlapping.end_time)}).`,
+    );
+  }
+}
+
+/**
+ * The lists show identical rows once. Older data can still hold such copies, so
+ * changing or deleting the visible row has to take its copies along; otherwise
+ * the old schedule would reappear.
+ */
+async function deleteHiddenCopies(db: PoolClient, id: string): Promise<void> {
+  await db.query(
+    `DELETE FROM doctor_availability copy
+     USING doctor_availability shown
+     WHERE shown.id = $1 AND copy.id <> shown.id
+       AND copy.doctor_id = shown.doctor_id AND copy.branch_id = shown.branch_id
+       AND copy.day_of_week = shown.day_of_week AND copy.status = shown.status
+       AND copy.start_time = shown.start_time AND copy.end_time = shown.end_time`,
+    [id],
+  );
 }
 
 export class DoctorAvailabilityService {
@@ -107,7 +248,17 @@ export class DoctorAvailabilityService {
       `,
         [doctorId || null],
       );
-      return rows;
+      // Deduplicate schedules to prevent duplicate display
+      const seen = new Set<string>();
+      const uniqueRows: typeof rows = [];
+      for (const r of rows) {
+        const key = `${r.doctor_id}_${r.branch_id}_${r.day_of_week}_${String(r.start_time).slice(0, 5)}_${String(r.end_time).slice(0, 5)}_${r.status}`;
+        if (!seen.has(key)) {
+          seen.add(key);
+          uniqueRows.push(r);
+        }
+      }
+      return uniqueRows;
     } finally {
       client.release();
     }
@@ -155,57 +306,89 @@ export class DoctorAvailabilityService {
       `,
         [doctorId],
       );
-      return rows;
+      // Deduplicate schedules to prevent duplicate display
+      const seen = new Set<string>();
+      const uniqueRows: typeof rows = [];
+      for (const r of rows) {
+        const key = `${r.doctor_id}_${r.branch_id}_${r.day_of_week}_${String(r.start_time).slice(0, 5)}_${String(r.end_time).slice(0, 5)}_${r.status}`;
+        if (!seen.has(key)) {
+          seen.add(key);
+          uniqueRows.push(r);
+        }
+      }
+      return uniqueRows;
     } finally {
       client.release();
     }
   }
 
   async createAvailability(data: CreateAvailabilityInput) {
-    const client = await pool.connect();
-    try {
-      const slotLength = data.slot_length && data.slot_length > 0 ? data.slot_length : 30;
-      const {rows} = await client.query(
+    const entry = toScheduleEntry(data);
+    return withDoctorScheduleLock(data.doctor_id, async (db) => {
+      await assertNoScheduleConflict(db, data.doctor_id, entry);
+      const {rows} = await db.query(
         `INSERT INTO doctor_availability (doctor_id, branch_id, day_of_week, start_time, end_time, status, slot_length, created_at, updated_at) 
          VALUES ($1, $2, $3, $4, $5, $6, $7, NOW(), NOW()) RETURNING *`,
         [
           data.doctor_id,
-          data.branch_id,
-          data.day_of_week,
-          data.start_time,
-          data.end_time,
-          data.status,
-          slotLength,
+          entry.branch_id,
+          entry.day_of_week,
+          entry.start_time,
+          entry.end_time,
+          entry.status,
+          entry.slot_length,
         ],
       );
       return rows[0];
-    } finally {
-      client.release();
-    }
+    });
   }
 
   async updateAvailability(id: string, data: CreateAvailabilityInput) {
-    const client = await pool.connect();
-    try {
-      const slotLength = data.slot_length && data.slot_length > 0 ? data.slot_length : 30;
-      const {rows} = await client.query(
+    const entry = toScheduleEntry(data);
+    // The entry keeps its own doctor, so the check must use that one and not
+    // whichever doctor_id the request carries.
+    const {rows: owner} = await pool.query<{doctor_id: string}>(
+      'SELECT doctor_id FROM doctor_availability WHERE id = $1',
+      [id],
+    );
+    const doctorId = owner[0]?.doctor_id;
+    if (!doctorId) return null;
+
+    return withDoctorScheduleLock(doctorId, async (db) => {
+      const {rows: currentRows} = await db.query<ScheduleRow>(
+        `SELECT id, branch_id, day_of_week, start_time, end_time, status
+         FROM doctor_availability WHERE id = $1`,
+        [id],
+      );
+      const current = currentRows[0];
+      if (!current) return null;
+
+      // A slot-length change cannot create a conflict, so it stays possible on
+      // schedules that already overlapped before this check existed.
+      const scheduleChanged =
+        !isSameSchedule(current, entry) ||
+        current.status.toUpperCase() !== entry.status;
+      if (scheduleChanged) {
+        await deleteHiddenCopies(db, id);
+        await assertNoScheduleConflict(db, doctorId, entry, id);
+      }
+
+      const {rows} = await db.query(
         `UPDATE doctor_availability 
          SET branch_id = $1, day_of_week = $2, start_time = $3, end_time = $4, status = $5, slot_length = $6, updated_at = NOW() 
          WHERE id = $7 RETURNING *`,
         [
-          data.branch_id,
-          data.day_of_week,
-          data.start_time,
-          data.end_time,
-          data.status,
-          slotLength,
+          entry.branch_id,
+          entry.day_of_week,
+          entry.start_time,
+          entry.end_time,
+          entry.status,
+          entry.slot_length,
           id,
         ],
       );
       return rows[0] || null;
-    } finally {
-      client.release();
-    }
+    });
   }
 
   async updateSlotLengthForDoctor(doctorId: string, slotLength: number) {
@@ -227,11 +410,17 @@ export class DoctorAvailabilityService {
   async deleteAvailability(id: string) {
     const client = await pool.connect();
     try {
+      await client.query('BEGIN');
+      await deleteHiddenCopies(client, id);
       const {rowCount} = await client.query(
         'DELETE FROM doctor_availability WHERE id = $1',
         [id],
       );
+      await client.query('COMMIT');
       return rowCount !== null && rowCount > 0;
+    } catch (err) {
+      await client.query('ROLLBACK').catch(() => undefined);
+      throw err;
     } finally {
       client.release();
     }
@@ -348,7 +537,19 @@ export class DoctorAvailabilityService {
         [doctorId]
       );
 
-      return rows.map((r) => formatBlockedDateRow(r));
+      // Deduplicate rows so duplicate blocked dates are never returned or displayed
+      const seen = new Set<string>();
+      const uniqueRows: ReturnType<typeof formatBlockedDateRow>[] = [];
+      for (const r of rows) {
+        const formatted = formatBlockedDateRow(r);
+        const key = `${formatted.blocked_date}_${formatted.start_time}_${formatted.end_time}`;
+        if (!seen.has(key)) {
+          seen.add(key);
+          uniqueRows.push(formatted);
+        }
+      }
+
+      return uniqueRows;
     } finally {
       client.release();
     }
@@ -385,6 +586,51 @@ export class DoctorAvailabilityService {
         hasLegacyCols = (checkRes.rowCount ?? 0) > 0;
       } catch {
         hasLegacyCols = false;
+      }
+
+      const dateColExpr = hasLegacyCols
+        ? 'COALESCE(blocked_date, start_date::date)'
+        : 'blocked_date';
+
+      // Check for duplicate or conflicting blocked dates for this doctor
+      const { rows: existingBlocks } = await client.query<{
+        id: string;
+        start_time: string;
+        end_time: string;
+        reason: string | null;
+      }>(
+        `SELECT id, start_time, end_time, reason 
+         FROM doctor_blocked_dates 
+         WHERE doctor_id = $1 AND to_char(${dateColExpr}, 'YYYY-MM-DD') = $2`,
+        [data.doctor_id, normalizedDate],
+      );
+
+      const isNewAllDay = isAllDayBlock(startTime, endTime);
+
+      for (const ex of existingBlocks) {
+        const exStart = String(ex.start_time || '00:00:00').slice(0, 8);
+        const exEnd = String(ex.end_time || '23:59:59').slice(0, 8);
+        const isExAllDay = isAllDayBlock(exStart, exEnd);
+
+        if (isExAllDay || isNewAllDay) {
+          throw new Error(
+            `This date (${normalizedDate}) is already blocked for this doctor${
+              ex.reason ? ` (${ex.reason})` : ''
+            }. Duplicate blocked dates are not allowed.`
+          );
+        }
+
+        if (exStart === startTime && exEnd === endTime) {
+          throw new Error(
+            `This time slot (${startTime.slice(0, 5)} - ${endTime.slice(0, 5)}) is already blocked on ${normalizedDate}.`
+          );
+        }
+
+        if (startTime < exEnd && endTime > exStart) {
+          throw new Error(
+            `Blocked time overlaps with an existing block on ${normalizedDate} (${exStart.slice(0, 5)} - ${exEnd.slice(0, 5)}).`
+          );
+        }
       }
 
       if (hasLegacyCols) {
@@ -430,6 +676,61 @@ export class DoctorAvailabilityService {
       if (normalizedDate && /^\d{2}[-/]\d{2}[-/]\d{4}$/.test(normalizedDate)) {
         const parts = normalizedDate.split(/[-/]/);
         normalizedDate = `${parts[2]}-${parts[1]}-${parts[0]}`;
+      }
+
+      // Check for conflicting blocks excluding the current record
+      if (normalizedDate || startTime || endTime) {
+        const { rows: currentBlock } = await client.query<{
+          doctor_id: string;
+          blocked_date: string;
+          start_time: string;
+          end_time: string;
+        }>(
+          `SELECT doctor_id, to_char(blocked_date, 'YYYY-MM-DD') as blocked_date, start_time, end_time 
+           FROM doctor_blocked_dates WHERE id = $1`,
+          [id]
+        );
+
+        if (currentBlock.length > 0) {
+          const docId = currentBlock[0]!.doctor_id;
+          const targetDate = normalizedDate || currentBlock[0]!.blocked_date;
+          const targetStart = startTime || String(currentBlock[0]!.start_time).slice(0, 8);
+          const targetEnd = endTime || String(currentBlock[0]!.end_time).slice(0, 8);
+
+          const { rows: conflicts } = await client.query<{
+            id: string;
+            start_time: string;
+            end_time: string;
+            reason: string | null;
+          }>(
+            `SELECT id, start_time, end_time, reason 
+             FROM doctor_blocked_dates 
+             WHERE doctor_id = $1 AND to_char(blocked_date, 'YYYY-MM-DD') = $2 AND id != $3`,
+            [docId, targetDate, id]
+          );
+
+          const isNewAllDay = isAllDayBlock(targetStart, targetEnd);
+
+          for (const ex of conflicts) {
+            const exStart = String(ex.start_time || '00:00:00').slice(0, 8);
+            const exEnd = String(ex.end_time || '23:59:59').slice(0, 8);
+            const isExAllDay = isAllDayBlock(exStart, exEnd);
+
+            if (isExAllDay || isNewAllDay) {
+              throw new Error(
+                `This date (${targetDate}) is already blocked for this doctor${
+                  ex.reason ? ` (${ex.reason})` : ''
+                }.`
+              );
+            }
+
+            if (targetStart < exEnd && targetEnd > exStart) {
+              throw new Error(
+                `Blocked time overlaps with an existing block on ${targetDate} (${exStart.slice(0, 5)} - ${exEnd.slice(0, 5)}).`
+              );
+            }
+          }
+        }
       }
 
       const { rows } = await client.query(

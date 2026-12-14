@@ -1,9 +1,9 @@
-import type { UserRole } from "@/modules/users/users.types.js";
+import type { AuthRole } from "@/modules/users/users.types.js";
 
 export interface ActingUserContext {
   id: string;
   email?: string;
-  role?: UserRole;
+  role?: AuthRole;
 }
 
 export interface PatientOrderSummary {

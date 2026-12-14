@@ -6,6 +6,7 @@ import {
 } from '@/http/errors.js';
 import { logger } from '@/lib/logger.js';
 import { notificationService } from '@/modules/notifications/notification.service.js';
+import { NotificationType } from '@/modules/notifications/notification.types.js';
 import { s3Service } from '@/modules/s3/s3.service.js';
 import { getIO } from '@/socket/index.js';
 import { presenceManager } from '@/socket/presenceManager.js';
@@ -14,6 +15,7 @@ import { getConversationRoom, getUserRoom } from '@/socket/socketRooms.js';
 import * as chatRepo from './chat.repository.js';
 import type {
   CategorizedRecipients,
+  ChatContact,
   ChatConversation,
   ChatDoctor,
   ChatMessage,
@@ -21,6 +23,14 @@ import type {
   RecipientCategory,
   SenderType,
 } from './chat.types.js';
+import {
+  type ChatContactRow,
+  findPatientKeys,
+  getRelatedDoctors,
+  getRelatedPatients,
+  isDoctorPatientRelated,
+  uniqueIds,
+} from './chatContacts.js';
 
 export interface ResolvedIdentity {
   patientId?: string;
@@ -50,6 +60,36 @@ async function signProfileImageUrl(rawUrl?: string | null): Promise<string | nul
     }
   }
   return trimmed;
+}
+
+async function toChatContact(
+  row: ChatContactRow,
+  role: 'PATIENT' | 'DOCTOR',
+): Promise<ChatContact> {
+  const image = await signProfileImageUrl(row.profile_image_url);
+  const isOnline = Boolean(
+    presenceManager.isUserOnline(row.id) ||
+      (row.user_account_id && presenceManager.isUserOnline(row.user_account_id)),
+  );
+  const rawName = row.name?.trim() || (role === 'DOCTOR' ? 'Doctor' : 'Patient');
+  const name = role === 'DOCTOR' && !/^dr\.?\s/i.test(rawName) ? `Dr. ${rawName}` : rawName;
+  return {
+    id: row.id,
+    user_account_id: row.user_account_id,
+    role,
+    name,
+    patient_code: row.patient_code,
+    specialization: row.specialization,
+    profile_image_url: image,
+    avatar_url: image,
+    conversation_id: row.conversation_id,
+    last_message: row.last_message,
+    last_message_type: row.last_message_type,
+    last_message_at: row.last_message_at ? new Date(row.last_message_at).toISOString() : null,
+    unread_count: Number(row.unread_count) || 0,
+    is_online: isOnline,
+    online_status: isOnline ? 'online' : 'offline',
+  };
 }
 
 export class ChatService {
@@ -573,6 +613,43 @@ export class ChatService {
     return { doctors, others };
   }
 
+  /**
+   * "My Patients": the calling doctor's related patients (see chatContacts),
+   * those with a conversation first, newest message first.
+   */
+  async getMyPatients(userId: string, role: string, search?: string): Promise<ChatContact[]> {
+    const identity = await this.resolveUserIdentity(userId, role);
+    if (identity.senderType !== 'DOCTOR' || !identity.doctorId) {
+      throw new ForbiddenError('Only doctors can list their patients');
+    }
+    const rows = await getRelatedPatients(this.doctorKeysOf(identity, userId), search);
+    return Promise.all(rows.map((row) => toChatContact(row, 'PATIENT')));
+  }
+
+  /**
+   * "My Doctors": the calling patient's related doctors (see chatContacts),
+   * those with a conversation first, newest message first.
+   */
+  async getMyDoctors(userId: string, role: string, search?: string): Promise<ChatContact[]> {
+    const identity = await this.resolveUserIdentity(userId, role);
+    // Admin logins resolve with senderType PATIENT but no patient record.
+    if (identity.senderType !== 'PATIENT' || !identity.patientId) {
+      throw new ForbiddenError('Only patients can list their doctors');
+    }
+    const rows = await getRelatedDoctors(this.patientKeysOf(identity, userId), search);
+    return Promise.all(rows.map((row) => toChatContact(row, 'DOCTOR')));
+  }
+
+  /** Every id the calling doctor's record is stored under. */
+  private doctorKeysOf(identity: ResolvedIdentity, userId: string): string[] {
+    return uniqueIds([...(identity.doctorIds || []), identity.doctorId, userId]);
+  }
+
+  /** Every id the calling patient's record is stored under. */
+  private patientKeysOf(identity: ResolvedIdentity, userId: string): string[] {
+    return uniqueIds([...(identity.patientIds || []), identity.patientId, userId]);
+  }
+
   async getOrCreateConversation(
     userId: string,
     role: string,
@@ -679,7 +756,39 @@ export class ChatService {
         doctorId = sorted[1]!;
       }
 
+      // A doctor may start a conversation only with a related patient (see
+      // chatContacts). Admins keep their existing access.
+      if (!isAdmin && identity.senderType === 'DOCTOR' && isTargetPatient) {
+        const patient = await findPatientKeys(canonicalTargetId);
+        if (
+          !patient ||
+          !(await isDoctorPatientRelated(this.doctorKeysOf(identity, userId), patient.keys))
+        ) {
+          throw new ForbiddenError('You can only start conversations with your own patients');
+        }
+      }
+
       conv = await chatRepo.createConversation(patientId, doctorId);
+      if (isTargetDoctor || isTargetPatient) {
+        const startedBy = identity.doctorId ? 'Your doctor' : isAdmin ? 'The clinic' : 'A patient';
+        const payload = {
+          type: NotificationType.CHAT_CONVERSATION_STARTED,
+          title: 'New conversation',
+          body: `${startedBy} started a conversation with you.`,
+          entityType: 'CONVERSATION',
+          entityId: conv.id,
+          route: 'Chat',
+          idempotencyKey: `chat_started:${conv.id}`,
+          data: { type: NotificationType.CHAT_CONVERSATION_STARTED, conversationId: conv.id, screen: 'Chat' },
+        };
+        void Promise.resolve(
+          isTargetDoctor
+            ? notificationService.sendToDoctor(canonicalTargetId, payload)
+            : notificationService.sendToPatient(canonicalTargetId, payload),
+        ).catch((err: unknown) => {
+          logger.warn({ err, conversationId: conv?.id }, '[Notification] Failed to announce new conversation');
+        });
+      }
       return {
         ...conv,
         id: conv.id,
@@ -1215,28 +1324,34 @@ export class ChatService {
           ? 'Sent an image.'
           : `Sent a PDF document: ${file.fileName}`;
 
-      void notificationService.sendToUser(
-        recipientUserId,
-        {
-          type: 'CHAT_MESSAGE',
-          title: notificationTitle,
-          body: notificationBody,
-          entityType: 'CONVERSATION',
-          entityId: conversationId,
-          route: 'Chat',
-          data: {
+      void Promise.resolve(
+        notificationService.sendToUser(
+          recipientUserId,
+          {
             type: 'CHAT_MESSAGE',
-            conversationId,
-            messageId: savedMessage.id,
-            senderId: userId,
-            senderType,
-            recipientId: recipientUserId,
-            screen: 'Chat',
-            doctorId: conversation.doctor_id,
-            patientId: conversation.patient_id,
+            title: notificationTitle,
+            body: notificationBody,
+            entityType: 'CONVERSATION',
+            entityId: conversationId,
+            route: 'Chat',
+            idempotencyKey: `chat_msg:${savedMessage.id}`,
+            data: {
+              type: 'CHAT_MESSAGE',
+              conversationId,
+              messageId: savedMessage.id,
+              senderId: userId,
+              senderType,
+              recipientId: recipientUserId,
+              screen: 'Chat',
+              doctorId: conversation.doctor_id,
+              patientId: conversation.patient_id,
+            },
           },
-        },
-      );
+          { saveInApp: true, appType: isDoctorSender ? 'PATIENT' : 'DOCTOR' },
+        ),
+      ).catch((err: unknown) => {
+        logger.warn({ err, conversationId }, '[FCM] Failed to send chat notification');
+      });
     }
 
     return {

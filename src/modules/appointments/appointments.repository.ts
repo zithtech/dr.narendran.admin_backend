@@ -13,9 +13,51 @@ export function parseDateKey(dateKey: string): Date {
   const d = parts[2] || 1;
   return new Date(y, m, d);
 }
+
+export function getKolkataDateAndTime(dateInput: string | Date): { dateStr: string; timeStr: string } {
+  const d = new Date(dateInput);
+  if (isNaN(d.getTime())) {
+    return { dateStr: '', timeStr: '' };
+  }
+  const formatter = new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'Asia/Kolkata',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+    hour12: false,
+  });
+  const parts = formatter.formatToParts(d);
+  let year = '';
+  let month = '';
+  let day = '';
+  let hour = '';
+  let minute = '';
+  let second = '00';
+  for (const p of parts) {
+    if (p.type === 'year') year = p.value;
+    else if (p.type === 'month') month = p.value;
+    else if (p.type === 'day') day = p.value;
+    else if (p.type === 'hour') hour = p.value;
+    else if (p.type === 'minute') minute = p.value;
+    else if (p.type === 'second') second = p.value;
+  }
+  const dateStr = `${year}-${month}-${day}`;
+  const timeStr = `${hour}:${minute}:${second}`;
+  return { dateStr, timeStr };
+}
 import crypto from 'crypto';
 
 import { pool } from '@/db/pool.js';
+import {
+  blockCoversTimeSql,
+  blockedDateExpr,
+  isAllDayBlock,
+} from '@/modules/doctor_availability/blockedDateRules.js';
+import { lockDoctorSchedule } from '@/modules/doctor_availability/scheduleLock.js';
+import { isActiveDoctorStatus } from '@/modules/doctors/doctorStatus.js';
 
 import { formatAppointmentDateTime } from './appointments.formatter.js';
 import type {
@@ -33,6 +75,7 @@ import type {
   DoctorScheduleAppointmentItem,
   DoctorScheduleSummary,
 } from './appointments.types.js';
+import { assertSlotNotPast, isPastSlot } from './slotTime.js';
 
 interface DBDoctorProfileRow {
   userId: string;
@@ -44,6 +87,7 @@ interface DBDoctorProfileRow {
   contactPhone: string | null;
   contactEmail: string | null;
   profileImageUrl: string | null;
+  status?: string | null;
 }
 
 interface DBAppointmentRow {
@@ -86,7 +130,8 @@ export async function getDoctorById(doctorId: string): Promise<DoctorProfile | n
       clinic_address AS "clinicAddress",
       phone AS "contactPhone",
       email AS "contactEmail",
-      profile_image_url AS "profileImageUrl"
+      profile_image_url AS "profileImageUrl",
+      status
     FROM doctors
     WHERE id = $1 OR user_account_id = $1
     LIMIT 1
@@ -104,6 +149,7 @@ export async function getDoctorById(doctorId: string): Promise<DoctorProfile | n
     contactPhone: r.contactPhone ?? undefined,
     contactEmail: r.contactEmail ?? undefined,
     profileImageUrl: r.profileImageUrl ?? undefined,
+    status: r.status ?? undefined,
   };
 }
 
@@ -118,8 +164,10 @@ export async function getDefaultDoctor(): Promise<DoctorProfile | null> {
       NULL::text AS "clinicAddress",
       phone AS "contactPhone",
       email AS "contactEmail",
-      NULL::text AS "profileImageUrl"
+      NULL::text AS "profileImageUrl",
+      status
     FROM doctors
+    WHERE UPPER(COALESCE(status, 'ACTIVE')) = 'ACTIVE' 
     ORDER BY created_at ASC
     LIMIT 1
   `);
@@ -136,6 +184,7 @@ export async function getDefaultDoctor(): Promise<DoctorProfile | null> {
     contactPhone: r.contactPhone ?? undefined,
     contactEmail: r.contactEmail ?? undefined,
     profileImageUrl: r.profileImageUrl ?? undefined,
+    status: r.status ?? undefined,
   };
 }
 
@@ -400,17 +449,60 @@ export async function getSlotsForDoctor(
   const end = new Date(start);
   end.setDate(start.getDate() + daysCount);
 
-  const blockedRes = await pool.query<{
-    blocked_date: string | Date;
-    start_time: string;
-    end_time: string;
-    reason: string | null;
-  }>(
-    `SELECT blocked_date, start_time, end_time, reason 
-     FROM doctor_blocked_dates 
-     WHERE doctor_id = $1`,
+  // Check if doctor is active; if inactive, return empty slots with blockedReason
+  const docStatusRes = await pool.query<{ status: string | null }>(
+    `SELECT status FROM doctors WHERE id = $1 OR user_account_id = $1 LIMIT 1`,
     [doctorId],
   );
+  const docRow = docStatusRes.rows[0];
+  if (docRow && !isActiveDoctorStatus(docRow.status)) {
+    const summaries: DateSlotSummary[] = [];
+    for (let d = 0; d < daysCount; d++) {
+      const curr = new Date(start);
+      curr.setDate(start.getDate() + d);
+      const dateStr = formatDateKey(curr);
+      const dayNameShort = DAY_NAMES_SHORT[curr.getDay()]!;
+      summaries.push({
+        date: dateStr,
+        dayName: dayNameShort,
+        dayNumber: curr.getDate(),
+        availableCount: 0,
+        isDoctorAvailable: false,
+        blockedReason: 'Doctor is inactive',
+        slots: [],
+      });
+    }
+    return summaries;
+  }
+
+  let blockedRes = { rows: [] as { blocked_date: string; start_time: string; end_time: string; reason: string | null }[] };
+  try {
+    blockedRes = await pool.query<{
+      blocked_date: string;
+      start_time: string;
+      end_time: string;
+      reason: string | null;
+    }>(
+      `SELECT to_char(COALESCE(blocked_date, start_date::date), 'YYYY-MM-DD') AS blocked_date, 
+              start_time, end_time, reason 
+       FROM doctor_blocked_dates 
+       WHERE doctor_id = $1`,
+      [doctorId],
+    );
+  } catch (_e) {
+    blockedRes = await pool.query<{
+      blocked_date: string;
+      start_time: string;
+      end_time: string;
+      reason: string | null;
+    }>(
+      `SELECT to_char(blocked_date, 'YYYY-MM-DD') AS blocked_date, 
+              start_time, end_time, reason 
+       FROM doctor_blocked_dates 
+       WHERE doctor_id = $1`,
+      [doctorId],
+    );
+  }
 
   const bookedRes = await pool.query<{
     scheduled_start: Date | string;
@@ -519,6 +611,7 @@ export async function getSlotsForDoctor(
   const regularRowsList = allRegularRes.rows;
 
   const summaries: DateSlotSummary[] = [];
+  const nowMs = Date.now();
 
   for (let d = 0; d < daysCount; d++) {
     const curr = new Date(start);
@@ -528,18 +621,20 @@ export async function getSlotsForDoctor(
     const dayNameUpper = DAY_MAP[curr.getDay()]!;
 
     const dayBlocks = blockedRes.rows.filter(b => {
-      const bDate = typeof b.blocked_date === 'string' ? b.blocked_date.split('T')[0] : formatDateKey(new Date(b.blocked_date));
+      const bDate = typeof b.blocked_date === 'string'
+        ? b.blocked_date.split('T')[0]
+        : b.blocked_date
+          ? formatDateKey(new Date(b.blocked_date))
+          : '';
       return bDate === dateStr;
     });
 
-    const isFullDayBlocked = dayBlocks.some(b => {
-      const startT = (b.start_time || '00:00:00').slice(0, 5);
-      const endT = (b.end_time || '23:59:00').slice(0, 5);
-      return startT <= '09:00' && endT >= '17:00';
-    });
+    // Only a real whole-day block hides the day; partial blocks are removed
+    // slot by slot below (isTimeBlocked).
+    const isFullDayBlocked = dayBlocks.some(b => isAllDayBlock(b.start_time, b.end_time));
 
     const blockedReason = dayBlocks.find(b => b.reason && b.reason.trim().length > 0)?.reason ||
-      (dayBlocks.length > 0 ? 'Doctor on leave' : null);
+      (dayBlocks.length > 0 ? 'Doctor unavailable (Date Blocked)' : null);
 
     // In-memory filter for the current day from pre-fetched rows
     const customRows = allCustomRes.rows.filter(r => {
@@ -676,8 +771,9 @@ export async function getSlotsForDoctor(
     // Sort slots chronologically
     slots.sort((a, b) => a.slotTime.localeCompare(b.slotTime));
 
-    // Assign location details from pre-fetched in-memory map
+    // Flag past slots and assign location details from pre-fetched in-memory map
     for (const slot of slots) {
+      slot.isPast = isPastSlot(slot, nowMs);
       if (slot.location_id && doctorLocationsMap.has(slot.location_id)) {
         const loc = doctorLocationsMap.get(slot.location_id)!;
         slot.location = loc;
@@ -698,17 +794,21 @@ export async function getSlotsForDoctor(
       slots = slots.filter(s => !s.location_id && !s.locationId);
     }
 
-    const availableCount = slots.filter(s => !s.isBooked).length;
+    const finalSlots = isFullDayBlocked ? [] : slots;
+    const availableCount = finalSlots.filter(s => !s.isBooked && !s.isPast).length;
     const isDoctorAvailable = availableCount > 0 && !isFullDayBlocked;
+    const finalBlockedReason = (isFullDayBlocked || (dayBlocks.length > 0 && finalSlots.every(s => s.isBooked)))
+      ? (blockedReason || 'Doctor unavailable (Date Blocked)')
+      : undefined;
 
-    const firstSlot = slots[0];
+    const firstSlot = finalSlots[0];
     const dayLocationId = firstSlot?.location_id || firstSlot?.locationId;
     const dayLocationName = firstSlot?.location?.name || firstSlot?.location_name;
     const dayLocationAddress = firstSlot?.location?.address || firstSlot?.location_address;
     const dayLocation = firstSlot?.location;
 
-    const hasCustomSlots = slots.some(s => s.source === 'custom');
-    const hasRegSlots = slots.some(s => s.source === 'regular');
+    const hasCustomSlots = finalSlots.some(s => s.source === 'custom');
+    const hasRegSlots = finalSlots.some(s => s.source === 'regular');
     const daySource: 'custom' | 'regular' | 'combined' =
       hasCustomSlots && hasRegSlots ? 'combined' : hasCustomSlots ? 'custom' : 'regular';
 
@@ -718,13 +818,13 @@ export async function getSlotsForDoctor(
       dayNumber: curr.getDate(),
       availableCount,
       isDoctorAvailable,
-      blockedReason: blockedReason || undefined,
+      blockedReason: finalBlockedReason,
       locationId: dayLocationId,
       locationName: dayLocationName,
       locationAddress: dayLocationAddress,
       location: dayLocation,
       source: daySource,
-      slots,
+      slots: finalSlots,
     });
   }
 
@@ -827,26 +927,47 @@ export async function createAppointmentTx(params: {
       }
     }
 
+    // Verify doctor is active
+    const docCheck = await client.query<{ status: string | null }>(
+      `SELECT status FROM doctors WHERE id = $1 OR user_account_id = $1 LIMIT 1`,
+      [params.doctorId],
+    );
+    if (docCheck.rows.length === 0) {
+      await client.query('ROLLBACK');
+      throw new Error('Doctor not found.');
+    }
+    const docRow = docCheck.rows[0]!;
+    const isDocActive = isActiveDoctorStatus(docRow.status);
+    if (!isDocActive) {
+      await client.query('ROLLBACK');
+      throw new Error('Cannot schedule appointment: This doctor is inactive and cannot be assigned to new appointments.');
+    }
+
     // Check if appointment falls within doctor's blocked dates or blocked time range
     const apptStart = new Date(params.scheduledStart);
     const apptEnd = new Date(params.scheduledEnd);
-    const apptDateStr = apptStart.toISOString().split('T')[0];
-    const apptStartTimeStr = apptStart.toTimeString().slice(0, 8);
-    const apptEndTimeStr = apptEnd.toTimeString().slice(0, 8);
+    const { dateStr: apptDateStr, timeStr: apptStartTimeStr } = getKolkataDateAndTime(apptStart);
+    const { timeStr: apptEndTimeStr } = getKolkataDateAndTime(apptEnd);
 
+    const isoDateStr = typeof params.scheduledStart === 'string' && params.scheduledStart.includes('T')
+      ? params.scheduledStart.split('T')[0]!
+      : apptDateStr;
+
+    // Detect the schema first: a failed query inside this transaction would
+    // abort it, so the old "try start_date, catch, retry" could never succeed.
+    const blockDateCol = await blockedDateExpr(client);
     const blockedCheck = await client.query<{ reason: string | null }>(
       `SELECT reason FROM doctor_blocked_dates
        WHERE doctor_id = $1
-         AND blocked_date = $2::date
-         AND start_time < $4::time
-         AND end_time > $3::time`,
-      [params.doctorId, apptDateStr, apptStartTimeStr, apptEndTimeStr],
+         AND (to_char(${blockDateCol}, 'YYYY-MM-DD') = $2 OR to_char(${blockDateCol}, 'YYYY-MM-DD') = $3)
+         AND ${blockCoversTimeSql('$4', '$5')}`,
+      [params.doctorId, apptDateStr, isoDateStr, apptStartTimeStr, apptEndTimeStr],
     );
 
     if (blockedCheck.rows.length > 0) {
       await client.query('ROLLBACK');
       const reason = blockedCheck.rows[0]?.reason || 'Doctor unavailable';
-      throw new Error(`Cannot schedule appointment: Doctor has blocked this date and time (${reason}).`);
+      throw new Error(`Cannot schedule appointment: Doctor has blocked this date (${reason}).`);
     }
 
     const conflictRes = await client.query(
@@ -1132,7 +1253,10 @@ export async function getDoctorDailySchedules(params?: {
   const targetDate = params?.date || formatDateKey(new Date());
 
   // 1. Fetch registered doctors
-  const docConditions: string[] = ["d.status = 'ACTIVE'"];
+  // Only active doctors appear in Today's Schedule. "Active" is the doctor's
+  // status, the same field the Doctors list shows; the legacy is_active flag is
+  // not used because it can be stale (status ACTIVE with is_active false).
+  const docConditions: string[] = ["UPPER(d.status) = 'ACTIVE'"];
   const docValues: any[] = [];
 
   if (params?.doctorId) {
@@ -1380,9 +1504,43 @@ export async function rescheduleAppointmentTx(params: {
       await client.query('ROLLBACK');
       return null;
     }
+    assertSlotNotPast(newSlot);
+
+    const targetDoctorId = newSlot.doctorId || currentAppt.doctor_id;
+    const docCheck = await client.query<{ status: string | null }>(
+      `SELECT status FROM doctors WHERE id = $1 OR user_account_id = $1 LIMIT 1`,
+      [targetDoctorId],
+    );
+    if (docCheck.rows.length > 0) {
+      const docRow = docCheck.rows[0]!;
+      const isDocActive = isActiveDoctorStatus(docRow.status);
+      if (!isDocActive) {
+        await client.query('ROLLBACK');
+        throw new Error('Cannot reschedule appointment: This doctor is inactive and cannot be assigned to appointments.');
+      }
+    }
 
     const newStart = new Date(`${newSlot.slotTime}+05:30`);
     const newEnd = new Date(newStart.getTime() + 25 * 60 * 1000);
+
+    // Verify target date/time is not blocked
+    const { dateStr: reschedDateStr, timeStr: reschedStartTimeStr } = getKolkataDateAndTime(newStart);
+    const { timeStr: reschedEndTimeStr } = getKolkataDateAndTime(newEnd);
+
+    const reschedDateCol = await blockedDateExpr(client);
+    const reschedBlockedCheck = await client.query<{ reason: string | null }>(
+      `SELECT reason FROM doctor_blocked_dates
+       WHERE doctor_id = $1
+         AND to_char(${reschedDateCol}, 'YYYY-MM-DD') = $2
+         AND ${blockCoversTimeSql('$3', '$4')}`,
+      [newSlot.doctorId || currentAppt.doctor_id, reschedDateStr, reschedStartTimeStr, reschedEndTimeStr],
+    );
+
+    if (reschedBlockedCheck.rows.length > 0) {
+      await client.query('ROLLBACK');
+      const reason = reschedBlockedCheck.rows[0]?.reason || 'Doctor unavailable';
+      throw new Error(`Cannot reschedule appointment: Doctor has blocked this date (${reason}).`);
+    }
 
     // 3. Ensure slot is not booked by ANOTHER active appointment
     const conflictingRes = await client.query<{ id: string }>(
@@ -1487,6 +1645,7 @@ export async function updateAppointmentTx(params: {
     if (params.slotId && params.slotId !== currentAppt.slot_id) {
       const newSlot = await getSlotById(params.slotId, targetDoctorId);
       if (newSlot) {
+        assertSlotNotPast(newSlot);
         const newStart = new Date(`${newSlot.slotTime}+05:30`);
         const newEnd = new Date(newStart.getTime() + 25 * 60 * 1000);
         targetStart = newStart.toISOString();
@@ -1847,6 +2006,8 @@ export async function upsertAvailabilityRules(
   const client = await pool.connect();
   try {
     await client.query('BEGIN');
+    // Without this, two saves at once each delete the old rows and both insert.
+    await lockDoctorSchedule(client, doctorId);
 
     let targetLocationId = locationId;
     if (!targetLocationId) {
@@ -2069,6 +2230,7 @@ export async function createRescheduleRequestTx(params: {
       await client.query('ROLLBACK');
       return null;
     }
+    assertSlotNotPast(newSlot);
 
     const proposedStart = new Date(`${newSlot.slotTime}+05:30`);
     const proposedEnd = new Date(proposedStart.getTime() + 25 * 60 * 1000);
@@ -2450,6 +2612,7 @@ export async function chooseAlternativeRescheduleSlotTx(params: {
       await client.query('ROLLBACK');
       return null;
     }
+    assertSlotNotPast(newSlot);
 
     const newStart = new Date(`${newSlot.slotTime}+05:30`);
     const newEnd = new Date(newStart.getTime() + 25 * 60 * 1000);

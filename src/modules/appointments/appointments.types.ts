@@ -18,6 +18,7 @@ export interface DoctorProfile {
   contactPhone?: string | undefined;
   contactEmail?: string | undefined;
   profileImageUrl?: string | undefined;
+  status?: string | undefined;
 }
 
 export interface LocationInfo {
@@ -35,6 +36,8 @@ export interface AppointmentSlot {
   session: AppointmentSession;
   maxCapacity: number;
   isBooked: boolean;
+  /** The slot has ended: shown for reference, never bookable. */
+  isPast?: boolean | undefined;
   start_time?: string | undefined;
   end_time?: string | undefined;
   location_id?: string | undefined;

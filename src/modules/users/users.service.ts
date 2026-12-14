@@ -10,7 +10,7 @@ import type {
   ListUsersQuery,
   UpdateUserInput,
 } from './users.schema.js';
-import type {User, UserRole} from './users.types.js';
+import type {AuthRole, User} from './users.types.js';
 
 /**
  * Business rules for users. Knows nothing about HTTP (no req/res), and writes
@@ -121,7 +121,7 @@ export async function listUsers(
 export async function updateUser(
   id: string,
   input: UpdateUserInput,
-  actor: {id: string; role: UserRole},
+  actor: {id: string; role: AuthRole},
 ): Promise<User> {
   if (input.role !== undefined && actor.role !== 'admin') {
     throw new ForbiddenError('Only an administrator can change a user role.');

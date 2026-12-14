@@ -50,6 +50,18 @@ chatRouter.get(
   canReadChat, chatController.getRecipients,
 );
 chatRouter.get(
+  '/my-patients',
+  requireAuth,
+  requirePermissionOrPatient('CHAT', 'read', chatFallbackSlugs),
+  canReadChat, chatController.getMyPatients,
+);
+chatRouter.get(
+  '/my-doctors',
+  requireAuth,
+  requirePermissionOrPatient('CHAT', 'read', chatFallbackSlugs),
+  canReadChat, chatController.getMyDoctors,
+);
+chatRouter.get(
   '/conversations',
   requireAuth,
   requirePermissionOrPatient('CHAT', 'read', chatFallbackSlugs),

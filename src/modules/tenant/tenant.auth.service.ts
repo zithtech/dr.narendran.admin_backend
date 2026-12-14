@@ -10,6 +10,7 @@ import {
   generatePasswordResetEmailText,
 } from '@/templates/passwordResetEmail.js';
 import { settingsService } from '@/modules/settings/settings.service.js';
+import { resolveAppBaseUrl } from '@/utils/portalUrl.js';
 
 export function validatePasswordStrength(password: string): { isValid: boolean; errors: string[] } {
   const errors: string[] = [];
@@ -354,7 +355,7 @@ export class TenantAuthService {
           [passwordHash, cleanIdentifier],
         );
         if (res.rowCount && res.rowCount > 0) updated = true;
-      } catch (_e) {}
+      } catch (_e) { }
 
       // 2. Check & update admin_users
       if (!updated) {
@@ -367,7 +368,7 @@ export class TenantAuthService {
             [passwordHash, cleanIdentifier],
           );
           if (res.rowCount && res.rowCount > 0) updated = true;
-        } catch (_e) {}
+        } catch (_e) { }
       }
 
       // 3. Check & update master_admin_users
@@ -381,7 +382,7 @@ export class TenantAuthService {
             [passwordHash, cleanIdentifier],
           );
           if (res.rowCount && res.rowCount > 0) updated = true;
-        } catch (_e) {}
+        } catch (_e) { }
       }
 
       // 4. Check & update tenant_admin_master_login
@@ -395,7 +396,7 @@ export class TenantAuthService {
             [passwordHash, cleanIdentifier],
           );
           if (res.rowCount && res.rowCount > 0) updated = true;
-        } catch (_e) {}
+        } catch (_e) { }
       }
 
       // 5. Check & update users
@@ -411,7 +412,7 @@ export class TenantAuthService {
             [passwordHash, cleanIdentifier],
           );
           if (res.rowCount && res.rowCount > 0) updated = true;
-        } catch (_e) {}
+        } catch (_e) { }
       }
 
       return updated;
@@ -461,7 +462,7 @@ export class TenantAuthService {
           const fullName = u.name || [u.first_name, u.last_name].filter(Boolean).join(' ') || undefined;
           matchedUser = { id: u.id, email: u.username, name: fullName, table: 'admin_users' };
         }
-      } catch (_e) {}
+      } catch (_e) { }
 
       // 2. user_accounts
       if (!matchedUser) {
@@ -475,7 +476,7 @@ export class TenantAuthService {
             const fullName = [u.first_name, u.last_name].filter(Boolean).join(' ') || undefined;
             matchedUser = { id: u.id, email: u.username, name: fullName, table: 'user_accounts' };
           }
-        } catch (_e) {}
+        } catch (_e) { }
       }
 
       // 3. doctors (if doctor account exists by email)
@@ -491,7 +492,7 @@ export class TenantAuthService {
             const docName = rawName ? (rawName.toLowerCase().startsWith('dr') ? rawName : `Dr. ${rawName}`) : undefined;
             matchedUser = { id: u.id, email: u.email, name: docName, table: 'doctors' };
           }
-        } catch (_e) {}
+        } catch (_e) { }
       }
 
       // 4. staff (if staff account exists by email)
@@ -506,7 +507,7 @@ export class TenantAuthService {
             const fullName = u.name || [u.first_name, u.last_name].filter(Boolean).join(' ') || undefined;
             matchedUser = { id: u.id, email: u.email, name: fullName, table: 'staff' };
           }
-        } catch (_e) {}
+        } catch (_e) { }
       }
 
       // 5. master_admin_users
@@ -521,7 +522,7 @@ export class TenantAuthService {
             const fullName = u.name || [u.first_name, u.last_name].filter(Boolean).join(' ') || undefined;
             matchedUser = { id: u.id, email: u.email, name: fullName, table: 'master_admin_users' };
           }
-        } catch (_e) {}
+        } catch (_e) { }
       }
 
       // 6. users
@@ -534,7 +535,7 @@ export class TenantAuthService {
           if (rows.length > 0) {
             matchedUser = { id: rows[0].id, email: rows[0].email, name: rows[0].name, table: 'users' };
           }
-        } catch (_e) {}
+        } catch (_e) { }
       }
 
       // If user account exists, generate a token, invalidate existing tokens, and send email
@@ -576,7 +577,7 @@ export class TenantAuthService {
           if (branding?.logoUrl && branding.logoUrl.trim()) {
             logoUrl = branding.logoUrl.trim();
           }
-        } catch (_err) {}
+        } catch (_err) { }
 
         // Send email via nodemailer
         try {
@@ -708,7 +709,7 @@ export class TenantAuthService {
           [passwordHash, email],
         );
         if (res.rowCount && res.rowCount > 0) updated = true;
-      } catch (_e) {}
+      } catch (_e) { }
 
       // 2. admin_users
       try {
@@ -717,7 +718,7 @@ export class TenantAuthService {
           [passwordHash, email],
         );
         if (res.rowCount && res.rowCount > 0) updated = true;
-      } catch (_e) {}
+      } catch (_e) { }
 
       // 3. master_admin_users
       try {
@@ -726,7 +727,7 @@ export class TenantAuthService {
           [passwordHash, email],
         );
         if (res.rowCount && res.rowCount > 0) updated = true;
-      } catch (_e) {}
+      } catch (_e) { }
 
       // 4. tenant_admin_master_login
       try {
@@ -735,7 +736,7 @@ export class TenantAuthService {
           [passwordHash, email],
         );
         if (res.rowCount && res.rowCount > 0) updated = true;
-      } catch (_e) {}
+      } catch (_e) { }
 
       // 5. users
       try {
@@ -744,7 +745,7 @@ export class TenantAuthService {
           [passwordHash, email],
         );
         if (res.rowCount && res.rowCount > 0) updated = true;
-      } catch (_e) {}
+      } catch (_e) { }
 
       // Invalidate the reset token immediately after successful password reset
       await client.query(

@@ -92,13 +92,14 @@ async function resolveAuthenticatedUser(
         typeof decoded.id === 'string' &&
         typeof decoded.role === 'string'
       ) {
-        // Client-portal tokens carry no tenant: confine them to the home tenant.
+        // Client-portal tokens carry no tenant: confine them to the home tenant
+        // and resolve ONLY against client_portals (restricted identity, never admin).
         const portalScope = tenantScopeFromToken({
           tenantId: null,
           role: 'client-portal',
         });
         const current = await runWithTenantScope(portalScope, () =>
-          usersRepository.findAuthContextById(decoded.id as string),
+          usersRepository.findClientPortalAuthContextById(decoded.id as string),
         );
         if (!current) {
           throw new UnauthorizedError('Your session is no longer valid.');
@@ -108,7 +109,7 @@ async function resolveAuthenticatedUser(
           id: current.id,
           email: current.email,
           role: current.role,
-          rbacRole: current.rbacRole || decoded.role,
+          ...(current.rbacRole ? { rbacRole: current.rbacRole } : {}),
         };
         req.user = resolved;
         return resolved;

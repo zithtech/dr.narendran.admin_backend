@@ -107,15 +107,19 @@ describe('User Accounts Schema Validation', () => {
   });
 
   describe('userAccountRoleSchema validation', () => {
-    it('accepts valid roles ADMIN, DOCTOR, PATIENT', () => {
+    it('accepts built-in roles ADMIN, DOCTOR, PATIENT and custom roles created in Role Management', () => {
       expect(userAccountRoleSchema.safeParse('ADMIN').success).toBe(true);
       expect(userAccountRoleSchema.safeParse('DOCTOR').success).toBe(true);
       expect(userAccountRoleSchema.safeParse('PATIENT').success).toBe(true);
+      expect(userAccountRoleSchema.safeParse('Lab Technician').success).toBe(true);
+      expect(userAccountRoleSchema.safeParse('NURSE').success).toBe(true);
+      expect(userAccountRoleSchema.safeParse('PHARMACIST').success).toBe(true);
     });
 
-    it('rejects unauthorized roles', () => {
-      expect(userAccountRoleSchema.safeParse('SUPERUSER').success).toBe(false);
-      expect(userAccountRoleSchema.safeParse('NURSE').success).toBe(false);
+    it('rejects empty, whitespace-only, or overly long roles', () => {
+      expect(userAccountRoleSchema.safeParse('').success).toBe(false);
+      expect(userAccountRoleSchema.safeParse('   ').success).toBe(false);
+      expect(userAccountRoleSchema.safeParse('R'.repeat(51)).success).toBe(false);
     });
   });
 

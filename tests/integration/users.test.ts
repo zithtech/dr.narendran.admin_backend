@@ -1,8 +1,10 @@
+import jwt from 'jsonwebtoken';
 import request from 'supertest';
 import {beforeEach, describe, expect, it, vi} from 'vitest';
 
 vi.mock('@/modules/users/users.repository.js');
 
+import {env} from '@/config/env.js';
 import {buildApp} from '@/http/app.js';
 import {ConflictError} from '@/http/errors.js';
 import * as usersRepository from '@/modules/users/users.repository.js';
@@ -323,6 +325,83 @@ describe('DELETE /api/users/:id', () => {
   it('403s when deleting someone else', async () => {
     authAsAlice();
 
+    const res = await request(app)
+      .delete(`/api/users/${BOB_ID}`)
+      .set(...bearer(tokenFor()));
+
+    expect(res.status).toBe(403);
+    expect(usersRepository.softDelete).not.toHaveBeenCalled();
+  });
+});
+
+describe('Client-portal tokens keep a restricted identity', () => {
+  const PORTAL_ID = '44444444-4444-4444-8444-444444444444';
+
+  function portalToken(): string {
+    return jwt.sign(
+      {id: PORTAL_ID, role: 'Lab Staff', email: 'lab@example.com', isClientPortal: true},
+      env.JWT_SECRET,
+      {algorithm: 'HS256', expiresIn: '1h'},
+    );
+  }
+
+  beforeEach(() => {
+    // If the portal path ever fell back to the generic lookup, it would get admin.
+    vi.mocked(usersRepository.findAuthContextById).mockResolvedValue(
+      makeAuthContext({id: PORTAL_ID, role: 'admin'}),
+    );
+    vi.mocked(usersRepository.findClientPortalAuthContextById).mockResolvedValue({
+      id: PORTAL_ID,
+      email: 'lab@example.com',
+      role: 'client_portal',
+      rbacRole: 'Lab Staff',
+      tokenVersion: 0,
+    });
+  });
+
+  it('403s when a portal account edits another user', async () => {
+    const res = await request(app)
+      .patch(`/api/users/${BOB_ID}`)
+      .set(...bearer(portalToken()))
+      .send({fullName: 'Hijacked'});
+
+    expect(res.status).toBe(403);
+    expect(usersRepository.findClientPortalAuthContextById).toHaveBeenCalledWith(PORTAL_ID);
+    expect(usersRepository.update).not.toHaveBeenCalled();
+  });
+
+  it('403s when a portal account deletes another user', async () => {
+    const res = await request(app)
+      .delete(`/api/users/${BOB_ID}`)
+      .set(...bearer(portalToken()));
+
+    expect(res.status).toBe(403);
+    expect(usersRepository.softDelete).not.toHaveBeenCalled();
+  });
+});
+
+describe('Custom-role (staff) accounts do not get admin authorization', () => {
+  beforeEach(() => {
+    vi.mocked(usersRepository.findAuthContextById).mockResolvedValue({
+      id: ALICE_ID,
+      email: 'reception@example.com',
+      role: 'staff',
+      rbacRole: 'Receptionist',
+      tokenVersion: 0,
+    });
+  });
+
+  it('403s when a Receptionist edits another user', async () => {
+    const res = await request(app)
+      .patch(`/api/users/${BOB_ID}`)
+      .set(...bearer(tokenFor()))
+      .send({fullName: 'Hijacked'});
+
+    expect(res.status).toBe(403);
+    expect(usersRepository.update).not.toHaveBeenCalled();
+  });
+
+  it('403s when a Receptionist deletes another user', async () => {
     const res = await request(app)
       .delete(`/api/users/${BOB_ID}`)
       .set(...bearer(tokenFor()));

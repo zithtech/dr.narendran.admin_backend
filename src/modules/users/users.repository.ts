@@ -3,6 +3,7 @@ import { query, queryOne } from '@/db/query.js';
 
 import {
   MASTER_ADMIN_ROLE,
+  type AuthRole,
   type CreateUserData,
   type ListUsersFilter,
   type UpdateUserData,
@@ -175,22 +176,56 @@ export async function findByEmailWithPassword(
   return null;
 }
 
-function toUserAuthContext(
+/** Role names that mean "administrator" without needing an RBAC lookup. */
+const ADMIN_ROLE_NAMES = new Set([
+  'admin',
+  'super_admin',
+  'super admin',
+  'administrator',
+  'system administrator',
+]);
+
+/** True when the RBAC role is configured as a system (full-access) role. */
+async function isSystemRbacRole(roleName: string): Promise<boolean> {
+  try {
+    const row = await queryOne<{is_system_role: boolean}>(
+      `SELECT is_system_role FROM rbac_roles WHERE LOWER(name) = LOWER($1)`,
+      [roleName],
+    );
+    return Boolean(row?.is_system_role);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Maps a stored role name to the coarse role used by route guards.
+ *
+ * Only real administrator roles (by name, or an RBAC role flagged as a system role)
+ * become `admin`. Any other custom role (e.g. "Receptionist") becomes the restricted
+ * `staff` role: it never passes the admin guards and gets access only through its
+ * explicit RBAC permissions. An unknown role is never defaulted to administrator.
+ */
+async function toUserAuthContext(
   id: string,
   email: string,
   rawRoleStr: string | null | undefined,
   tokenVersion = 0,
-): UserAuthContext {
+): Promise<UserAuthContext> {
   const cleanRaw = (rawRoleStr || '').trim();
   const lower = cleanRaw.toLowerCase();
-  const role: UserRole =
-    lower === 'super_admin' || lower === 'admin'
-      ? 'admin'
-      : lower === 'doctor'
-        ? 'doctor'
-        : lower === 'patient'
-          ? 'patient'
-          : 'admin';
+  let role: AuthRole;
+  if (ADMIN_ROLE_NAMES.has(lower)) {
+    role = 'admin';
+  } else if (lower === 'doctor') {
+    role = 'doctor';
+  } else if (lower === 'patient') {
+    role = 'patient';
+  } else if (cleanRaw && (await isSystemRbacRole(cleanRaw))) {
+    role = 'admin';
+  } else {
+    role = 'staff';
+  }
   return {
     id,
     email,
@@ -214,7 +249,7 @@ export async function findAuthContextById(
       );
       if (fromMasterAdmin) {
         return {
-          ...toUserAuthContext(fromMasterAdmin.id, fromMasterAdmin.email, fromMasterAdmin.role, 0),
+          ...(await toUserAuthContext(fromMasterAdmin.id, fromMasterAdmin.email, fromMasterAdmin.role, 0)),
           isMasterAdmin: true,
         };
       }
@@ -233,7 +268,7 @@ export async function findAuthContextById(
       [id],
     );
     if (fromAccounts) {
-      return toUserAuthContext(fromAccounts.id, fromAccounts.email, fromAccounts.role, 0);
+      return await toUserAuthContext(fromAccounts.id, fromAccounts.email, fromAccounts.role, 0);
     }
   } catch (_err) {
     // ignore
@@ -248,7 +283,7 @@ export async function findAuthContextById(
       [id],
     );
     if (fromAdminUsers) {
-      return toUserAuthContext(fromAdminUsers.id, fromAdminUsers.email, fromAdminUsers.role, 0);
+      return await toUserAuthContext(fromAdminUsers.id, fromAdminUsers.email, fromAdminUsers.role, 0);
     }
   } catch (_err) {
     // ignore
@@ -264,7 +299,7 @@ export async function findAuthContextById(
     );
     if (fromMasterAdmin) {
       return {
-        ...toUserAuthContext(fromMasterAdmin.id, fromMasterAdmin.email, fromMasterAdmin.role, 0),
+        ...(await toUserAuthContext(fromMasterAdmin.id, fromMasterAdmin.email, fromMasterAdmin.role, 0)),
         isMasterAdmin: true,
       };
     }
@@ -281,7 +316,7 @@ export async function findAuthContextById(
       [id],
     );
     if (fromTenantAdmin) {
-      return toUserAuthContext(fromTenantAdmin.id, fromTenantAdmin.email, fromTenantAdmin.role, 0);
+      return await toUserAuthContext(fromTenantAdmin.id, fromTenantAdmin.email, fromTenantAdmin.role, 0);
     }
   } catch (_err) {
     // ignore
@@ -300,7 +335,42 @@ export async function findAuthContextById(
       rbacRole: fromUsers.role,
     };
   }
+
+  // Client-portal accounts are intentionally NOT resolved here: they only ever
+  // authenticate with a client-portal token, via findClientPortalAuthContextById,
+  // which keeps their restricted identity instead of mapping custom roles to admin.
   return null;
+}
+
+/**
+ * Resolves a client-portal account (`client_portals`) for a client-portal token.
+ *
+ * The coarse role is always `client_portal`, never `admin`, whatever role name the
+ * account carries (e.g. "Lab Staff", "Lab Admin"). Access is granted only through
+ * explicit RBAC permissions on `rbacRole`.
+ */
+export async function findClientPortalAuthContextById(
+  id: string,
+): Promise<UserAuthContext | null> {
+  try {
+    const row = await queryOne<{id: string; email: string; role: string | null}>(
+      `SELECT id, username AS "email", role
+       FROM client_portals
+       WHERE id = $1 AND status = 'ACTIVE'`,
+      [id],
+    );
+    if (!row) return null;
+    const rbacRole = (row.role || '').trim();
+    return {
+      id: row.id,
+      email: row.email,
+      role: 'client_portal',
+      ...(rbacRole ? {rbacRole} : {}),
+      tokenVersion: 0,
+    };
+  } catch (_err) {
+    return null;
+  }
 }
 
 export function incrementTokenVersion(_id: string): Promise<boolean> {

@@ -12,6 +12,7 @@ clientPortalsRouter.get('/verify-token/:token', clientPortalsController.verifyPo
 
 // Client portal management
 clientPortalsRouter.get('/', requirePermission('CLIENT_PORTALS', 'read'), clientPortalsController.getAll);
+clientPortalsRouter.get('/available-labs', requirePermission('CLIENT_PORTALS', 'read'), clientPortalsController.getAvailableLabs);
 clientPortalsRouter.post('/', requirePermission('CLIENT_PORTALS', 'create'), clientPortalsController.create);
 clientPortalsRouter.post('/:id/resend-invite', requirePermission('CLIENT_PORTALS', 'update'), clientPortalsController.resendInvite);
 clientPortalsRouter.put('/:id', requirePermission('CLIENT_PORTALS', 'update'), clientPortalsController.update);

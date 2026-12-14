@@ -1,9 +1,9 @@
 import { Router } from 'express';
 
 import { requireAuth } from '@/http/middleware/authenticate.js';
+import { requirePermission } from '@/http/middleware/rbac.middleware.js';
 import { uploadSingle } from '@/http/middleware/uploadSingle.js';
 import { IMAGE_FILE_TYPES } from '@/modules/chat/fileValidation.js';
-import { requirePermission } from '@/http/middleware/rbac.middleware.js';
 
 import { SettingsController } from './settings.controller.js';
 
@@ -29,6 +29,6 @@ const canUpdateSettings = requirePermission('SETTINGS', 'update', ['USERS', 'ROL
 const canDeleteSettings = requirePermission('SETTINGS', 'delete', ['USERS', 'ROLES']);
 
 settingsRouter.put('/profile', canUpdateSettings, SettingsController.updateProfile);
-settingsRouter.post('/logo', canUpdateSettings, upload.single('logo'), SettingsController.uploadLogo);
+settingsRouter.post('/logo', canUpdateSettings, uploadLogo, SettingsController.uploadLogo);
 settingsRouter.delete('/logo', canDeleteSettings, SettingsController.deleteLogo);
 

@@ -12,6 +12,8 @@ import {
   reschedulePatientAppointmentSchema,
 } from './patient_portal.schema.js';
 import { patientPortalService } from './patient_portal.service.js';
+import { updateOwnProfileSchema } from './patientOwnProfile.schema.js';
+import { patientOwnProfileService } from './patientOwnProfile.service.js';
 
 function parseOrValidationError<T>(schema: ZodType<T>, raw: unknown): T {
   const result = schema.safeParse(raw);
@@ -38,6 +40,32 @@ export const patientPortalController = {
     const user = assertPatientUser(req);
     const profile = await patientPortalService.getPatientProfile(user.id);
     res.json({ status: 'success', data: profile });
+  },
+
+  async getOwnProfile(req: Request, res: Response): Promise<void> {
+    const user = assertPatientUser(req);
+    res.json({ status: 'success', data: await patientOwnProfileService.getOwnProfile(user.id) });
+  },
+
+  async updateOwnProfile(req: Request, res: Response): Promise<void> {
+    const user = assertPatientUser(req);
+    const input = parseOrValidationError(updateOwnProfileSchema, req.body);
+    const data = await patientOwnProfileService.updateOwnProfile(user.id, input);
+    res.json({ status: 'success', data });
+  },
+
+  async updateOwnPhoto(req: Request, res: Response): Promise<void> {
+    const user = assertPatientUser(req);
+    if (!req.file) {
+      throw new ValidationError('No image file provided for upload.');
+    }
+    const data = await patientOwnProfileService.updatePhoto(user.id, req.file);
+    res.json({ status: 'success', data });
+  },
+
+  async removeOwnPhoto(req: Request, res: Response): Promise<void> {
+    const user = assertPatientUser(req);
+    res.json({ status: 'success', data: await patientOwnProfileService.removePhoto(user.id) });
   },
 
   async listDoctors(req: Request, res: Response): Promise<void> {

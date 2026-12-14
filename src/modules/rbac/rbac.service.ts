@@ -39,6 +39,24 @@ export const AVAILABLE_MODULES: ModuleDefinition[] = [
     category: 'Facility Management',
     description: 'Manage hospital branch locations, clinics, and contact details',
   },
+  {
+    slug: 'ROOMS',
+    name: 'Room Management',
+    category: 'Facility Management',
+    description: 'Manage hospital rooms, room types, floors and availability',
+  },
+  {
+    slug: 'BEDS',
+    name: 'Bed Management',
+    category: 'Facility Management',
+    description: 'Manage beds in each room and their current status',
+  },
+  {
+    slug: 'BED_BOOKINGS',
+    name: 'Bed Booking',
+    category: 'Facility Management',
+    description: 'Assign beds to patients, discharge patients and cancel bookings',
+  },
 
   // Clinical & Consultations
   {

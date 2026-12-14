@@ -57,6 +57,8 @@ import {
   blockedDateExpr,
   isAllDayBlock,
 } from '@/modules/doctor_availability/blockedDateRules.js';
+import { lockDoctorSchedule } from '@/modules/doctor_availability/scheduleLock.js';
+import { isActiveDoctorStatus } from '@/modules/doctors/doctorStatus.js';
 
 import { formatAppointmentDateTime } from './appointments.formatter.js';
 import type {
@@ -74,6 +76,7 @@ import type {
   DoctorScheduleAppointmentItem,
   DoctorScheduleSummary,
 } from './appointments.types.js';
+import { assertSlotNotPast, isPastSlot } from './slotTime.js';
 
 interface DBDoctorProfileRow {
   userId: string;
@@ -86,7 +89,6 @@ interface DBDoctorProfileRow {
   contactEmail: string | null;
   profileImageUrl: string | null;
   status?: string | null;
-  isActive?: boolean | null;
 }
 
 interface DBAppointmentRow {
@@ -130,8 +132,7 @@ export async function getDoctorById(doctorId: string): Promise<DoctorProfile | n
       phone AS "contactPhone",
       email AS "contactEmail",
       profile_image_url AS "profileImageUrl",
-      status,
-      is_active AS "isActive"
+      status
     FROM doctors
     WHERE id = $1 OR user_account_id = $1
     LIMIT 1
@@ -150,7 +151,6 @@ export async function getDoctorById(doctorId: string): Promise<DoctorProfile | n
     contactEmail: r.contactEmail ?? undefined,
     profileImageUrl: r.profileImageUrl ?? undefined,
     status: r.status ?? undefined,
-    isActive: r.isActive !== null && r.isActive !== undefined ? Boolean(r.isActive) : undefined,
   };
 }
 
@@ -166,11 +166,9 @@ export async function getDefaultDoctor(): Promise<DoctorProfile | null> {
       phone AS "contactPhone",
       email AS "contactEmail",
       NULL::text AS "profileImageUrl",
-      status,
-      is_active AS "isActive"
+      status
     FROM doctors
     WHERE UPPER(COALESCE(status, 'ACTIVE')) = 'ACTIVE' 
-      AND COALESCE(is_active, true) = true
     ORDER BY created_at ASC
     LIMIT 1
   `);
@@ -188,7 +186,6 @@ export async function getDefaultDoctor(): Promise<DoctorProfile | null> {
     contactEmail: r.contactEmail ?? undefined,
     profileImageUrl: r.profileImageUrl ?? undefined,
     status: r.status ?? undefined,
-    isActive: r.isActive !== null && r.isActive !== undefined ? Boolean(r.isActive) : undefined,
   };
 }
 
@@ -454,15 +451,12 @@ export async function getSlotsForDoctor(
   end.setDate(start.getDate() + daysCount);
 
   // Check if doctor is active; if inactive, return empty slots with blockedReason
-  const docStatusRes = await pool.query<{ status: string | null; is_active: boolean | null }>(
-    `SELECT status, is_active FROM doctors WHERE id = $1 OR user_account_id = $1 LIMIT 1`,
+  const docStatusRes = await pool.query<{ status: string | null }>(
+    `SELECT status FROM doctors WHERE id = $1 OR user_account_id = $1 LIMIT 1`,
     [doctorId],
   );
   const docRow = docStatusRes.rows[0];
-  const isDocActive = docRow
-    ? (!docRow.status || String(docRow.status).toUpperCase() === 'ACTIVE') && docRow.is_active !== false
-    : true;
-  if (docRow && !isDocActive) {
+  if (docRow && !isActiveDoctorStatus(docRow.status)) {
     const summaries: DateSlotSummary[] = [];
     for (let d = 0; d < daysCount; d++) {
       const curr = new Date(start);
@@ -618,6 +612,7 @@ export async function getSlotsForDoctor(
   const regularRowsList = allRegularRes.rows;
 
   const summaries: DateSlotSummary[] = [];
+  const nowMs = Date.now();
 
   for (let d = 0; d < daysCount; d++) {
     const curr = new Date(start);
@@ -777,8 +772,9 @@ export async function getSlotsForDoctor(
     // Sort slots chronologically
     slots.sort((a, b) => a.slotTime.localeCompare(b.slotTime));
 
-    // Assign location details from pre-fetched in-memory map
+    // Flag past slots and assign location details from pre-fetched in-memory map
     for (const slot of slots) {
+      slot.isPast = isPastSlot(slot, nowMs);
       if (slot.location_id && doctorLocationsMap.has(slot.location_id)) {
         const loc = doctorLocationsMap.get(slot.location_id)!;
         slot.location = loc;
@@ -800,9 +796,9 @@ export async function getSlotsForDoctor(
     }
 
     const finalSlots = isFullDayBlocked ? [] : slots;
-    const availableCount = finalSlots.filter(s => !s.isBooked).length;
+    const availableCount = finalSlots.filter(s => !s.isBooked && !s.isPast).length;
     const isDoctorAvailable = availableCount > 0 && !isFullDayBlocked;
-    const finalBlockedReason = (isFullDayBlocked || (dayBlocks.length > 0 && availableCount === 0))
+    const finalBlockedReason = (isFullDayBlocked || (dayBlocks.length > 0 && finalSlots.every(s => s.isBooked)))
       ? (blockedReason || 'Doctor unavailable (Date Blocked)')
       : undefined;
 
@@ -933,8 +929,8 @@ export async function createAppointmentTx(params: {
     }
 
     // Verify doctor is active
-    const docCheck = await client.query<{ status: string | null; is_active: boolean | null }>(
-      `SELECT status, is_active FROM doctors WHERE id = $1 OR user_account_id = $1 LIMIT 1`,
+    const docCheck = await client.query<{ status: string | null }>(
+      `SELECT status FROM doctors WHERE id = $1 OR user_account_id = $1 LIMIT 1`,
       [params.doctorId],
     );
     if (docCheck.rows.length === 0) {
@@ -942,7 +938,7 @@ export async function createAppointmentTx(params: {
       throw new NotFoundError('Doctor');
     }
     const docRow = docCheck.rows[0]!;
-    const isDocActive = (!docRow.status || String(docRow.status).toUpperCase() === 'ACTIVE') && docRow.is_active !== false;
+    const isDocActive = isActiveDoctorStatus(docRow.status);
     if (!isDocActive) {
       await client.query('ROLLBACK');
       throw new BadRequestError('Cannot schedule appointment: This doctor is inactive and cannot be assigned to new appointments.');
@@ -1258,7 +1254,10 @@ export async function getDoctorDailySchedules(params?: {
   const targetDate = params?.date || formatDateKey(new Date());
 
   // 1. Fetch registered doctors
-  const docConditions: string[] = ["d.status = 'ACTIVE'"];
+  // Only active doctors appear in Today's Schedule. "Active" is the doctor's
+  // status, the same field the Doctors list shows; the legacy is_active flag is
+  // not used because it can be stale (status ACTIVE with is_active false).
+  const docConditions: string[] = ["UPPER(d.status) = 'ACTIVE'"];
   const docValues: any[] = [];
 
   if (params?.doctorId) {
@@ -1506,15 +1505,16 @@ export async function rescheduleAppointmentTx(params: {
       await client.query('ROLLBACK');
       return null;
     }
+    assertSlotNotPast(newSlot);
 
     const targetDoctorId = newSlot.doctorId || currentAppt.doctor_id;
-    const docCheck = await client.query<{ status: string | null; is_active: boolean | null }>(
-      `SELECT status, is_active FROM doctors WHERE id = $1 OR user_account_id = $1 LIMIT 1`,
+    const docCheck = await client.query<{ status: string | null }>(
+      `SELECT status FROM doctors WHERE id = $1 OR user_account_id = $1 LIMIT 1`,
       [targetDoctorId],
     );
     if (docCheck.rows.length > 0) {
       const docRow = docCheck.rows[0]!;
-      const isDocActive = (!docRow.status || String(docRow.status).toUpperCase() === 'ACTIVE') && docRow.is_active !== false;
+      const isDocActive = isActiveDoctorStatus(docRow.status);
       if (!isDocActive) {
         await client.query('ROLLBACK');
         throw new BadRequestError('Cannot reschedule appointment: This doctor is inactive and cannot be assigned to appointments.');
@@ -1646,6 +1646,7 @@ export async function updateAppointmentTx(params: {
     if (params.slotId && params.slotId !== currentAppt.slot_id) {
       const newSlot = await getSlotById(params.slotId, targetDoctorId);
       if (newSlot) {
+        assertSlotNotPast(newSlot);
         const newStart = new Date(`${newSlot.slotTime}+05:30`);
         const newEnd = new Date(newStart.getTime() + 25 * 60 * 1000);
         targetStart = newStart.toISOString();
@@ -2006,6 +2007,8 @@ export async function upsertAvailabilityRules(
   const client = await pool.connect();
   try {
     await client.query('BEGIN');
+    // Without this, two saves at once each delete the old rows and both insert.
+    await lockDoctorSchedule(client, doctorId);
 
     let targetLocationId = locationId;
     if (!targetLocationId) {
@@ -2228,6 +2231,7 @@ export async function createRescheduleRequestTx(params: {
       await client.query('ROLLBACK');
       return null;
     }
+    assertSlotNotPast(newSlot);
 
     const proposedStart = new Date(`${newSlot.slotTime}+05:30`);
     const proposedEnd = new Date(proposedStart.getTime() + 25 * 60 * 1000);
@@ -2609,6 +2613,7 @@ export async function chooseAlternativeRescheduleSlotTx(params: {
       await client.query('ROLLBACK');
       return null;
     }
+    assertSlotNotPast(newSlot);
 
     const newStart = new Date(`${newSlot.slotTime}+05:30`);
     const newEnd = new Date(newStart.getTime() + 25 * 60 * 1000);

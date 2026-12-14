@@ -1,6 +1,7 @@
 import { pool } from '@/db/pool.js';
 import { BadRequestError, ConflictError } from '@/http/errors.js';
 import { signPhotoUrl } from '@/modules/s3/signStoredUrl.js';
+import { isActiveDoctorStatus } from './doctorStatus.js';
 
 export async function signProfileUrl(url?: string | null): Promise<string | null> {
   return signPhotoUrl(url);
@@ -27,7 +28,6 @@ export interface CreateDoctorInput {
   profile_image_url?: string | null;
   podcast_url?: string | null;
   gender?: string | null;
-  is_active?: boolean | null;
 }
 
 export interface UpdateDoctorInput extends CreateDoctorInput {
@@ -178,7 +178,7 @@ export function formatDoctorInfo(row: any, hospitals: DoctorHospitalInfo[] = [])
     branch_id: row.branch_id,
     user_account_id: row.user_account_id,
     status: row.status,
-    is_active: row.is_active,
+    is_active: isActiveDoctorStatus(row.status),
     hospital_name: row.hospital_name,
     branch_name: row.branch_name,
     locations_count: Number(row.locations_count || 0),
@@ -294,7 +294,6 @@ export class DoctorsService {
           d.hospital_id,
           d.branch_id,
           d.medical_registration_number,
-          d.is_active,
           h.name as hospital_name,
           b.name as branch_name,
           d.qualification as qualifications,
@@ -339,9 +338,9 @@ export class DoctorsService {
       if (filters?.status && filters.status.trim().length > 0 && filters.status.toLowerCase() !== 'all') {
         const statusVal = filters.status.trim().toUpperCase();
         if (statusVal === 'ACTIVE') {
-          query += ` AND UPPER(COALESCE(d.status, 'ACTIVE')) = 'ACTIVE' AND COALESCE(d.is_active, true) = true`;
+          query += ` AND UPPER(COALESCE(d.status, 'ACTIVE')) = 'ACTIVE'`;
         } else if (statusVal === 'INACTIVE') {
-          query += ` AND (UPPER(COALESCE(d.status, 'ACTIVE')) = 'INACTIVE' OR d.is_active = false)`;
+          query += ` AND UPPER(d.status) = 'INACTIVE'`;
         } else {
           params.push(statusVal);
           query += ` AND UPPER(d.status) = $${params.length}`;
@@ -397,7 +396,6 @@ export class DoctorsService {
           d.hospital_id,
           d.branch_id,
           d.medical_registration_number,
-          d.is_active,
           h.name as hospital_name,
           b.name as branch_name,
           d.qualification as qualifications,
@@ -681,7 +679,7 @@ export class DoctorsService {
           data.state || null,
           data.pincode || null,
           data.years_of_experience || null,
-          data.is_active !== undefined ? data.is_active : true,
+          isActiveDoctorStatus(data.status),
           data.profile_image_url || null,
           data.podcast_url || null,
           data.gender || null,
@@ -724,8 +722,8 @@ export class DoctorsService {
         data.clinic_address !== undefined
           ? data.clinic_address
           : [data.address_line_1, data.address_line_2, data.city, data.state, data.pincode]
-              .filter(Boolean)
-              .join(', ') || null;
+            .filter(Boolean)
+            .join(', ') || null;
 
       const cleanEmail = data.email?.trim().toLowerCase() || null;
       if (cleanEmail) {
@@ -763,7 +761,7 @@ export class DoctorsService {
           data.state || null,
           data.pincode || null,
           data.years_of_experience || null,
-          data.is_active !== undefined ? data.is_active : true,
+          isActiveDoctorStatus(data.status),
           data.profile_image_url || null,
           data.podcast_url || null,
           data.gender || null,

@@ -8,6 +8,7 @@ const {
   mockPoolConnect,
   mockTenantClientConnect,
   mockTenantClientEnd,
+  mockTenantClientQuery,
   mockMigrate,
 } = vi.hoisted(() => ({
   mockFindAuthContextById: vi.fn(),
@@ -15,6 +16,7 @@ const {
   mockPoolConnect: vi.fn(),
   mockTenantClientConnect: vi.fn(),
   mockTenantClientEnd: vi.fn(),
+  mockTenantClientQuery: vi.fn(),
   mockMigrate: vi.fn(),
 }));
 
@@ -35,6 +37,7 @@ vi.mock('pg', async (importOriginal) => {
     return {
       connect: mockTenantClientConnect,
       end: mockTenantClientEnd,
+      query: mockTenantClientQuery,
     };
   });
   return {
@@ -157,6 +160,7 @@ describe('Master routes authentication, master-admin role, and DB name safety', 
     mockPoolQuery.mockResolvedValue({ rows: [] });
     mockTenantClientConnect.mockResolvedValue(undefined);
     mockTenantClientEnd.mockResolvedValue(undefined);
+    mockTenantClientQuery.mockResolvedValue({ rows: [] });
     mockMigrate.mockResolvedValue([]);
 
     masterToken = signAccessToken({
@@ -329,6 +333,35 @@ describe('Master routes authentication, master-admin role, and DB name safety', 
     }
   });
 
+  it('denies tenant accounts whose custom RBAC role is named like the platform role', async () => {
+    const IMPOSTOR_ID = 'ffffffff-ffff-4fff-8fff-ffffffffffff';
+    const impostorToken = signAccessToken({
+      sub: IMPOSTOR_ID,
+      email: 'staff@example.com',
+      role: 'admin',
+      tokenVersion: 0,
+    });
+
+    for (const rbacRole of ['master-admin', 'Master-Admin', ' MASTER-ADMIN ']) {
+      mockFindAuthContextById.mockImplementation(async (id: string) =>
+        id === IMPOSTOR_ID
+          ? { id: IMPOSTOR_ID, email: 'staff@example.com', role: 'staff', rbacRole, tokenVersion: 0 }
+          : null,
+      );
+
+      const listRes = await dispatchMasterRouter('GET', '/tenants', {
+        headers: { authorization: `Bearer ${impostorToken}` },
+      });
+      const createAdminRes = await dispatchMasterRouter('POST', '/admin-users', {
+        headers: { authorization: `Bearer ${impostorToken}` },
+        body: { name: 'Evil', email: 'evil@example.com', password: 'password123', role: 'Super Admin' },
+      });
+
+      expect(listRes.status, rbacRole).toBe(403);
+      expect(createAdminRes.status, rbacRole).toBe(403);
+    }
+  });
+
   it('allows authenticated master-admin users to access protected master routes', async () => {
     mockClientQuery.mockResolvedValueOnce({
       rows: [{ id: TENANT_ID, tenant_name: 'Clinic A', database_name: 'clinic_a' }],
@@ -386,7 +419,7 @@ describe('Master routes authentication, master-admin role, and DB name safety', 
       },
     });
     expect(okCreate.status).toBe(201);
-    const createDbCall = mockClientQuery.mock.calls.find(([sql]) =>
+    const createDbCall = mockTenantClientQuery.mock.calls.find(([sql]) =>
       String(sql).includes('CREATE DATABASE'),
     );
     expect(createDbCall?.[0]).toBe('CREATE DATABASE "clinic_alpha_01"');
@@ -410,9 +443,100 @@ describe('Master routes authentication, master-admin role, and DB name safety', 
     mockClientQuery.mockResolvedValue({ rows: [] });
     const okDel = await masterService.deleteTenant(TENANT_ID);
     expect(okDel).toEqual({ success: true });
-    const dropDbCall = mockClientQuery.mock.calls.find(([sql]) =>
+    const dropDbCall = mockTenantClientQuery.mock.calls.find(([sql]) =>
       String(sql).includes('DROP DATABASE'),
     );
     expect(dropDbCall?.[0]).toBe('DROP DATABASE IF EXISTS "clinic_alpha_01"');
+  });
+
+  describe('tenant provisioning runs on the owner connection, with cleanup', () => {
+    const runtimeSql = () => mockClientQuery.mock.calls.map(([sql]) => String(sql));
+    const ownerSql = () => mockTenantClientQuery.mock.calls.map(([sql]) => String(sql));
+
+    beforeEach(() => {
+      mockClientQuery.mockImplementation(async (sql: string) =>
+        sql.includes('INSERT INTO tenants') ? { rows: [{ id: 42 }] } : { rows: [] },
+      );
+    });
+
+    it('creates the database as the owner, never through the runtime pool, and registers the tenant last', async () => {
+      const order: string[] = [];
+      mockTenantClientQuery.mockImplementation(async (sql: string) => {
+        if (sql.startsWith('CREATE DATABASE')) order.push('create-db');
+        return { rows: [] };
+      });
+      mockMigrate.mockImplementation(async () => {
+        order.push('migrate');
+        return [];
+      });
+      mockClientQuery.mockImplementation(async (sql: string) => {
+        if (sql.includes('INSERT INTO tenants')) {
+          order.push('insert-tenant');
+          return { rows: [{ id: 42 }] };
+        }
+        return { rows: [] };
+      });
+
+      const result = await masterService.createTenant('Clinic Beta', 'clinic_beta', 'ACTIVE');
+
+      expect(result).toMatchObject({ tenantId: 42, databaseName: 'clinic_beta' });
+      expect(order).toEqual(['create-db', 'migrate', 'insert-tenant']);
+      expect(ownerSql()).toContain('CREATE DATABASE "clinic_beta"');
+      expect(runtimeSql().some((sql) => /CREATE DATABASE|DROP DATABASE/.test(sql))).toBe(false);
+    });
+
+    it('leaves no tenant row when CREATE DATABASE is refused', async () => {
+      mockTenantClientQuery.mockImplementation(async (sql: string) => {
+        if (sql.startsWith('CREATE DATABASE')) {
+          throw Object.assign(new Error('permission denied to create database'), { code: '42501' });
+        }
+        return { rows: [] };
+      });
+
+      await expect(masterService.createTenant('Clinic Gamma', 'clinic_gamma', 'ACTIVE')).rejects.toThrow(
+        /permission denied to create database/,
+      );
+      expect(runtimeSql().some((sql) => sql.includes('INSERT INTO tenants'))).toBe(false);
+      expect(mockMigrate).not.toHaveBeenCalled();
+    });
+
+    it('drops the new database and registers nothing when migrations fail', async () => {
+      mockMigrate.mockRejectedValueOnce(new Error('migration 003 failed'));
+
+      await expect(masterService.createTenant('Clinic Delta', 'clinic_delta', 'ACTIVE')).rejects.toThrow(
+        /Tenant database schema setup failed: migration 003 failed/,
+      );
+      expect(ownerSql()).toContain('DROP DATABASE IF EXISTS "clinic_delta"');
+      expect(runtimeSql().some((sql) => sql.includes('INSERT INTO tenants'))).toBe(false);
+    });
+
+    it('drops the new database when the tenant row cannot be written', async () => {
+      mockClientQuery.mockImplementation(async (sql: string) => {
+        if (sql.includes('INSERT INTO tenants')) {
+          throw Object.assign(new Error('duplicate key'), {
+            code: '23505',
+            constraint: 'tenants_database_name_key',
+          });
+        }
+        return { rows: [] };
+      });
+
+      await expect(masterService.createTenant('Clinic Eps', 'clinic_eps', 'ACTIVE')).rejects.toThrow(
+        /already exists/,
+      );
+      expect(ownerSql()).toContain('DROP DATABASE IF EXISTS "clinic_eps"');
+    });
+
+    it('reports an existing PostgreSQL database as a conflict without creating anything', async () => {
+      mockTenantClientQuery.mockImplementation(async (sql: string) =>
+        sql.includes('FROM pg_database') ? { rows: [{ '?column?': 1 }] } : { rows: [] },
+      );
+
+      await expect(masterService.createTenant('Clinic Zeta', 'clinic_zeta', 'ACTIVE')).rejects.toThrow(
+        /already exists on the server/,
+      );
+      expect(ownerSql().some((sql) => sql.startsWith('CREATE DATABASE'))).toBe(false);
+      expect(ownerSql().some((sql) => sql.startsWith('DROP DATABASE'))).toBe(false);
+    });
   });
 });

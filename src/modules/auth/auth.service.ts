@@ -3,9 +3,8 @@ import crypto from 'node:crypto';
 
 import argon2 from 'argon2';
 
-import { env } from '@/config/env.js';
 import { query, queryOne } from '@/db/query.js';
-import { NotFoundError, ServiceUnavailableError, UnauthorizedError } from '@/http/errors.js';
+import { NotFoundError, ServiceUnavailableError, UnauthorizedError, ValidationError } from '@/http/errors.js';
 import { logger } from '@/lib/logger.js';
 import { doctorsService } from '@/modules/doctors/doctors.service.js';
 import { scheduleOnboardingEmail } from '@/modules/onboarding/onboardingEmail.service.js';
@@ -20,7 +19,7 @@ import type {
   SendOtpInput,
   VerifyOtpInput,
 } from './auth.schema.js';
-import * as otpRepository from './otp.repository.js';
+import { deliverOtp, toE164 } from './otpDelivery.js';
 import { signAccessToken } from './tokens.js';
 import { resolveHomeTenantId } from '@/modules/tenant/currentTenant.js';
 
@@ -131,35 +130,70 @@ export function genNumericOTP(length = 6): string {
   return crypto.randomInt(min, max).toString();
 }
 
-export async function sendOtp(input: SendOtpInput): Promise<SendOtpResult> {
-  const phone = input.phone.trim();
-  const otpCode = genNumericOTP(6);
+/** How long an issued code stays valid. */
+const OTP_TTL_MINUTES = 10;
 
-  if (!env.IS_PRODUCTION) {
-    logger.debug({ phone }, 'OTP generated for non-production login');
+/**
+ * Removes a stored code whose SMS could not be sent, so no unusable code
+ * lingers. Best effort: a leftover row is harmless (nobody knows its code)
+ * and expires on its own.
+ */
+async function retireUndeliveredOtp(otpId: string | undefined): Promise<void> {
+  if (!otpId) return;
+  try {
+    await query('DELETE FROM otp_verifications WHERE id = $1', [otpId]);
+  } catch (err) {
+    logger.warn({ err }, 'Could not remove an undelivered OTP');
+  }
+}
+
+/**
+ * Stores the hash of a fresh code and sends the code by SMS. Succeeds only when
+ * both happened; otherwise throws, and nothing reports "sent". The code is
+ * never logged or returned.
+ */
+async function issueOtp(phone: string): Promise<void> {
+  if (!toE164(phone)) {
+    throw new ValidationError('Enter a valid mobile number.');
   }
 
+  const otpCode = genNumericOTP(6);
+  let otpId: string | undefined;
   try {
     const otpHash = await argon2.hash(otpCode, {
       timeCost: 2,
       memoryCost: 15360,
     });
-    await query(
+    const row = await queryOne<{ id: string }>(
       `INSERT INTO otp_verifications (phone, otp_hash, purpose, expires_at)
-       VALUES ($1, $2, 'login', NOW() + INTERVAL '10 minutes')`,
-      [phone, otpHash],
+       VALUES ($1, $2, 'login', NOW() + make_interval(mins => $3))
+       RETURNING id`,
+      [phone, otpHash, OTP_TTL_MINUTES],
     );
+    otpId = row?.id;
   } catch (err) {
     // Never report "sent" for a code that cannot be verified.
     logger.error({ err }, 'Could not store OTP');
     throw new ServiceUnavailableError('Could not send the verification code. Please try again.');
   }
 
+  try {
+    await deliverOtp(phone, otpCode, OTP_TTL_MINUTES);
+  } catch (err) {
+    await retireUndeliveredOtp(otpId);
+    throw err;
+  }
+}
+
+export async function sendOtp(input: SendOtpInput): Promise<SendOtpResult> {
+  const phone = input.phone.trim();
+  await issueOtp(phone);
+
   return {
     success: true,
     message: 'OTP sent successfully',
     phone,
-    expiresInSeconds: 300,
+    expiresInSeconds: OTP_TTL_MINUTES * 60,
   };
 }
 
@@ -638,7 +672,7 @@ export async function getActiveSessions(
     const rows = await query<UserSessionRecord>(
       `SELECT id, user_id AS "userId", device_id AS "deviceId", issued_at AS "issuedAt", expires_at AS "expiresAt", revoked_at AS "revokedAt"
        FROM user_sessions
-       WHERE user_id =  AND revoked_at IS NULL AND expires_at > NOW()
+       WHERE user_id = $1 AND revoked_at IS NULL AND expires_at > NOW()
        ORDER BY issued_at DESC`,
       [userId],
     );
@@ -657,7 +691,7 @@ export async function revokeSession(
     await query(
       `UPDATE user_sessions
        SET revoked_at = NOW()
-       WHERE id =  AND user_id =  AND revoked_at IS NULL`,
+       WHERE id = $1 AND user_id = $2 AND revoked_at IS NULL`,
       [sessionId, userId],
     );
     return true;
@@ -668,7 +702,9 @@ export async function revokeSession(
 }
 
 /**
- * Generates a 6-digit OTP, hashes it, stores it, and mocks sending it.
+ * Issues a login code for the doctor or patient app: stored as a hash and sent
+ * by SMS. Throws when either step fails, so the caller never reports "sent"
+ * for a code that did not go out.
  */
 export async function requestOtp(input: RequestOtpInput): Promise<void> {
   const { phone, app } = input;
@@ -680,23 +716,5 @@ export async function requestOtp(input: RequestOtpInput): Promise<void> {
     }
   }
 
-  // Generate cryptographically secure 6-digit OTP (100000 - 999999)
-  const otp = crypto.randomInt(100000, 1000000).toString();
-
-  // Hash the OTP with a fast argon2 profile since OTPs have low entropy
-  // and are extremely short lived.
-  const otpHash = await argon2.hash(otp, {
-    timeCost: 2,
-    memoryCost: 15360,
-  });
-
-  // OTP expires in 5 minutes
-  const expiresAt = new Date(Date.now() + 5 * 60 * 1000);
-
-  await otpRepository.createOtp(phone, otpHash, expiresAt, 'login');
-
-  // MOCK SEND: Connect to Twilio/SNS here in production; never log raw OTP in production.
-  if (!env.IS_PRODUCTION) {
-    logger.info({ phone }, 'SIMULATED SMS SENT for %s', phone);
-  }
+  await issueOtp(phone.trim());
 }

@@ -2061,7 +2061,9 @@ export async function downloadPrescriptionPdf(req: Request, res: Response): Prom
     try {
       const page = await browser.newPage();
       await configureSafePdfPage(page);
-      await page.setContent(html, { waitUntil: 'load' });
+      // The page blocks every network request, so logos and signatures are
+      // embedded first (own storage / allowed buckets only) or they print blank.
+      await page.setContent(await PrescriptionTemplatesService.inlineImagesForPdf(html), { waitUntil: 'load' });
       const pdf = await page.pdf({ format: 'A4', printBackground: true });
       res.setHeader('Content-Type', 'application/pdf');
       const pIdStr = typeof prescriptionId === 'string' ? prescriptionId : String(prescriptionId ?? '');
@@ -2561,7 +2563,9 @@ export async function downloadPatientHistoryPdf(req: Request, res: Response): Pr
     try {
       const page = await browser.newPage();
       await configureSafePdfPage(page);
-      await page.setContent(html, { waitUntil: 'load' });
+      // The page blocks every network request, so logos and signatures are
+      // embedded first (own storage / allowed buckets only) or they print blank.
+      await page.setContent(await PrescriptionTemplatesService.inlineImagesForPdf(html), { waitUntil: 'load' });
       const pdf = await page.pdf({ format: 'A4', printBackground: true, margin: { top: '20px', bottom: '20px' } });
       res.setHeader('Content-Type', 'application/pdf');
       const safePatName = (pat.name || pat.user_username || 'patient').replace(/[^a-z0-9]/gi, '_').toLowerCase();

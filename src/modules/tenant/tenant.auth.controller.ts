@@ -117,7 +117,9 @@ export const TenantAuthController = {
         email: user.username || 'admin@drnarendran.com',
         role,
         tokenVersion: 0,
-        tenantId: await resolveHomeTenantId(),
+        // A central tenant-admin account carries its own tenant; accounts that
+        // live in this database belong to its home tenant.
+        tenantId: user.tenantId ?? (await resolveHomeTenantId()),
       }, { expiresIn: env.WEB_SESSION_EXPIRES_IN });
 
       let settings: any = null;

@@ -1,7 +1,11 @@
 import fs from 'node:fs';
+
 import puppeteer from 'puppeteer';
 
-import { configureSafePdfPage } from '@/modules/prescription_templates/prescription_templates.service.js';
+import {
+  configureSafePdfPage,
+  PrescriptionTemplatesService,
+} from '@/modules/prescription_templates/prescription_templates.service.js';
 
 function resolvePuppeteerExecutablePath(): string | undefined {
   const envPath = process.env['PUPPETEER_EXECUTABLE_PATH'];
@@ -89,7 +93,11 @@ export async function htmlToPdfBuffer(html: string): Promise<Buffer> {
   try {
     const page = await browser.newPage();
     await configureSafePdfPage(page);
-    await page.setContent(html, { waitUntil: 'load', timeout: 30000 });
+    // The page blocks every network request: embed images first or they print blank.
+    await page.setContent(await PrescriptionTemplatesService.inlineImagesForPdf(html), {
+      waitUntil: 'load',
+      timeout: 30000,
+    });
     const pdf = await page.pdf({
       format: 'A4',
       printBackground: true,

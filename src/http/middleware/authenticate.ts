@@ -178,6 +178,11 @@ export function requireRole(...roles: readonly UserRole[]): RequestHandler {
 /**
  * Requires an active platform master-admin account (`master_admin_users`).
  * Regular tenant admins, doctors, and patients are rejected with 403.
+ *
+ * Only `isMasterAdmin` counts: requireAuth sets it solely after finding the
+ * account ACTIVE in master_admin_users on this request. Role names do not:
+ * tenant admins name their own RBAC roles, so a custom role called
+ * "master-admin" must grant nothing at platform level.
  */
 export const requireMasterAdmin: RequestHandler = (req, _res, next) => {
   if (!req.user) {
@@ -185,11 +190,7 @@ export const requireMasterAdmin: RequestHandler = (req, _res, next) => {
     return;
   }
 
-  const normalizedRbacRole = (req.user.rbacRole || '').trim().toLowerCase();
-  const isMasterAdmin =
-    req.user.isMasterAdmin === true || normalizedRbacRole === 'master-admin';
-
-  if (!isMasterAdmin) {
+  if (req.user.isMasterAdmin !== true) {
     next(new ForbiddenError('Master admin privileges required.'));
     return;
   }

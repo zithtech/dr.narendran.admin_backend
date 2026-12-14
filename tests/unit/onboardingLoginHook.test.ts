@@ -95,6 +95,7 @@ describe('POST /tenant/auth/admin-login hook', () => {
       id: 'admin-1',
       username: 'newadmin@example.com',
       role: 'ADMIN',
+      tenantId: null,
     });
     const res = fakeRes();
 

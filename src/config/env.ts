@@ -39,6 +39,11 @@ const envSchema = z.object({
      DATABASE_URL stays the owner/superuser login used by migrations
      (node-pg-migrate reads DATABASE_URL). Falls back to DATABASE_URL if unset. */
   APP_DATABASE_URL: z.string().min(1).optional(),
+  /* Login used only to create, migrate and drop tenant databases (needs
+     CREATEDB and ownership of what it creates). The runtime role above
+     deliberately lacks CREATEDB, so provisioning must not use it. Falls back
+     to DATABASE_URL, the owner login. */
+  PROVISIONING_DATABASE_URL: z.string().min(1).optional(),
   /* When true, refuse to start if the runtime role bypasses RLS. */
   DB_REQUIRE_RLS: booleanFromEnv.default(false),
 
@@ -141,6 +146,26 @@ const envSchema = z.object({
   INTERNAL_SERVICE_SECRET: z.string().default('dr-narendran-internal-key-secret'),
   PATIENT_BACKEND_TIMEOUT_MS: z.coerce.number().int().positive().default(10000),
 
+  /* SMS delivery of one-time codes (src/modules/auth/otpDelivery.ts).
+     SMS_PROVIDER: "twilio" or "msg91" send real messages; "log" writes the code
+     to the server log and is refused in production; empty means no provider, so
+     every OTP request fails instead of reporting a code that was never sent.
+     SMS_DEFAULT_COUNTRY_CODE prefixes numbers stored without one. */
+  SMS_PROVIDER: z.enum(['', 'twilio', 'msg91', 'log']).default(''),
+  SMS_DEFAULT_COUNTRY_CODE: z
+    .string()
+    .regex(/^\d{1,4}$/, 'SMS_DEFAULT_COUNTRY_CODE must be digits, e.g. 91')
+    .default('91'),
+  SMS_TIMEOUT_MS: z.coerce.number().int().positive().default(10000),
+  /* Twilio: a sender number or a Messaging Service SID is required. */
+  TWILIO_ACCOUNT_SID: z.string().default(''),
+  TWILIO_AUTH_TOKEN: z.string().default(''),
+  TWILIO_FROM_NUMBER: z.string().default(''),
+  TWILIO_MESSAGING_SERVICE_SID: z.string().default(''),
+  /* MSG91 OTP API: an approved DLT template carrying the ##OTP## variable. */
+  MSG91_AUTH_KEY: z.string().default(''),
+  MSG91_OTP_TEMPLATE_ID: z.string().default(''),
+
   /* Firebase Admin Configuration */
   FIREBASE_PROJECT_ID: z.string().default(''),
   FIREBASE_CLIENT_EMAIL: z.string().default(''),
@@ -165,6 +190,31 @@ if (!parsed.success) {
 }
 
 const raw = parsed.data;
+
+/* SMS provider settings are checked at startup, not at the first login attempt. */
+function smsConfigProblems(): string[] {
+  const problems: string[] = [];
+  if (raw.SMS_PROVIDER === 'log' && raw.NODE_ENV === 'production') {
+    problems.push('SMS_PROVIDER=log writes codes to the log and is not allowed in production.');
+  }
+  if (raw.SMS_PROVIDER === 'twilio') {
+    if (!raw.TWILIO_ACCOUNT_SID || !raw.TWILIO_AUTH_TOKEN) {
+      problems.push('SMS_PROVIDER=twilio needs TWILIO_ACCOUNT_SID and TWILIO_AUTH_TOKEN.');
+    }
+    if (!raw.TWILIO_FROM_NUMBER && !raw.TWILIO_MESSAGING_SERVICE_SID) {
+      problems.push('SMS_PROVIDER=twilio needs TWILIO_FROM_NUMBER or TWILIO_MESSAGING_SERVICE_SID.');
+    }
+  }
+  if (raw.SMS_PROVIDER === 'msg91' && (!raw.MSG91_AUTH_KEY || !raw.MSG91_OTP_TEMPLATE_ID)) {
+    problems.push('SMS_PROVIDER=msg91 needs MSG91_AUTH_KEY and MSG91_OTP_TEMPLATE_ID.');
+  }
+  return problems;
+}
+
+const smsProblems = smsConfigProblems();
+if (smsProblems.length > 0) {
+  throw new Error(`Invalid environment configuration:\n  - ${smsProblems.join('\n  - ')}`);
+}
 
 /**
  * The connection string actually used by the pool.
@@ -199,6 +249,11 @@ export const env = Object.freeze({
   ...raw,
   APP_URL: raw.APP_URL.replace(/\/+$/, ''),
   DATABASE_URL_ACTIVE: resolveDatabaseUrl(),
+  /* Owner login for tenant database provisioning (see PROVISIONING_DATABASE_URL). */
+  PROVISIONING_DATABASE_URL_ACTIVE:
+    raw.NODE_ENV === 'test'
+      ? resolveDatabaseUrl()
+      : raw.PROVISIONING_DATABASE_URL || raw.DATABASE_URL,
   IS_PRODUCTION: raw.NODE_ENV === 'production',
   IS_TEST: raw.NODE_ENV === 'test',
   IS_DEVELOPMENT: raw.NODE_ENV === 'development',

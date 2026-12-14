@@ -151,8 +151,8 @@ describe('Image proxy path traversal, auth, SSRF, and authorization', () => {
     mockCanAccessPrescription.mockResolvedValue(false);
   });
 
-  describe('s3Service.getLocalFilePath containment', () => {
-    it('rejects traversal paths and absolute escapes outside uploads/', () => {
+  describe('Proxy traversal & S3-only storage checks', () => {
+    it('rejects traversal paths and absolute escapes via /proxy/image without touching disk', async () => {
       const dangerousKeys = [
         '../../.env',
         '..\\..\\package.json',
@@ -165,15 +165,17 @@ describe('Image proxy path traversal, auth, SSRF, and authorization', () => {
         '..',
       ];
 
-      for (const k of dangerousKeys) {
-        expect(() => s3Service.getLocalFilePath(k)).toThrow();
-        expect(s3Service.hasLocalFile(k)).toBe(false);
-      }
-    });
+      expect((s3Service as unknown as Record<string, unknown>)['getLocalFilePath']).toBeUndefined();
+      expect((s3Service as unknown as Record<string, unknown>)['hasLocalFile']).toBeUndefined();
 
-    it('accepts safe relative keys inside uploads/', () => {
-      const resolved = s3Service.getLocalFilePath('branding/logos/logo.png');
-      expect(resolved.replace(/\\/g, '/')).toContain('/uploads/branding/logos/logo.png');
+      for (const k of dangerousKeys) {
+        const res = await dispatchRouter(
+          proxyRouter,
+          `/image?key=${encodeURIComponent(k)}`,
+          { authorization: 'Bearer valid' },
+        );
+        expect(res.status).toBe(400);
+      }
     });
   });
 
@@ -269,7 +271,6 @@ describe('Image proxy path traversal, auth, SSRF, and authorization', () => {
         stream: Readable.from([Buffer.from('PNG')]),
         contentType: 'image/png',
       });
-      const localSpy = vi.spyOn(s3Service, 'hasLocalFile').mockReturnValue(true);
 
       // Patient owns pat-1
       mockPoolQuery.mockResolvedValueOnce({ rows: [{ '?column?': 1 }] });
@@ -288,7 +289,6 @@ describe('Image proxy path traversal, auth, SSRF, and authorization', () => {
       expect(brandingRes.status).toBe(200);
 
       streamSpy.mockRestore();
-      localSpy.mockRestore();
     });
   });
 });

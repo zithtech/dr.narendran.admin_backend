@@ -12,6 +12,8 @@
 
 export const USER_ROLES = ['doctor', 'patient', 'admin'] as const;
 
+export const MASTER_ADMIN_ROLE = 'master-admin' as const;
+
 export type UserRole = (typeof USER_ROLES)[number];
 
 /**
@@ -54,6 +56,7 @@ export interface UserAuthContext {
   email: string;
   role: AuthRole;
   rbacRole?: string | undefined;
+  isMasterAdmin?: boolean | undefined;
   tokenVersion: number;
 }
 

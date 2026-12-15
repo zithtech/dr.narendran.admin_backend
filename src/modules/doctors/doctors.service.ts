@@ -1,24 +1,10 @@
 import { pool } from '@/db/pool.js';
-import { ConflictError } from '@/http/errors.js';
-import { s3Service } from '@/modules/s3/s3.service.js';
+import { BadRequestError, ConflictError } from '@/http/errors.js';
+import { signPhotoUrl } from '@/modules/s3/signStoredUrl.js';
+import { isActiveDoctorStatus } from './doctorStatus.js';
 
 export async function signProfileUrl(url?: string | null): Promise<string | null> {
-  if (!url || typeof url !== 'string' || !url.trim()) return null;
-  const trimmed = url.trim();
-  if (trimmed.includes('amazonaws.com') && !trimmed.includes('X-Amz-Signature')) {
-    try {
-      const parts = trimmed.split('.amazonaws.com/');
-      if (parts[1]) {
-        const key = parts[1].split('?')[0];
-        if (key) {
-          return await s3Service.getReadUrl(decodeURIComponent(key), 86400);
-        }
-      }
-    } catch {
-      return trimmed;
-    }
-  }
-  return trimmed;
+  return signPhotoUrl(url);
 }
 
 export interface CreateDoctorInput {
@@ -42,7 +28,6 @@ export interface CreateDoctorInput {
   profile_image_url?: string | null;
   podcast_url?: string | null;
   gender?: string | null;
-  is_active?: boolean | null;
 }
 
 export interface UpdateDoctorInput extends CreateDoctorInput {
@@ -193,7 +178,7 @@ export function formatDoctorInfo(row: any, hospitals: DoctorHospitalInfo[] = [])
     branch_id: row.branch_id,
     user_account_id: row.user_account_id,
     status: row.status,
-    is_active: row.is_active,
+    is_active: isActiveDoctorStatus(row.status),
     hospital_name: row.hospital_name,
     branch_name: row.branch_name,
     locations_count: Number(row.locations_count || 0),
@@ -273,7 +258,6 @@ export class DoctorsService {
           d.hospital_id,
           d.branch_id,
           d.medical_registration_number,
-          d.is_active,
           h.name as hospital_name,
           b.name as branch_name,
           d.qualification as qualifications,
@@ -318,9 +302,9 @@ export class DoctorsService {
       if (filters?.status && filters.status.trim().length > 0 && filters.status.toLowerCase() !== 'all') {
         const statusVal = filters.status.trim().toUpperCase();
         if (statusVal === 'ACTIVE') {
-          query += ` AND UPPER(COALESCE(d.status, 'ACTIVE')) = 'ACTIVE' AND COALESCE(d.is_active, true) = true`;
+          query += ` AND UPPER(COALESCE(d.status, 'ACTIVE')) = 'ACTIVE'`;
         } else if (statusVal === 'INACTIVE') {
-          query += ` AND (UPPER(COALESCE(d.status, 'ACTIVE')) = 'INACTIVE' OR d.is_active = false)`;
+          query += ` AND UPPER(d.status) = 'INACTIVE'`;
         } else {
           params.push(statusVal);
           query += ` AND UPPER(d.status) = $${params.length}`;
@@ -375,7 +359,6 @@ export class DoctorsService {
           d.hospital_id,
           d.branch_id,
           d.medical_registration_number,
-          d.is_active,
           h.name as hospital_name,
           b.name as branch_name,
           d.qualification as qualifications,
@@ -521,7 +504,7 @@ export class DoctorsService {
   async updateDoctorSettings(hospitalId: string, prefix: string): Promise<HospitalDoctorSettingsResponse> {
     const cleanPrefix = (prefix || '').trim().toUpperCase();
     if (!/^[A-Z]{3}$/.test(cleanPrefix)) {
-      throw new Error('Doctor Code prefix must contain exactly three alphabetic characters');
+      throw new BadRequestError('Doctor Code prefix must contain exactly three alphabetic characters');
     }
 
     const client = await pool.connect();
@@ -535,7 +518,7 @@ export class DoctorsService {
 
       const doctorCount = Number(countRes.rows[0]?.count || 0);
       if (doctorCount > 0) {
-        throw new Error(
+        throw new BadRequestError(
           'Doctor records already exist. The Doctor Code prefix cannot be changed because it may affect existing doctor identification and references.',
         );
       }
@@ -565,7 +548,7 @@ export class DoctorsService {
       }
 
       if (!targetHospitalId) {
-        throw new Error('A valid hospital assignment is required to generate a doctor code.');
+        throw new BadRequestError('A valid hospital assignment is required to generate a doctor code.');
       }
 
       await client.query(`
@@ -587,7 +570,7 @@ export class DoctorsService {
       let seq = Number(setting.next_sequence) || 1;
 
       if (seq > 999999) {
-        throw new Error('Doctor code sequence exhausted: maximum 999999 reached for this hospital.');
+        throw new BadRequestError('Doctor code sequence exhausted: maximum 999999 reached for this hospital.');
       }
 
       let generatedCode = `${prefix}${String(seq).padStart(numLength, '0')}`;
@@ -605,7 +588,7 @@ export class DoctorsService {
 
         seq++;
         if (seq > 999999) {
-          throw new Error('Doctor code sequence exhausted: maximum 999999 reached for this hospital.');
+          throw new BadRequestError('Doctor code sequence exhausted: maximum 999999 reached for this hospital.');
         }
         generatedCode = `${prefix}${String(seq).padStart(numLength, '0')}`;
       }
@@ -656,7 +639,7 @@ export class DoctorsService {
           data.state || null,
           data.pincode || null,
           data.years_of_experience || null,
-          data.is_active !== undefined ? data.is_active : true,
+          isActiveDoctorStatus(data.status),
           data.profile_image_url || null,
           data.podcast_url || null,
           data.gender || null,
@@ -698,8 +681,8 @@ export class DoctorsService {
         data.clinic_address !== undefined
           ? data.clinic_address
           : [data.address_line_1, data.address_line_2, data.city, data.state, data.pincode]
-              .filter(Boolean)
-              .join(', ') || null;
+            .filter(Boolean)
+            .join(', ') || null;
 
       const cleanEmail = data.email?.trim().toLowerCase() || null;
       if (cleanEmail) {
@@ -737,7 +720,7 @@ export class DoctorsService {
           data.state || null,
           data.pincode || null,
           data.years_of_experience || null,
-          data.is_active !== undefined ? data.is_active : true,
+          isActiveDoctorStatus(data.status),
           data.profile_image_url || null,
           data.podcast_url || null,
           data.gender || null,

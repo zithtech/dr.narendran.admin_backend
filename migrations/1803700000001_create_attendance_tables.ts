@@ -129,19 +129,8 @@ export async function up(pgm: MigrationBuilder): Promise<void> {
     CREATE INDEX IF NOT EXISTS idx_att_reg_tenant_status ON attendance_regularizations(tenant_id, status);
   `);
 
-  // Default hospital shifts, only when no shift exists yet (same rule as the runtime seed).
-  pgm.sql(`
-    INSERT INTO attendance_shifts (name, code, shift_type, applicable_for, start_time, end_time, grace_period_minutes, color_code)
-    SELECT v.name, v.code, v.shift_type, v.applicable_for, v.start_time::time, v.end_time::time, v.grace, v.color
-      FROM (VALUES
-        ('General Hospital Shift', 'SH-GEN', 'REGULAR', 'ALL', '09:00:00', '17:00:00', 15, '#2563eb'),
-        ('Morning Clinical Shift', 'SH-MORN', 'REGULAR', 'DOCTOR', '08:00:00', '14:00:00', 15, '#059669'),
-        ('Evening Consultation Shift', 'SH-EVE', 'REGULAR', 'DOCTOR', '15:00:00', '21:00:00', 15, '#d97706'),
-        ('Day Nursing & Operational', 'SH-STAFF-DAY', 'REGULAR', 'STAFF', '07:00:00', '15:30:00', 15, '#0891b2'),
-        ('Night ICU & Emergency Duty', 'SH-NIGHT', 'NIGHT', 'ALL', '21:30:00', '07:30:00', 15, '#7c3aed')
-      ) AS v(name, code, shift_type, applicable_for, start_time, end_time, grace, color)
-     WHERE NOT EXISTS (SELECT 1 FROM attendance_shifts);
-  `);
+  // No default shifts are seeded: shifts are created by the Admin only, and
+  // nobody gets a shift they were not assigned (Shift Management).
 
   // One-time data fixes the runtime code repeated on every start.
   pgm.sql(`

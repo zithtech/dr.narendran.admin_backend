@@ -1,6 +1,8 @@
 import type { Request, Response } from 'express';
 import { z } from 'zod';
 
+import { toAppError } from '@/http/toAppError.js';
+
 import { labSchema } from './labs.schema.js';
 import { LabsService, labsService } from './labs.service.js';
 
@@ -13,12 +15,8 @@ export const LabsController = {
     try {
       const labs = await LabsService.listActiveLabs();
       res.status(200).json({ status: 'success', data: labs });
-    } catch (err: any) {
-      res.status(500).json({
-        status: 'error',
-        message: 'Failed to fetch diagnostic laboratories',
-        details: err?.message,
-      });
+    } catch (err) {
+      throw toAppError(err, 'Failed to fetch diagnostic laboratories');
     }
   },
 
@@ -37,12 +35,8 @@ export const LabsController = {
       });
 
       res.status(200).json({ status: 'success', data: recommendation });
-    } catch (err: any) {
-      res.status(500).json({
-        status: 'error',
-        message: 'Failed to get lab recommendation',
-        details: err?.message,
-      });
+    } catch (err) {
+      throw toAppError(err, 'Failed to get lab recommendation');
     }
   },
 

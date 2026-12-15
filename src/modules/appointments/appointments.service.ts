@@ -6,7 +6,9 @@ function formatDateKey(date: Date): string {
   return `${year}-${month}-${day}`;
 }
 import { BadRequestError, ConflictError, NotFoundError } from '@/http/errors.js';
+import { toStoredPhone } from '@/lib/phone.js';
 import { logger } from '@/lib/logger.js';
+import { isActiveDoctorStatus } from '@/modules/doctors/doctorStatus.js';
 import { notificationService } from '@/modules/notifications/notification.service.js';
 import { NotificationType } from '@/modules/notifications/notification.types.js';
 
@@ -30,6 +32,7 @@ import type {
   DoctorRescheduleRequestItem,
   RescheduleAppointmentInput,
 } from './appointments.types.js';
+import { assertSlotNotPast } from './slotTime.js';
 
 export async function getDoctorInfo(): Promise<DoctorProfile> {
   const doc = await repo.getDefaultDoctor();
@@ -71,7 +74,7 @@ export async function getSlots(
 
   let nextAvailableSlot: string | undefined;
   for (const day of summaries) {
-    const freeSlot = day.slots.find(s => !s.isBooked);
+    const freeSlot = day.slots.find(s => !s.isBooked && !s.isPast);
     if (freeSlot) {
       nextAvailableSlot = freeSlot.slotTime;
       break;
@@ -148,7 +151,7 @@ export async function createAppointment(
               `INSERT INTO patients (name, phone, hospital_id, branch_id, status, created_at, updated_at)
                VALUES ($1, $2, $3, $4, 'ACTIVE', NOW(), NOW())
                RETURNING id`,
-              [input.patientName, input.patientPhone || null, hospitalId, branchId || null],
+              [input.patientName, toStoredPhone(input.patientPhone), hospitalId, branchId || null],
             );
             if (newPat.rows[0]) {
               effectivePatientId = newPat.rows[0].id;
@@ -176,12 +179,12 @@ export async function createAppointment(
   if (!slot) {
     throw new NotFoundError('Appointment slot not found.');
   }
+  assertSlotNotPast(slot);
 
   const finalDoctorId = slot.doctorId || targetDoctorId;
   const doctor = (finalDoctorId ? await repo.getDoctorById(finalDoctorId) : null) || (await getDoctorInfo());
 
-  const isDoctorActive = (!doctor.status || doctor.status.toUpperCase() === 'ACTIVE') && doctor.isActive !== false;
-  if (!isDoctorActive) {
+  if (!isActiveDoctorStatus(doctor.status)) {
     throw new BadRequestError('Cannot schedule appointment: This doctor is inactive and cannot be assigned to new appointments.');
   }
 
@@ -190,7 +193,7 @@ export async function createAppointment(
     const { summaries } = await getSlots(datePart, 3, doctor.userId);
     const alternativeSlots = summaries
       .flatMap(s => s.slots)
-      .filter(s => !s.isBooked && s.id !== slotId)
+      .filter(s => !s.isBooked && !s.isPast && s.id !== slotId)
       .slice(0, 3);
     throw new ConflictError('Selected slot is no longer available.', {
       details: { nearestSlots: alternativeSlots },
@@ -221,7 +224,7 @@ export async function createAppointment(
     const { summaries } = await getSlots(datePart, 3, doctor.userId);
     const alternativeSlots = summaries
       .flatMap(s => s.slots)
-      .filter(s => !s.isBooked && s.id !== slotId)
+      .filter(s => !s.isBooked && !s.isPast && s.id !== slotId)
       .slice(0, 3);
     throw new ConflictError('Selected slot is no longer available.', {
       details: { nearestSlots: alternativeSlots },

@@ -1,7 +1,11 @@
 import type { PoolClient } from 'pg';
+
 import { pool } from '@/db/pool.js';
-import { ValidationError } from '@/http/errors.js';
+import { NotFoundError, ValidationError } from '@/http/errors.js';
 import { logger } from '@/lib/logger.js';
+import { phoneKeySql } from '@/lib/phone.js';
+import { signStoredUrl } from '@/modules/s3/signStoredUrl.js';
+
 import * as repo from '../appointments/appointments.repository.js';
 import { notificationService } from '../notifications/notification.service.js';
 import { NotificationType } from '../notifications/notification.types.js';
@@ -215,24 +219,15 @@ function validatePrescriptionItems(input: {
   }
 }
 
+/* Country-aware phone identities for the prescription ownership fallback. */
+const PATIENT_PHONE_KEY = phoneKeySql('pat.phone');
+const ACCOUNT_PHONE_KEY = phoneKeySql('ua.username');
+const USER_PHONE_KEY = phoneKeySql('u.phone');
+
 const NO_ITEMS_MESSAGE = 'At least one medicine or lab test is required for prescription';
 
 async function signS3DocumentUrl(rawUrl?: string | null): Promise<string | undefined> {
-  if (!rawUrl) return undefined;
-  if (rawUrl.includes('amazonaws.com')) {
-    try {
-      const parts = rawUrl.split('.amazonaws.com/');
-      if (parts[1]) {
-        const key = parts[1].split('?')[0];
-        if (key) {
-          return await s3Service.getReadUrl(decodeURIComponent(key), 86400);
-        }
-      }
-    } catch {
-      return rawUrl;
-    }
-  }
-  return rawUrl;
+  return (await signStoredUrl(rawUrl)) ?? undefined;
 }
 
 const signPrescriptionImageUrl = signS3DocumentUrl;
@@ -398,7 +393,7 @@ export class PrescriptionsService {
         SELECT 
           p.id,
           p.prescription_number,
-          p.patient_id,
+          COALESCE(pat.id, pat_appt.id, p.patient_id) as patient_id,
           p.appointment_id,
           p.prescription_date,
           p.status,
@@ -641,7 +636,7 @@ export class PrescriptionsService {
         SELECT 
           p.id,
           p.prescription_number,
-          p.patient_id,
+          COALESCE(pat.id, pat_appt.id, p.patient_id) as patient_id,
           p.appointment_id,
           p.prescription_date,
           p.status,
@@ -1139,8 +1134,8 @@ export class PrescriptionsService {
           try {
             const key = `prescriptions/${resolvedDoctorId}/presc_${Date.now()}.pdf`;
             const uploadResult = await s3Service.uploadBuffer(key, generatedPdfBuffer, 'application/pdf');
-            const signedUrl = await s3Service.getReadUrl(key, 604800);
-            finalPrescriptionUrl = signedUrl || uploadResult.fileUrl;
+            // Saved unsigned: every read signs its own short-lived link.
+            finalPrescriptionUrl = uploadResult.fileUrl;
           } catch (s3Err) {
             logger.warn({ err: s3Err }, 'S3 upload bypassed, using direct generation');
           }
@@ -1274,7 +1269,7 @@ export class PrescriptionsService {
 
       const existing = await client.query('SELECT * FROM prescriptions WHERE id = $1', [id]);
       if (existing.rows.length === 0) {
-        throw new Error('Prescription not found');
+        throw new NotFoundError('Prescription');
       }
       const current = existing.rows[0];
 
@@ -1402,7 +1397,7 @@ export class PrescriptionsService {
 
   async generatePrescriptionHtml(id: string): Promise<string> {
     const rx = await this.getPrescriptionById(id);
-    if (!rx) throw new Error('Prescription not found');
+    if (!rx) throw new NotFoundError('Prescription');
 
     const client = await pool.connect();
     try {
@@ -1509,7 +1504,7 @@ export class PrescriptionsService {
 
   async generatePrescriptionPdf(id: string): Promise<{ pdfBuffer: Buffer; filename: string }> {
     const rx = await this.getPrescriptionById(id);
-    if (!rx) throw new Error('Prescription not found');
+    if (!rx) throw new NotFoundError('Prescription');
 
     const html = await this.generatePrescriptionHtml(id);
     const pdfBuffer = await PrescriptionTemplatesService.generatePdfBuffer(html);
@@ -1533,7 +1528,8 @@ export class PrescriptionsService {
     role: string | undefined,
     prescription: FormattedPrescription,
   ): Promise<boolean> {
-    if (role && ["doctor", "admin", "superadmin"].includes(role.toLowerCase())) {
+    const normalizedRole = role ? role.trim().toLowerCase() : "";
+    if (normalizedRole && normalizedRole !== "patient" && normalizedRole !== "patients") {
       return true;
     }
     if (!prescription.patient_id) return false;
@@ -1551,20 +1547,27 @@ export class PrescriptionsService {
       );
       if (rows.length > 0) return true;
 
-      // Fallback: match unlinked patient profile created in Admin/Create Prescription by email or phone
+      /* Fallback: an unlinked patient profile created in Admin/Create
+         Prescription, matched by email or by the same phone number. Phones
+         compare by country-aware key, never by their last 10 digits. A login
+         already linked to a patient is that patient: an explicit link wins,
+         so the fallback never adds a second patient's records to it. */
       const patMatch = await client.query(
         `SELECT 1
          FROM patients pat
          WHERE pat.id::text = $1
            AND pat.user_account_id IS NULL
+           AND NOT EXISTS (
+             SELECT 1 FROM patients linked
+             WHERE linked.user_account_id::text = $2 OR linked.user_id::text = $2
+           )
            AND (
              EXISTS (
                SELECT 1 FROM user_accounts ua
                WHERE ua.id::text = $2
                  AND (
                    (pat.email IS NOT NULL AND TRIM(pat.email) <> '' AND LOWER(pat.email) = LOWER(ua.username))
-                   OR (pat.phone IS NOT NULL AND REGEXP_REPLACE(pat.phone, '\\D', '', 'g') <> ''
-                       AND REGEXP_REPLACE(pat.phone, '\\D', '', 'g') = REGEXP_REPLACE(ua.username, '\\D', '', 'g'))
+                   OR ${PATIENT_PHONE_KEY} = ${ACCOUNT_PHONE_KEY}
                  )
              )
              OR EXISTS (
@@ -1572,8 +1575,7 @@ export class PrescriptionsService {
                WHERE u.id::text = $2 AND u.deleted_at IS NULL
                  AND (
                    (pat.email IS NOT NULL AND u.email IS NOT NULL AND TRIM(pat.email) <> '' AND LOWER(pat.email) = LOWER(u.email))
-                   OR (pat.phone IS NOT NULL AND u.phone IS NOT NULL AND REGEXP_REPLACE(pat.phone, '\\D', '', 'g') <> ''
-                       AND REGEXP_REPLACE(pat.phone, '\\D', '', 'g') = REGEXP_REPLACE(u.phone, '\\D', '', 'g'))
+                   OR ${PATIENT_PHONE_KEY} = ${USER_PHONE_KEY}
                  )
              )
            )

@@ -1,16 +1,17 @@
 import { Router } from 'express';
-import multer from 'multer';
 
 import { requireAuth } from '@/http/middleware/authenticate.js';
 import { requirePermissionOrPatient } from '@/http/middleware/rbac.middleware.js';
+import { uploadSingle } from '@/http/middleware/uploadSingle.js';
+import { ADMIN_CHAT_FILE_TYPES } from '@/modules/chat/fileValidation.js';
 
 import { chatController } from './chat.controller.js';
 
 export const chatRouter: Router = Router();
 
-const upload = multer({
-  storage: multer.memoryStorage(),
-  limits: { fileSize: 15 * 1024 * 1024 }, // 15 MB limit
+const uploadFile = uploadSingle('file', {
+  allowed: ADMIN_CHAT_FILE_TYPES,
+  maxBytes: 15 * 1024 * 1024,
 });
 
 const chatFallbackSlugs = ['SUPPORT', 'PATIENT_SUPPORT', 'DOCTOR_SUPPORT'];
@@ -92,7 +93,7 @@ chatRouter.post(
   requireAuth,
   requirePermissionOrPatient('CHAT', 'create', chatFallbackSlugs),
   canCreateChat,
-  upload.single('file'),
+  uploadFile,
   chatController.uploadAttachment,
 );
 chatRouter.get(

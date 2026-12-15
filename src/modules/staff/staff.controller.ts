@@ -1,6 +1,7 @@
 import type { Request, Response } from 'express';
 
 import { NotFoundError, UnauthorizedError, ValidationError } from '@/http/errors.js';
+import { setFileResponseHeaders } from '@/http/fileResponse.js';
 
 import * as service from './staff.service.js';
 import type { StaffFilterParams, StaffStatus } from './staff.types.js';
@@ -10,14 +11,13 @@ export async function getAllStaff(req: Request, res: Response): Promise<void> {
     throw new UnauthorizedError('Authentication required.');
   }
 
-  const { search, role, hospitalId, branchId, shiftTiming, status } = req.query as Record<string, string>;
+  const { search, role, hospitalId, branchId, status } = req.query as Record<string, string>;
   const filters: StaffFilterParams = {};
 
   if (search) filters.search = search;
   if (role) filters.role = role;
   if (hospitalId) filters.hospitalId = hospitalId;
   if (branchId) filters.branchId = branchId;
-  if (shiftTiming) filters.shiftTiming = shiftTiming;
   if (status) filters.status = status as StaffStatus | 'ALL';
 
   const staff = await service.getAllStaff(filters);
@@ -49,10 +49,6 @@ export async function createStaff(req: Request, res: Response): Promise<void> {
     hospital_id,
     branchId,
     branch_id,
-    shiftTiming,
-    shift_timing,
-    customShiftDetails,
-    custom_shift_details,
     workDays,
     work_days,
     joiningDate,
@@ -94,12 +90,6 @@ export async function createStaff(req: Request, res: Response): Promise<void> {
     throw new ValidationError('Staff role is required.');
   }
 
-  const effectiveShift = shiftTiming ?? shift_timing ?? 'Morning';
-  const effectiveCustomShift = customShiftDetails ?? custom_shift_details;
-  if (effectiveShift === 'Custom Shift' && (!effectiveCustomShift || !effectiveCustomShift.trim())) {
-    throw new ValidationError('Custom shift working hours are required when Custom Shift is selected.');
-  }
-
   const staff = await service.createStaff({
     name,
     phone,
@@ -113,8 +103,6 @@ export async function createStaff(req: Request, res: Response): Promise<void> {
     role,
     hospitalId: hospitalId ?? hospital_id,
     branchId: branchId ?? branch_id,
-    shiftTiming: shiftTiming ?? shift_timing ?? 'Morning',
-    customShiftDetails: customShiftDetails ?? custom_shift_details,
     workDays: workDays ?? work_days,
     joiningDate: joiningDate ?? joining_date,
     status,
@@ -130,7 +118,7 @@ export async function updateStaff(req: Request, res: Response): Promise<void> {
   }
 
   const { id } = req.params as { id: string };
-  const { name, phone, email, role, shiftTiming, shift_timing, customShiftDetails, custom_shift_details } = req.body;
+  const { name, phone, email, role } = req.body;
 
   if (name !== undefined) {
     if (typeof name !== 'string' || !name.trim()) {
@@ -163,14 +151,6 @@ export async function updateStaff(req: Request, res: Response): Promise<void> {
 
   if (role !== undefined && (typeof role !== 'string' || !role.trim())) {
     throw new ValidationError('Staff role cannot be empty.');
-  }
-
-  const effectiveShift = shiftTiming ?? shift_timing;
-  if (effectiveShift === 'Custom Shift') {
-    const shiftDetails = customShiftDetails ?? custom_shift_details;
-    if (!shiftDetails || typeof shiftDetails !== 'string' || !shiftDetails.trim()) {
-      throw new ValidationError('Custom shift working hours are required when Custom Shift is selected.');
-    }
   }
 
   const staff = await service.updateStaff(id, req.body);
@@ -267,12 +247,11 @@ export async function viewStaffDocument(req: Request, res: Response): Promise<vo
   const { id, docId } = req.params as { id: string; docId: string };
   const docData = await service.getStaffDocumentStream(id, docId);
 
-  res.setHeader('Content-Type', docData.mimeType);
+  setFileResponseHeaders(res, docData.mimeType);
   res.setHeader(
     'Content-Disposition',
-    `inline; filename="${encodeURIComponent(docData.fileName)}"`
+    `attachment; filename="${encodeURIComponent(docData.fileName)}"`
   );
-  res.setHeader('Cache-Control', 'private, max-age=3600');
 
   if (docData.stream) {
     docData.stream.pipe(res);
@@ -291,7 +270,7 @@ export async function downloadStaffDocument(req: Request, res: Response): Promis
   const { id, docId } = req.params as { id: string; docId: string };
   const docData = await service.getStaffDocumentStream(id, docId);
 
-  res.setHeader('Content-Type', docData.mimeType);
+  setFileResponseHeaders(res, docData.mimeType);
   res.setHeader(
     'Content-Disposition',
     `attachment; filename="${encodeURIComponent(docData.fileName)}"`

@@ -1,12 +1,26 @@
 import request from 'supertest';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
+import type * as QueryModule from '@/db/query.js';
+
 /* Hoisted above the imports by Vitest. Mocking the repository is what lets the
    whole HTTP stack run for real without a database - only the SQL layer is
    replaced. */
 vi.mock('@/modules/users/users.repository.js');
+/* Registration must persist a real login, so its database calls are stubbed
+   per test; everything else still goes to the real (unreachable) helpers. */
+vi.mock('@/db/query.js', async (importOriginal) => {
+  const real = await importOriginal<typeof QueryModule>();
+  return { ...real, query: vi.fn(real.query), queryOne: vi.fn(real.queryOne) };
+});
+vi.mock('@/modules/auth/patientAccount.js', () => ({
+  findOrCreatePatientAccount: vi.fn(),
+  linkPatientAccount: vi.fn(),
+}));
 
+import { query, queryOne } from '@/db/query.js';
 import { buildApp } from '@/http/app.js';
+import { findOrCreatePatientAccount } from '@/modules/auth/patientAccount.js';
 import * as usersRepository from '@/modules/users/users.repository.js';
 
 import {
@@ -116,6 +130,28 @@ describe('GET /api/auth/me', () => {
     expect(res.status).toBe(401);
   });
 
+  it('401s when a valid token is sent in the URL instead of the header', async () => {
+    vi.mocked(usersRepository.findAuthContextById).mockResolvedValue(
+      makeAuthContext(),
+    );
+
+    const res = await request(app).get(`/api/auth/me?token=${tokenFor()}`);
+
+    expect(res.status).toBe(401);
+    expect(usersRepository.findAuthContextById).not.toHaveBeenCalled();
+  });
+
+  it('logs the full request path without the query string', async () => {
+    const log = vi.spyOn(console, 'log').mockImplementation(() => undefined);
+
+    await request(app).get('/api/auth/me?token=secret-value');
+    const lines = log.mock.calls.map((args) => String(args[0]));
+    log.mockRestore();
+
+    expect(lines.some((l) => l.startsWith('[GET] /api/auth/me - 401'))).toBe(true);
+    expect(lines.join('\n')).not.toContain('secret-value');
+  });
+
   it.each([
     ['malformed token', 'Bearer not.a.jwt'],
     ['wrong scheme', 'Basic abcdef'],
@@ -193,7 +229,7 @@ describe('POST /api/auth/logout-all', () => {
 });
 
 describe('POST /api/auth/otp/send & /api/auth/send-otp', () => {
-  it('returns success for valid mobile number', async () => {
+  it('returns success for valid mobile number without leaking otp fields', async () => {
     const res = await request(app)
       .post('/api/auth/otp/send')
       .send({ phone: '+91 9876543210' });
@@ -202,6 +238,9 @@ describe('POST /api/auth/otp/send & /api/auth/send-otp', () => {
     expect(res.body.success).toBe(true);
     expect(res.body.phone).toBe('+91 9876543210');
     expect(res.body.expiresInSeconds).toBe(300);
+    expect(res.body.otp).toBeUndefined();
+    expect(res.body.devOtp).toBeUndefined();
+    expect(res.body.otpCode).toBeUndefined();
   });
 
   it('400s if phone is missing or empty', async () => {
@@ -213,28 +252,18 @@ describe('POST /api/auth/otp/send & /api/auth/send-otp', () => {
 });
 
 describe('POST /api/auth/otp/verify & /api/auth/verify-otp', () => {
-  it('verifies code 123456 and returns session token for existing patient user', async () => {
-    vi.mocked(usersRepository.findAuthContextById).mockResolvedValue(
-      makeAuthContext(),
-    );
-
-    const res = await request(app)
+  it('rejects hardcoded 123456 bypass code with 401', async () => {
+    const res1 = await request(app)
       .post('/api/auth/otp/verify')
       .send({ phone: '+91 9876543210', code: '123456' });
+    expect(res1.status).toBe(401);
+    expect(res1.body.error).toMatch(/incorrect verification code/i);
 
-    expect(res.status).toBe(200);
-    expect(res.body.success).toBe(true);
-  });
-
-  it('returns isNewUser: true and verificationToken for unrecognised phone number', async () => {
-    const res = await request(app)
+    const res2 = await request(app)
       .post('/api/auth/verify-otp')
       .send({ phone: '+91 9999999999', code: '123456' });
-
-    expect(res.status).toBe(200);
-    expect(res.body.success).toBe(true);
-    expect(res.body.isNewUser).toBe(true);
-    expect(typeof res.body.verificationToken).toBe('string');
+    expect(res2.status).toBe(401);
+    expect(res2.body.error).toMatch(/incorrect verification code/i);
   });
 
   it('401s on invalid OTP codes (000000 or 999999 or wrong code)', async () => {
@@ -263,6 +292,16 @@ describe('POST /api/auth/otp/verify & /api/auth/verify-otp', () => {
 
 describe('POST /api/auth/register', () => {
   it('registers a new patient profile and returns token + user payload', async () => {
+    vi.mocked(findOrCreatePatientAccount).mockResolvedValue('acc-1');
+    vi.mocked(queryOne).mockResolvedValue({
+      id: 'acc-1',
+      email: '9876543210',
+      fullName: '9876543210',
+      role: 'PATIENT',
+      tokenVersion: 0,
+    });
+    vi.mocked(query).mockResolvedValue([]);
+
     const res = await request(app)
       .post('/api/auth/register')
       .send({
@@ -284,6 +323,7 @@ describe('POST /api/auth/register', () => {
     expect(res.status).toBe(200);
     expect(typeof res.body.token).toBe('string');
     expect(res.body.user).toMatchObject({
+      id: 'acc-1',
       phone: '+91 9876543210',
       fullName: 'Kavitha Ramesh',
       email: 'kavitha@example.com',
@@ -323,5 +363,19 @@ describe('POST /api/auth/register', () => {
 
     expect(res.status).toBe(400);
     expect(res.body.code).toBe('VALIDATION_ERROR');
+  });
+
+  it('400s for a number that is not an Indian mobile', async () => {
+    const res = await request(app)
+      .post('/api/auth/register')
+      .send({
+        phone: '+65 9123 4567',
+        profile: { fullName: 'Kavitha Ramesh' },
+        consents: { records: true },
+      });
+
+    expect(res.status).toBe(400);
+    expect(res.body.code).toBe('VALIDATION_ERROR');
+    expect(findOrCreatePatientAccount).not.toHaveBeenCalled();
   });
 });

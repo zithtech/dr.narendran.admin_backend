@@ -1,5 +1,8 @@
 import type { Request, Response } from 'express';
 import { z } from 'zod';
+
+import { toAppError } from '@/http/toAppError.js';
+
 import { allianceCategoriesRepository } from './allianceCategories.repository.js';
 import { createAllianceCategorySchema, updateAllianceCategorySchema } from './allianceCategories.schema.js';
 
@@ -23,9 +26,8 @@ export const AllianceCategoriesController = {
         data: categories,
         total,
       });
-    } catch (err: any) {
-      console.error('AllianceCategoriesController.getAll error:', err);
-      res.status(500).json({ error: 'Failed to fetch alliance categories', details: err.message });
+    } catch (err) {
+      throw toAppError(err, 'Failed to fetch alliance categories');
     }
   },
 
@@ -44,9 +46,8 @@ export const AllianceCategoriesController = {
       }
 
       res.json({ status: 'success', data: category });
-    } catch (err: any) {
-      console.error('AllianceCategoriesController.getById error:', err);
-      res.status(500).json({ error: 'Failed to fetch alliance category', details: err.message });
+    } catch (err) {
+      throw toAppError(err, 'Failed to fetch alliance category');
     }
   },
 
@@ -115,9 +116,8 @@ export const AllianceCategoriesController = {
       }
 
       res.json({ status: 'success', message: 'Alliance category deleted successfully' });
-    } catch (err: any) {
-      console.error('AllianceCategoriesController.delete error:', err);
-      res.status(500).json({ error: 'Failed to delete alliance category', details: err.message });
+    } catch (err) {
+      throw toAppError(err, 'Failed to delete alliance category');
     }
   },
 };

@@ -192,6 +192,19 @@ export const AVAILABLE_MODULES: ModuleDefinition[] = [
     description: 'Monitor hospital-wide attendance, manage shifts, manual entry, and payroll reports',
   },
   {
+    slug: 'SHIFT_MANAGEMENT',
+    name: 'Shift Management',
+    category: 'Administration & Security',
+    description: 'View, create, edit, activate / deactivate and delete duty shifts',
+  },
+  {
+    slug: 'SHIFT_ASSIGNMENTS',
+    name: 'Shift Assignments',
+    category: 'Administration & Security',
+    description:
+      'View shift assignments and history (Read), assign shifts (Create), manage assignments (Update / Delete)',
+  },
+  {
     slug: 'ROLES',
     name: 'Roles & Permissions',
     category: 'Administration & Security',

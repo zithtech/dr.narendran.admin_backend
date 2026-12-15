@@ -1,6 +1,7 @@
 /* eslint-disable */
 // @ts-nocheck
 import {Router} from 'express';
+import {requireAuth, requireMasterAdmin} from '@/http/middleware/authenticate.js';
 import {MasterController} from './master.controller.js';
 
 export const masterRouter = Router();
@@ -8,6 +9,9 @@ export const masterRouter = Router();
 masterRouter.post('/login', MasterController.login);
 masterRouter.post('/forgot-password', MasterController.forgotPassword);
 masterRouter.post('/reset-password', MasterController.resetPassword);
+
+masterRouter.use(requireAuth, requireMasterAdmin);
+
 masterRouter.post('/tenants', MasterController.createTenant);
 masterRouter.get('/tenants', MasterController.listTenants);
 masterRouter.get('/tenants/:id', MasterController.getTenant);

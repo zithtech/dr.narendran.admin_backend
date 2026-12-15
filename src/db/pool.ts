@@ -4,7 +4,86 @@ import pg from 'pg';
 
 import {env} from '@/config/env.js';
 
+import {getTenantScope, tenantSettingsFor} from './tenantContext.js';
+
 const {Pool} = pg;
+
+const SET_TENANT_SQL =
+  "SELECT set_config('app.current_tenant_id', $1, false), set_config('app.is_master_admin', $2, false)";
+const APPLIED_SCOPE = Symbol('appliedTenantScope');
+const INSTALLED = Symbol('tenantScopeInstalled');
+
+/**
+ * Applies the current request's tenant scope (from the verified token, see
+ * db/tenantContext.ts) to every connection this pool hands out - through
+ * pool.connect() AND pool.query() - so the row-level-security policies always
+ * see the caller's tenant.
+ *
+ * The values are written on EVERY checkout (empty tenant when there is no
+ * request scope), so a connection can never carry a previous request's tenant.
+ * They are skipped only when the connection already holds exactly these values,
+ * which keeps the common case free of an extra round trip. Nothing else in the
+ * code base sets these settings.
+ */
+export function installTenantScope(target: pg.Pool): pg.Pool {
+  if (target[INSTALLED]) return target;
+  target[INSTALLED] = true;
+
+  const rawConnect = target.connect.bind(target);
+
+  async function scopedConnect(): Promise<pg.PoolClient> {
+    const client = await rawConnect();
+    const {tenantId, isMasterAdmin} = tenantSettingsFor(getTenantScope());
+    const key = tenantId + '|' + isMasterAdmin;
+    if (client[APPLIED_SCOPE] !== key) {
+      try {
+        await client.query(SET_TENANT_SQL, [tenantId, isMasterAdmin]);
+        client[APPLIED_SCOPE] = key;
+      } catch (err) {
+        client.release(err as Error); // never hand out a connection in an unknown scope
+        throw err;
+      }
+    }
+    return client;
+  }
+
+  target.connect = function connect(callback?: (err?: Error, client?: pg.PoolClient, done?: (e?: Error) => void) => void) {
+    if (typeof callback === 'function') {
+      scopedConnect().then(
+        (client) => callback(undefined, client, (e?: Error) => client.release(e)),
+        (err) => callback(err),
+      );
+      return undefined;
+    }
+    return scopedConnect();
+  };
+
+  target.query = function query(text: unknown, values?: unknown, callback?: unknown) {
+    if (typeof values === 'function') {
+      callback = values;
+      values = undefined;
+    }
+    const run = async () => {
+      // Through target.connect (the scoped one above), as pg-pool's own query() does.
+      const client = await target.connect();
+      try {
+        const result = await client.query(text, values);
+        client.release();
+        return result;
+      } catch (err) {
+        client.release(err as Error); // same as pg-pool: drop a connection that errored
+        throw err;
+      }
+    };
+    if (typeof callback === 'function') {
+      run().then((r) => callback(undefined, r), (e) => callback(e));
+      return undefined;
+    }
+    return run();
+  };
+
+  return target;
+}
 
 /**
  * Tell node-postgres to return DATE columns as plain 'YYYY-MM-DD' strings.
@@ -82,6 +161,8 @@ export const pool = new Pool({
   application_name: 'drnarendran-api',
 });
 
+installTenantScope(pool);
+
 /**
  * Current pool occupancy.
  *
@@ -151,14 +232,27 @@ export async function verifyDatabaseConnection(): Promise<boolean> {
         database: string;
         user: string;
         maxConnections: string;
+        bypassesRls: boolean;
       }>(
         `SELECT current_setting('server_version') AS version,
                 current_database()                AS database,
                 current_user                      AS "user",
-                current_setting('max_connections') AS "maxConnections"`,
+                current_setting('max_connections') AS "maxConnections",
+                (SELECT rolsuper OR rolbypassrls FROM pg_roles WHERE rolname = current_user) AS "bypassesRls"`,
       );
 
       const info = rows[0];
+      if (info?.bypassesRls) {
+        const message =
+          `Database role "${info.user}" is a superuser or has BYPASSRLS: row-level security ` +
+          '(tenant isolation) is NOT enforced. Set APP_DATABASE_URL to a non-superuser role ' +
+          '(see sql/create_app_rls_role.sql).';
+        console.error(`SECURITY: ${message}`);
+        if (env.DB_REQUIRE_RLS) {
+          // Refuse to serve tenant data without isolation.
+          process.exit(1);
+        }
+      }
       console.log('Connected to Postgres', {
         database: info?.database,
         user: info?.user,

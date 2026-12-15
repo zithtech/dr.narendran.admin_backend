@@ -29,6 +29,7 @@ import { medicinesRouter } from '@/modules/medicines/medicines.routes.js';
 import { notificationsRouter } from '@/modules/notifications/notification.routes.js';
 import { onboardingEmailRouter } from '@/modules/onboarding/onboardingEmail.routes.js';
 import { ordersRouter } from '@/modules/orders/orders.routes.js';
+import { patientPortalRouter } from '@/modules/patient_portal/patient_portal.routes.js';
 import { patientTimelinesRouter } from '@/modules/patient_timelines/patientTimelines.routes.js';
 import { patientsRouter } from '@/modules/patients/patients.routes.js';
 import { pharmacyRouter } from '@/modules/pharmacy/pharmacy.routes.js';
@@ -36,16 +37,13 @@ import { pharmacyOrdersRouter } from '@/modules/pharmacy_orders/pharmacy_orders.
 import { prescriptionTemplatesRouter } from '@/modules/prescription_templates/prescription_templates.routes.js';
 import { prescriptionsRouter } from '@/modules/prescriptions/prescriptions.routes.js';
 import { profileRouter } from '@/modules/profile/profile.routes.js';
-import { proxyImage } from '@/modules/proxy/proxy.controller.js';
-import { requireAuth } from '@/http/middleware/authenticate.js';
-import { requirePermission } from '@/http/middleware/rbac.middleware.js';
 import { proxyRouter } from '@/modules/proxy/proxy.routes.js';
 import { rbacRouter } from '@/modules/rbac/rbac.routes.js';
 import { referralsRouter } from '@/modules/referrals/referrals.routes.js';
 import { reviewsRouter } from '@/modules/reviews/reviews.routes.js';
 import { roomsRouter } from '@/modules/rooms/rooms.routes.js';
 import { settingsRouter } from '@/modules/settings/settings.routes.js';
-import { patientPortalRouter } from '@/modules/patient_portal/patient_portal.routes.js';
+import { shiftsRouter } from '@/modules/shifts/shifts.routes.js';
 import { staffRouter } from '@/modules/staff/staff.routes.js';
 import supportRouter, { adminSupportRouter } from '@/modules/support/support.routes.js';
 import { tenantRouter } from '@/modules/tenant/tenant.routes.js';
@@ -113,23 +111,10 @@ apiRouter.use('/patient-portal', patientPortalRouter);
 apiRouter.use('/', reviewsRouter);
 apiRouter.use('/staff', staffRouter);
 apiRouter.use('/attendance', attendanceRouter);
+apiRouter.use('/shifts', shiftsRouter);
 apiRouter.use('/admin/patient-timelines', patientTimelinesRouter);
 apiRouter.use('/patient-timelines', patientTimelinesRouter);
 apiRouter.use('/admin/medical-records', medicalRecordsRouter);
 apiRouter.use('/medical-records', medicalRecordsRouter);
 apiRouter.use('/upload', uploadRouter);
-
-// Fallback storage routes ensuring legacy storage URLs stream cleanly
-// Medical documents: the same login + Medical Records read permission as /:id/file.
-apiRouter.use('/medical-records/storage', requireAuth, requirePermission('MEDICAL_RECORDS', 'read', ['PATIENTS']), (req, res) => {
-  const rawKey = (req.url || '').replace(/^\//, '').split('?')[0] || '';
-  req.query['key'] = decodeURIComponent(rawKey);
-  return proxyImage(req, res);
-});
-apiRouter.use('/staff/storage', (req, res) => {
-  const rawKey = (req.url || '').replace(/^\//, '').split('?')[0] || '';
-  req.query['key'] = decodeURIComponent(rawKey);
-  return proxyImage(req, res);
-});
-
 

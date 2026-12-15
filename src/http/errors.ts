@@ -136,6 +136,18 @@ export class InternalError extends AppError {
   }
 }
 
+/**
+ * 500 - an operation failed for a reason the client must not see.
+ *
+ * `message` is written for the client ("Failed to fetch orders"). The real
+ * error goes in `cause`, which the error handler logs and never sends.
+ * Build it with `toAppError` rather than directly.
+ */
+export class OperationFailedError extends AppError {
+  readonly statusCode = 500;
+  readonly code = ErrorCode.INTERNAL;
+}
+
 export function isAppError(error: unknown): error is AppError {
   return error instanceof AppError;
 }

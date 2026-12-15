@@ -1,10 +1,9 @@
  
 import type { Request, Response } from 'express';
-import { z } from 'zod';
 
 import { pool } from '@/db/pool.js';
-import { AppError } from '@/http/errors.js';
-import { logger } from '@/lib/logger.js';
+import { BadRequestError } from '@/http/errors.js';
+import { toAppError } from '@/http/toAppError.js';
 
 import { doctorSchema, doctorSettingsUpdateSchema } from './doctors.schema.js';
 import { doctorsService, signProfileUrl } from './doctors.service.js';
@@ -174,7 +173,6 @@ export const DoctorsController = {
           doctor.clinic_address ||
           [address_line_1, address_line_2, city, state, pincode].filter(Boolean).join(', ');
         const years_of_experience = data.experienceYears !== undefined ? data.experienceYears : (data.years_of_experience || data.yearsOfExperience || doctor.years_of_experience);
-        const is_active = data.is_active !== undefined ? data.is_active : doctor.is_active;
         const profile_image_url = data.profile_image_url !== undefined ? data.profile_image_url : (data.profileImageUrl !== undefined ? data.profileImageUrl : doctor.profile_image_url);
         const podcast_url = data.podcast_url !== undefined ? data.podcast_url : (data.podcastUrl !== undefined ? data.podcastUrl : doctor.podcast_url);
         const gender = data.gender !== undefined ? data.gender : doctor.gender;
@@ -198,7 +196,6 @@ export const DoctorsController = {
           state,
           pincode,
           years_of_experience,
-          is_active: is_active !== undefined && is_active !== null ? is_active : true,
           profile_image_url,
           podcast_url,
           gender,
@@ -226,8 +223,8 @@ export const DoctorsController = {
       } finally {
         client.release();
       }
-    } catch (err: any) {
-      res.status(500).json({ error: 'Failed to update doctor profile', details: err.message });
+    } catch (err) {
+      throw toAppError(err, 'Failed to update doctor profile');
     }
   },
 
@@ -408,10 +405,9 @@ export const DoctorsController = {
       }
       await client.query('COMMIT');
       res.status(201).json(rows[0]);
-    } catch (err: any) {
+    } catch (err) {
       await client.query('ROLLBACK');
-      logger.error({ err }, 'ERROR IN createLocation');
-      res.status(500).json({ error: 'Failed to create location', details: err.message, stack: err.stack });
+      throw toAppError(err, 'Failed to create location');
     } finally {
       client.release();
     }
@@ -595,10 +591,9 @@ export const DoctorsController = {
       }
       await client.query('COMMIT');
       res.status(201).json(rows[0]);
-    } catch (err: any) {
+    } catch (err) {
       await client.query('ROLLBACK');
-      logger.error({ err }, 'ERROR IN adminCreateDoctorLocation');
-      res.status(500).json({ error: 'Failed to create location', details: err.message });
+      throw toAppError(err, 'Failed to create location');
     } finally {
       client.release();
     }
@@ -703,10 +698,9 @@ export const DoctorsController = {
 
       await client.query('COMMIT');
       res.json(rows[0]);
-    } catch (err: any) {
+    } catch (err) {
       await client.query('ROLLBACK');
-      logger.error({ err }, 'ERROR IN adminUpdateDoctorLocation');
-      res.status(500).json({ error: 'Failed to update location', details: err.message });
+      throw toAppError(err, 'Failed to update location');
     } finally {
       client.release();
     }
@@ -740,9 +734,9 @@ export const DoctorsController = {
       await client.query('DELETE FROM doctor_locations WHERE id::text = $1', [locationId]);
       await client.query('COMMIT');
       res.json({ message: 'Location deleted successfully' });
-    } catch (err: any) {
+    } catch (err) {
       await client.query('ROLLBACK');
-      res.status(500).json({ error: 'Failed to delete location', details: err.message });
+      throw toAppError(err, 'Failed to delete location');
     } finally {
       client.release();
     }
@@ -794,8 +788,8 @@ export const DoctorsController = {
 
       const doctors = await doctorsService.getAllDoctors({ speciality, search, clinic, status });
       res.json({ status: 'success', data: doctors });
-    } catch (err: any) {
-      res.status(500).json({ error: 'Failed to fetch doctors', details: err.message });
+    } catch (err) {
+      throw toAppError(err, 'Failed to fetch doctors');
     }
   },
 
@@ -823,8 +817,8 @@ export const DoctorsController = {
       const hospitalId = typeof hospitalIdParam === 'string' && hospitalIdParam.trim() ? hospitalIdParam.trim() : undefined;
       const settings = await doctorsService.getDoctorSettings(hospitalId);
       res.json(settings);
-    } catch (err: any) {
-      res.status(500).json({ error: err?.message || 'Failed to fetch doctor settings' });
+    } catch (err) {
+      throw toAppError(err, 'Failed to fetch doctor settings');
     }
   },
 
@@ -833,13 +827,8 @@ export const DoctorsController = {
       const parsed = doctorSettingsUpdateSchema.parse(req.body);
       const settings = await doctorsService.updateDoctorSettings(parsed.hospital_id, parsed.prefix);
       res.json(settings);
-    } catch (err: unknown) {
-      if (err instanceof z.ZodError) {
-        res.status(400).json({ error: (err as any).issues[0]?.message || 'Invalid input data' });
-        return;
-      }
-      const message = (err as any)?.message || 'Failed to update doctor settings';
-      res.status(400).json({ error: message });
+    } catch (err) {
+      throw toAppError(err, 'Failed to update doctor settings');
     }
   },
 
@@ -866,24 +855,14 @@ export const DoctorsController = {
         profile_image_url: data.profile_image_url || null,
         podcast_url: data.podcast_url || null,
         gender: data.gender || null,
-        is_active: data.is_active !== undefined ? data.is_active : true,
       };
       const doctor = await doctorsService.createDoctor(cleanData);
       res.status(201).json({ status: 'success', data: doctor });
-    } catch (err: unknown) {
-      if (err instanceof z.ZodError) {
-        res.status(400).json({ error: (err as any).issues[0].message, message: (err as any).issues[0].message });
-        return;
+    } catch (err) {
+      if ((err as { code?: string })?.code === '23505') {
+        throw new BadRequestError('User account or doctor code already exists', { cause: err });
       }
-      if (err instanceof AppError) {
-        res.status(err.statusCode).json({ error: err.message, message: err.message });
-        return;
-      }
-      if (err instanceof Error) {
-        res.status(400).json({ error: err.message, message: err.message });
-        return;
-      }
-      res.status(500).json({ error: 'Failed to create doctor' });
+      throw toAppError(err, 'Failed to create doctor');
     }
   },
 
@@ -915,7 +894,6 @@ export const DoctorsController = {
         profile_image_url: data.profile_image_url || null,
         podcast_url: data.podcast_url || null,
         gender: data.gender || null,
-        is_active: data.is_active !== undefined ? data.is_active : true,
       };
       const doctor = await doctorsService.updateDoctor({ id, ...cleanData });
       if (!doctor) {
@@ -923,20 +901,11 @@ export const DoctorsController = {
         return;
       }
       res.json({ status: 'success', data: doctor });
-    } catch (err: unknown) {
-      if (err instanceof z.ZodError) {
-        res.status(400).json({ error: (err as any).issues[0].message, message: (err as any).issues[0].message });
-        return;
+    } catch (err) {
+      if ((err as { code?: string })?.code === '23505') {
+        throw new BadRequestError('User account or doctor code already exists', { cause: err });
       }
-      if (err instanceof AppError) {
-        res.status(err.statusCode).json({ error: err.message, message: err.message });
-        return;
-      }
-      if (err instanceof Error) {
-        res.status(400).json({ error: err.message, message: err.message });
-        return;
-      }
-      res.status(500).json({ error: 'Failed to update doctor' });
+      throw toAppError(err, 'Failed to update doctor');
     }
   },
 

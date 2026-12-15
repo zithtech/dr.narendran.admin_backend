@@ -1,10 +1,11 @@
 import { Router } from 'express';
-import multer from 'multer';
 import { z } from 'zod';
 
 import { requireAuth } from '@/http/middleware/authenticate.js';
 import { requirePermission } from '@/http/middleware/rbac.middleware.js';
+import { uploadSingle } from '@/http/middleware/uploadSingle.js';
 import { handler } from '@/http/middleware/validate.js';
+import { LAB_REPORT_FILE_TYPES } from '@/modules/chat/fileValidation.js';
 
 import * as reportsController from './labTestReports.controller.js';
 import * as controller from './labTests.controller.js';
@@ -12,9 +13,9 @@ import { createLabTestSchema, listLabTestsSchema, updateLabTestSchema } from './
 
 export const labTestsRouter: Router = Router();
 
-const upload = multer({
-  storage: multer.memoryStorage(),
-  limits: { fileSize: 15 * 1024 * 1024 }, // 15 MB limit
+const uploadFile = uploadSingle('file', {
+  allowed: LAB_REPORT_FILE_TYPES,
+  maxBytes: 15 * 1024 * 1024,
 });
 
 const paramIdSchema = z.object({
@@ -38,20 +39,20 @@ labTestsRouter.get(
 
 labTestsRouter.post(
   '/patient/prescribed/:prescriptionLabTestId/reports',
-  upload.single('file'),
+  uploadFile,
   reportsController.uploadPrescribedLabReport
 );
 
 // Explicit prompt path support
 labTestsRouter.post(
   '/prescribed/:prescriptionLabTestId/report',
-  upload.single('file'),
+  uploadFile,
   reportsController.uploadPrescribedLabReport
 );
 
 labTestsRouter.post(
   '/patient/reports/external',
-  upload.single('file'),
+  uploadFile,
   reportsController.uploadExternalLabReport
 );
 

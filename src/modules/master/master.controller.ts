@@ -3,9 +3,14 @@
 import type { Request, Response } from 'express';
 import { z } from 'zod';
 import { pool } from '@/db/pool.js';
+import { MASTER_ADMIN_ROLE } from '@/modules/users/users.types.js';
+import { ConflictError } from '@/http/errors.js';
+import { toAppError } from '@/http/toAppError.js';
 import { extractRequestOrigin } from '@/utils/portalUrl.js';
 import { masterService } from './master.service.js';
 import { env } from '@/config/env.js';
+
+const DATABASE_NAME_REGEX = /^[a-z_][a-z0-9_]{1,62}$/;
 
 const loginSchema = z.object({
   email: z.string().min(1, 'Email or username is required').trim(),
@@ -13,8 +18,14 @@ const loginSchema = z.object({
 });
 
 const createTenantSchema = z.object({
-  tenantName: z.string().min(2),
-  databaseName: z.string().min(2),
+  tenantName: z.string().trim().min(2),
+  databaseName: z
+    .string()
+    .trim()
+    .regex(
+      DATABASE_NAME_REGEX,
+      'Database name must match ^[a-z_][a-z0-9_]{1,62}$',
+    ),
   status: z.enum(['ACTIVE', 'INACTIVE']).default('ACTIVE'),
 });
 
@@ -104,35 +115,6 @@ export const MasterController = {
           [email],
         );
 
-        // Fallback: if not found in master_admin_users, check user_accounts for admin users
-        if (rows.length === 0) {
-          const fallbackRes = await client.query(
-            `SELECT id, username as name, username as email, role, status, password_hash
-             FROM user_accounts
-             WHERE (LOWER(username) = LOWER($1) OR LOWER(username) = LOWER(REGEXP_REPLACE($1, '\\s+', '', 'g')))
-               AND LOWER(role) IN ('admin', 'super_admin', 'doctor')
-             LIMIT 1`,
-            [email],
-          );
-          if (fallbackRes.rows.length > 0) {
-            rows = fallbackRes.rows;
-          }
-        }
-
-        // Fallback: check admin_users
-        if (rows.length === 0) {
-          const adminUsersRes = await client.query(
-            `SELECT id, username as name, username as email, role, status, password_hash
-             FROM admin_users
-             WHERE LOWER(username) = LOWER($1)
-             LIMIT 1`,
-            [email],
-          );
-          if (adminUsersRes.rows.length > 0) {
-            rows = adminUsersRes.rows;
-          }
-        }
-
         if (rows.length === 0) {
           res.status(401).json({ error: 'Invalid credentials' });
           return;
@@ -161,24 +143,19 @@ export const MasterController = {
         }
 
         const { signAccessToken } = await import('@/modules/auth/tokens.js');
-        const rawRole = (user.role || '').toLowerCase();
-        const role = rawRole === 'super_admin' || rawRole === 'admin' ? 'admin' : rawRole;
         const token = signAccessToken({
           sub: String(user.id),
           email: user.email || 'master@drnarendran.com',
-          role: role as any,
+          role: MASTER_ADMIN_ROLE,
           tokenVersion: 0,
-        });
+        }, { expiresIn: env.WEB_SESSION_EXPIRES_IN });
 
         res.json({ token, role: user.role, name: user.name, email: user.email });
       } finally {
         client.release();
       }
-    } catch (err: any) {
-      if (err instanceof z.ZodError) {
-        return void res.status(400).json({ error: err.issues[0]?.message || 'Invalid request data' });
-      }
-      res.status(400).json({ error: err?.message || 'Invalid request data' });
+    } catch (err) {
+      throw toAppError(err, 'Failed to log in');
     }
   },
 
@@ -198,29 +175,11 @@ export const MasterController = {
         message: 'Tenant created successfully',
         data: result,
       });
-    } catch (err: any) {
-      if (err instanceof z.ZodError) {
-        return void res
-          .status(400)
-          .json({ error: err.issues[0]?.message || 'Invalid input data' });
+    } catch (err) {
+      if ((err as { code?: string })?.code === '23505') {
+        throw new ConflictError(`Database name "${req.body?.databaseName}" already exists. Please choose a different database name.`, { cause: err });
       }
-
-      const statusCode = err.statusCode || (err.code === '23505' ? 409 : 500);
-      const errorMessage =
-        err.code === '23505'
-          ? `Database name "${req.body?.databaseName}" already exists. Please choose a different database name.`
-          : err.message || 'Failed to create tenant';
-
-      if (statusCode >= 500) {
-        console.error('Create tenant failed:', err);
-      } else {
-        console.warn(`Create tenant rejected [${statusCode}]:`, errorMessage);
-      }
-
-      res.status(statusCode).json({
-        error: errorMessage,
-        details: err.details || err.message,
-      });
+      throw toAppError(err, 'Failed to create tenant');
     }
   },
 
@@ -267,10 +226,8 @@ export const MasterController = {
 
       const result = await masterService.updateTenant(id as string, updates);
       res.json({ message: 'Tenant updated', data: result });
-    } catch (err: any) {
-      res
-        .status(400)
-        .json({ error: 'Failed to update tenant', details: err.message });
+    } catch (err) {
+      throw toAppError(err, 'Failed to update tenant');
     }
   },
 
@@ -280,10 +237,8 @@ export const MasterController = {
 
       await masterService.deleteTenant(id);
       res.json({ message: 'Tenant deleted successfully' });
-    } catch (err: any) {
-      res
-        .status(500)
-        .json({ error: 'Failed to delete tenant', details: err.message });
+    } catch (err) {
+      throw toAppError(err, 'Failed to delete tenant');
     }
   },
 
@@ -322,12 +277,8 @@ export const MasterController = {
         status,
       );
       res.status(201).json({ message: 'Admin created successfully', data });
-    } catch (err: any) {
-      if (err.message === 'Admin username already exists') {
-        res.status(400).json({ error: err.message });
-      } else {
-        res.status(400).json({ error: `Failed to create admin: ${err.message}` });
-      }
+    } catch (err) {
+      throw toAppError(err, 'Failed to create admin');
     }
   },
 
@@ -382,13 +333,8 @@ export const MasterController = {
         status,
       );
       res.json({ message: 'Admin updated' });
-    } catch (err: any) {
-      console.error('Error in updateTenantAdmin:', err);
-      if (err.message === 'Admin username already exists') {
-        res.status(400).json({ error: err.message });
-      } else {
-        res.status(400).json({ error: `Failed to update admin: ${err.message}` });
-      }
+    } catch (err) {
+      throw toAppError(err, 'Failed to update admin');
     }
   },
 
@@ -431,10 +377,8 @@ export const MasterController = {
         status,
       );
       res.status(201).json(data);
-    } catch (err: any) {
-      if (err.message === 'Email already exists')
-        return void res.status(400).json({ error: err.message });
-      res.status(500).json({ error: 'Failed to create admin user' });
+    } catch (err) {
+      throw toAppError(err, 'Failed to create admin user');
     }
   },
 
@@ -531,12 +475,8 @@ export const MasterController = {
       const { token, password } = schema.parse(req.body);
       await masterService.resetPasswordWithToken(token, password);
       res.json({ message: 'Password has been reset successfully.' });
-    } catch (err: any) {
-      if (err.message === 'Invalid or expired token') {
-        return void res.status(400).json({ error: err.message });
-      }
-      console.error(err);
-      res.status(500).json({ error: 'Failed to reset password' });
+    } catch (err) {
+      throw toAppError(err, 'Failed to reset password');
     }
   },
 };

@@ -1,21 +1,19 @@
 import type { Request, Response } from "express";
 
-import { ForbiddenError, ValidationError } from "@/http/errors.js";
+import { pool } from "@/db/pool.js";
+import { ForbiddenError, UnauthorizedError, ValidationError } from "@/http/errors.js";
+import { toAppError } from "@/http/toAppError.js";
+import { patientTimelinesService } from "@/modules/patient_timelines/patientTimelines.service.js";
 
-import { PrescriptionTemplatesService } from "../prescription_templates/prescription_templates.service.js";
 import { prescriptionsService } from "./prescriptions.service.js";
 
 /**
- * Body of a failed create / update. A missing or invalid required field puts
- * its message in `error`, which the admin app shows, and names the field;
- * other failures keep the generic message. `details` is the message as before.
+ * Body of a create / update rejected for a missing or invalid field. The admin
+ * app shows `error` and uses `field` to highlight the input.
  */
-function prescriptionErrorBody(fallback: string, err: any) {
-  if (err instanceof ValidationError) {
-    const field = (err.details as { field?: string } | undefined)?.field;
-    return { error: err.message, details: err.message, ...(field ? { field } : {}) };
-  }
-  return { error: fallback, details: err?.message };
+function prescriptionErrorBody(err: ValidationError) {
+  const field = (err.details as { field?: string } | undefined)?.field;
+  return { error: err.message, details: err.message, ...(field ? { field } : {}) };
 }
 
 export const PrescriptionsController = {
@@ -52,8 +50,8 @@ export const PrescriptionsController = {
         offset,
       });
       res.json({ status: "success", data: prescriptions });
-    } catch (err: any) {
-      res.status(500).json({ error: "Failed to fetch prescriptions", details: err.message });
+    } catch (err) {
+      throw toAppError(err, "Failed to fetch prescriptions");
     }
   },
 
@@ -65,8 +63,8 @@ export const PrescriptionsController = {
       const patient_id = typeof req.query["patient_id"] === "string" ? req.query["patient_id"] : undefined;
       const prescriptions = await prescriptionsService.getPrescriptions({ user_id, patient_id, tab: "history" });
       res.json({ status: "success", data: prescriptions });
-    } catch (err: any) {
-      res.status(500).json({ error: "Failed to fetch prescription history", details: err.message });
+    } catch (err) {
+      throw toAppError(err, "Failed to fetch prescription history");
     }
   },
 
@@ -79,8 +77,8 @@ export const PrescriptionsController = {
       }
       const prescriptions = await prescriptionsService.getPrescriptions({ patient_id: patientId });
       res.json({ status: "success", data: prescriptions });
-    } catch (err: any) {
-      res.status(500).json({ error: "Failed to fetch patient prescriptions", details: err.message });
+    } catch (err) {
+      throw toAppError(err, "Failed to fetch patient prescriptions");
     }
   },
 
@@ -93,8 +91,8 @@ export const PrescriptionsController = {
       }
       const prescriptions = await prescriptionsService.getPrescriptions({ appointment_id: appointmentId });
       res.json({ status: "success", data: prescriptions });
-    } catch (err: any) {
-      res.status(500).json({ error: "Failed to fetch appointment prescriptions", details: err.message });
+    } catch (err) {
+      throw toAppError(err, "Failed to fetch appointment prescriptions");
     }
   },
 
@@ -120,12 +118,8 @@ export const PrescriptionsController = {
       }
 
       res.json({ status: "success", data: prescription });
-    } catch (err: any) {
-      if (err?.statusCode === 403) {
-        res.status(403).json({ error: err.message });
-        return;
-      }
-      res.status(500).json({ error: "Failed to fetch prescription details", details: err.message });
+    } catch (err) {
+      throw toAppError(err, "Failed to fetch prescription details");
     }
   },
 
@@ -148,12 +142,8 @@ export const PrescriptionsController = {
 
       const medicines = await prescriptionsService.getMedicinesByPrescriptionId(id);
       res.json({ status: "success", data: medicines });
-    } catch (err: any) {
-      if (err?.statusCode === 403) {
-        res.status(403).json({ error: err.message });
-        return;
-      }
-      res.status(500).json({ error: "Failed to fetch medicines", details: err.message });
+    } catch (err) {
+      throw toAppError(err, "Failed to fetch medicines");
     }
   },
 
@@ -162,8 +152,12 @@ export const PrescriptionsController = {
       const actorUserId = (req as any).user?.id;
       const created = await prescriptionsService.createPrescription(req.body, actorUserId);
       res.status(201).json({ status: "success", data: created });
-    } catch (err: any) {
-      res.status(400).json(prescriptionErrorBody("Failed to create prescription", err));
+    } catch (err) {
+      if (err instanceof ValidationError) {
+        res.status(400).json(prescriptionErrorBody(err));
+        return;
+      }
+      throw toAppError(err, "Failed to create prescription");
     }
   },
 
@@ -176,8 +170,12 @@ export const PrescriptionsController = {
       }
       const updated = await prescriptionsService.updatePrescription(id, req.body);
       res.json({ status: "success", data: updated });
-    } catch (err: any) {
-      res.status(400).json(prescriptionErrorBody("Failed to update prescription", err));
+    } catch (err) {
+      if (err instanceof ValidationError) {
+        res.status(400).json(prescriptionErrorBody(err));
+        return;
+      }
+      throw toAppError(err, "Failed to update prescription");
     }
   },
 
@@ -188,6 +186,19 @@ export const PrescriptionsController = {
         res.status(400).json({ error: "Invalid prescription ID" });
         return;
       }
+      const prescription = await prescriptionsService.getPrescriptionById(id);
+      if (!prescription) {
+        res.status(404).json({ error: "Prescription not found" });
+        return;
+      }
+      const user = (req as any).user;
+      if (!user) {
+        throw new UnauthorizedError("Authentication required.");
+      }
+      const isAuthorized = await prescriptionsService.canAccessPrescription(user.id, user.rbacRole || user.role, prescription);
+      if (!isAuthorized) {
+        throw new ForbiddenError("You do not have permission to view this prescription.");
+      }
       const { pdfBuffer, filename } = await prescriptionsService.generatePrescriptionPdf(id);
       const disposition = req.query["inline"] === "true" ? "inline" : "attachment";
       const safeFilename = filename.replace(/["\r\n]/g, "");
@@ -195,8 +206,8 @@ export const PrescriptionsController = {
       res.setHeader("Content-Disposition", `${disposition}; filename="${safeFilename}"`);
       res.setHeader("Access-Control-Expose-Headers", "Content-Disposition");
       res.send(pdfBuffer);
-    } catch (err: any) {
-      res.status(500).json({ error: "Failed to generate prescription PDF", details: err.message });
+    } catch (err) {
+      throw toAppError(err, "Failed to generate prescription PDF");
     }
   },
 
@@ -207,34 +218,102 @@ export const PrescriptionsController = {
         res.status(400).json({ error: "Invalid prescription ID" });
         return;
       }
+      const prescription = await prescriptionsService.getPrescriptionById(id);
+      if (!prescription) {
+        res.status(404).json({ error: "Prescription not found" });
+        return;
+      }
+      const user = (req as any).user;
+      if (!user) {
+        throw new UnauthorizedError("Authentication required.");
+      }
+      const isAuthorized = await prescriptionsService.canAccessPrescription(user.id, user.rbacRole || user.role, prescription);
+      if (!isAuthorized) {
+        throw new ForbiddenError("You do not have permission to view this prescription.");
+      }
       const html = await prescriptionsService.generatePrescriptionHtml(id);
       res.setHeader("Content-Type", "text/html");
       res.send(html);
-    } catch (err: any) {
-      res.status(500).json({ error: "Failed to generate prescription HTML", details: err.message });
+    } catch (err) {
+      throw toAppError(err, "Failed to generate prescription HTML");
     }
   },
 
   async renderHtmlToPdf(req: Request, res: Response) {
     try {
-      const rawHtml = typeof req.body?.html === 'string' ? req.body.html : '';
-      if (!rawHtml || !rawHtml.trim()) {
-        res.status(400).json({ error: "HTML content is required to render PDF" });
+      if (req.body?.html !== undefined) {
+        res.status(400).json({
+          error: "Raw HTML rendering is not permitted. Only server-managed templates may be rendered.",
+        });
         return;
       }
-      const html = rawHtml.replace(/\bDr\.?\s+Dr\.?\s+/gi, 'Dr. ');
-      const rawFilename = typeof req.body?.filename === 'string' && req.body.filename.trim()
-        ? req.body.filename.trim()
-        : 'clinical_dossier.pdf';
-      const safeFilename = rawFilename.replace(/["\r\n]/g, "");
 
-      const pdfBuffer = await PrescriptionTemplatesService.generatePdfBuffer(html);
-      res.setHeader("Content-Type", "application/pdf");
-      res.setHeader("Content-Disposition", `attachment; filename="${safeFilename}"`);
-      res.setHeader("Access-Control-Expose-Headers", "Content-Disposition");
-      res.send(pdfBuffer);
-    } catch (err: any) {
-      res.status(500).json({ error: "Failed to render PDF", details: err.message });
+      const prescriptionId = typeof req.body?.prescriptionId === "string" ? req.body.prescriptionId.trim() : "";
+      const patientId = typeof req.body?.patientId === "string" ? req.body.patientId.trim() : "";
+      const user = (req as any).user;
+
+      if (prescriptionId) {
+        const prescription = await prescriptionsService.getPrescriptionById(prescriptionId);
+        if (!prescription) {
+          res.status(404).json({ error: "Prescription not found" });
+          return;
+        }
+        if (user) {
+          const isAuthorized = await prescriptionsService.canAccessPrescription(
+            user.id,
+            user.rbacRole || user.role,
+            prescription,
+          );
+          if (!isAuthorized) {
+            throw new ForbiddenError("You do not have permission to view this prescription.");
+          }
+        }
+        const { pdfBuffer, filename } = await prescriptionsService.generatePrescriptionPdf(prescriptionId);
+        const rawFilename =
+          typeof req.body?.filename === "string" && req.body.filename.trim()
+            ? req.body.filename.trim()
+            : filename;
+        const safeFilename = rawFilename.replace(/["\r\n]/g, "");
+        res.setHeader("Content-Type", "application/pdf");
+        res.setHeader("Content-Disposition", `attachment; filename="${safeFilename}"`);
+        res.setHeader("Access-Control-Expose-Headers", "Content-Disposition");
+        res.send(pdfBuffer);
+        return;
+      }
+
+      if (patientId) {
+        const userRole = String(user?.role || "").toLowerCase();
+        if (userRole === "patient" && user?.id) {
+          const ownership = await pool.query(
+            `SELECT 1 FROM patients
+              WHERE (id::text = $1 OR user_account_id::text = $1 OR user_id::text = $1)
+                AND (id::text = $2 OR user_account_id::text = $2 OR user_id::text = $2)
+              LIMIT 1`,
+            [patientId, String(user.id)],
+          );
+          if (ownership.rows.length === 0) {
+            throw new ForbiddenError("You do not have permission to export this patient dossier.");
+          }
+        }
+
+        const pdfBuffer = await patientTimelinesService.getPatientHistoryPdf(patientId);
+        const rawFilename =
+          typeof req.body?.filename === "string" && req.body.filename.trim()
+            ? req.body.filename.trim()
+            : `Clinical_Dossier_${patientId.slice(0, 8)}.pdf`;
+        const safeFilename = rawFilename.replace(/["\r\n]/g, "");
+        res.setHeader("Content-Type", "application/pdf");
+        res.setHeader("Content-Disposition", `attachment; filename="${safeFilename}"`);
+        res.setHeader("Access-Control-Expose-Headers", "Content-Disposition");
+        res.send(pdfBuffer);
+        return;
+      }
+
+      res.status(400).json({
+        error: "A server template identifier (patientId or prescriptionId) is required.",
+      });
+    } catch (err) {
+      throw toAppError(err, "Failed to render PDF");
     }
   },
 };

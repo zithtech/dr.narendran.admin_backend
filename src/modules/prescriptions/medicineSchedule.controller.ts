@@ -43,6 +43,7 @@ export class MedicineScheduleController {
   }
 
   static async checkReminders(req: Request, res: Response): Promise<void> {
+    if (!req.user) throw new UnauthorizedError('Authentication required.');
     const { medicineDoseSchedulerService } = await import('./medicineDoseScheduler.service.js');
     const stats = await medicineDoseSchedulerService.runSchedulerCycle();
     res.status(200).json({ status: 'success', data: stats });

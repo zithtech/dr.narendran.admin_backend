@@ -132,6 +132,6 @@ export async function requestOtp(
   _req: Request,
   res: Response,
 ): Promise<void> {
-  const otp = await authService.requestOtp(input.body);
-  res.status(200).json({ message: 'OTP sent successfully', otp, devOtp: otp });
+  await authService.requestOtp(input.body);
+  res.status(200).json({ message: 'OTP sent successfully' });
 }

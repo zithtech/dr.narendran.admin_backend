@@ -8,6 +8,8 @@ import {
   ValidationError,
 } from '@/http/errors.js';
 
+import { rbacService } from '@/modules/rbac/rbac.service.js';
+
 import {isNotificationCategory} from './notification.categories.js';
 import {notificationPreferences} from './notification.preferences.js';
 import {publishNotificationEvent} from './notification.realtime.js';
@@ -57,6 +59,47 @@ function parseWithValidation<T>(schema: z.ZodType<T>, data: unknown): T {
   return result.data;
 }
 
+/**
+ * Who may push an arbitrary title/body to another user (POST /notifications/send).
+ *
+ *  - Patients: never. Free-text pushes from a patient account to other users are a
+ *    phishing vector.
+ *  - Doctors: only to a PATIENT associated with them (unchanged rule).
+ *  - Everyone else (admin and staff roles): only with an explicit RBAC grant -
+ *    `create` on PATIENT_SUPPORT to notify a patient, on DOCTOR_SUPPORT to notify a
+ *    doctor (general SUPPORT also qualifies). Super-admin / system roles pass via
+ *    RBAC full access. The coarse role alone is never enough.
+ */
+async function assertCanSendNotification(
+  user: NonNullable<Request['user']>,
+  recipientType: 'PATIENT' | 'DOCTOR',
+  recipientId: string,
+): Promise<void> {
+  const roleName = (user.rbacRole || user.role || '').trim();
+
+  // Checked explicitly, before RBAC: patient roles get SUPPORT create by default
+  // (to raise their own tickets), which must not let them push to other users.
+  if (user.role === 'patient') {
+    throw new ForbiddenError('You are not authorized to send notifications.');
+  }
+
+  if (user.role === 'doctor') {
+    const isAuthorized =
+      recipientType === 'PATIENT' &&
+      (await notificationRepository.isDoctorAssociatedWithPatient(user.id, recipientId));
+    if (!isAuthorized) {
+      throw new ForbiddenError('You are not authorized to send notifications to this recipient.');
+    }
+    return;
+  }
+
+  const moduleSlug = recipientType === 'DOCTOR' ? 'DOCTOR_SUPPORT' : 'PATIENT_SUPPORT';
+  const allowed = await rbacService.hasPermission(roleName, moduleSlug, 'create', ['SUPPORT']);
+  if (!allowed) {
+    throw new ForbiddenError('You do not have permission to send notifications.');
+  }
+}
+
 export const notificationController = {
   /**
    * Send notification to a specific patient or doctor.
@@ -68,38 +111,7 @@ export const notificationController = {
     }
 
     const input = parseWithValidation(sendNotificationSchema, req.body);
-
-    // If requester is a DOCTOR, enforce authorization: doctor can only notify patients associated with them
-    if (req.user.role === 'doctor') {
-      const isAuthorized =
-        await notificationRepository.isDoctorAssociatedWithPatient(
-          req.user.id,
-          input.recipientId,
-        );
-      if (!isAuthorized) {
-        throw new ForbiddenError(
-          'You are not authorized to send notifications to this patient',
-        );
-      }
-    } else if (req.user.role === 'patient') {
-      if (input.recipientType === 'PATIENT') {
-        throw new ForbiddenError(
-          'Patients cannot send notifications to other patients',
-        );
-      }
-      if (input.recipientType === 'DOCTOR') {
-        const isAuthorized =
-          await notificationRepository.isDoctorAssociatedWithPatient(
-            input.recipientId,
-            req.user.id,
-          );
-        if (!isAuthorized) {
-          throw new ForbiddenError(
-            'You are not authorized to send notifications to this doctor',
-          );
-        }
-      }
-    }
+    await assertCanSendNotification(req.user, input.recipientType, input.recipientId);
 
     let result;
     if (input.recipientType === 'PATIENT') {

@@ -1,4 +1,5 @@
-import { s3Service } from '@/modules/s3/s3.service.js';
+
+import { signStoredUrl } from '@/modules/s3/signStoredUrl.js';
 
 import * as repo from './medicalTimeline.repository.js';
 import type {
@@ -57,21 +58,7 @@ export function calculateAge(dobStr: string | null | undefined, today = new Date
 async function signUrl(
   urlOrKey: string | null | undefined,
 ): Promise<string | undefined> {
-  if (!urlOrKey) return undefined;
-  if (urlOrKey.includes('amazonaws.com')) {
-    try {
-      const parts = urlOrKey.split('.amazonaws.com/');
-      if (parts[1]) {
-        const key = parts[1].split('?')[0];
-        if (key) {
-          return await s3Service.getReadUrl(decodeURIComponent(key), 86400);
-        }
-      }
-    } catch {
-      return urlOrKey;
-    }
-  }
-  return urlOrKey;
+  return (await signStoredUrl(urlOrKey)) ?? undefined;
 }
 
 export class MedicalSummaryService {

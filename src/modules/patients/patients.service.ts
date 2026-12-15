@@ -3,6 +3,7 @@ import { isActiveDoctorStatus } from '@/modules/doctors/doctorStatus.js';
 import { s3Service } from '@/modules/s3/s3.service.js';
 import { normalizeProfileImageReference } from './patientProfileImage.service.js';
 import { ConflictError, ValidationError } from '@/http/errors.js';
+import { validateEntityUserAccountLink } from '@/modules/user_accounts/userAccountLink.js';
 import {
   findPatientByPhoneNumber,
   normalizePhoneNumber,
@@ -385,6 +386,14 @@ export class PatientsService {
       await ensurePatientColumns(client);
       await client.query('BEGIN');
 
+      await validateEntityUserAccountLink(client, {
+        userAccountId: data.user_account_id,
+        required: true,
+        expectedRole: 'PATIENT',
+        entityTable: 'patients',
+        entityLabel: 'patient',
+      });
+
       if (data.phone) {
         const normalizedPhone = normalizePhoneNumber(data.phone);
         if (normalizedPhone) {
@@ -556,6 +565,14 @@ export class PatientsService {
     const client = await pool.connect();
     try {
       await ensurePatientColumns(client);
+      await validateEntityUserAccountLink(client, {
+        userAccountId: data.user_account_id,
+        required: false,
+        expectedRole: 'PATIENT',
+        entityTable: 'patients',
+        entityLabel: 'patient',
+        excludeEntityId: data.id,
+      });
 
       if (data.phone) {
         const normalizedPhone = normalizePhoneNumber(data.phone);

@@ -3,7 +3,7 @@
 import type { Request, Response } from 'express';
 import { z } from 'zod';
 import { pool } from '@/db/pool.js';
-import { extractRequestOrigin } from '@/utils/portalUrl.js';
+import { extractRequestUrlContext } from '@/utils/portalUrl.js';
 import { masterService } from './master.service.js';
 import { env } from '@/config/env.js';
 
@@ -504,9 +504,7 @@ export const MasterController = {
     });
     try {
       const { email } = schema.parse(req.body);
-      await masterService.generatePasswordResetToken(email, {
-        requestOrigin: extractRequestOrigin(req),
-      });
+      await masterService.generatePasswordResetToken(email, extractRequestUrlContext(req));
       res.json({ message: 'If the email exists, a reset link has been sent.' });
     } catch (err: any) {
       if (err.message === 'User not found or inactive') {

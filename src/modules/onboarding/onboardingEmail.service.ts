@@ -7,6 +7,7 @@ import {
   onboardingEmailSubject,
   type OnboardingLoginMethod,
 } from '@/templates/onboardingEmail.js';
+import { resolveAppBaseUrl } from '@/utils/portalUrl.js';
 
 import { deleteInitialCredential, loadInitialCredential } from './onboardingCredential.js';
 import { sendOnboardingMail } from './onboardingEmail.mailer.js';
@@ -36,7 +37,6 @@ const BASE_RETRY_SECONDS = 5 * 60;
 const MAX_RETRY_SECONDS = 6 * 60 * 60;
 const MAX_ERROR_LENGTH = 500;
 const DEFAULT_HOSPITAL_NAME = 'Dr. Narendran HMS';
-const DEFAULT_PORTAL_URL = 'http://localhost:5173';
 
 const EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
@@ -129,9 +129,7 @@ export function retryDelaySeconds(attempts: number): number {
 export function resolvePortalUrl(origin?: string | null): string {
   const configured = env.HMS_PORTAL_URL.trim();
   if (configured) return configured.replace(/\/+$/, '');
-  const requested = (origin ?? '').trim().replace(/\/+$/, '');
-  if (requested && env.CORS_ORIGIN_LIST.includes(requested)) return requested;
-  return DEFAULT_PORTAL_URL;
+  return resolveAppBaseUrl({ requestOrigin: origin || undefined });
 }
 
 function describeError(err: unknown): string {

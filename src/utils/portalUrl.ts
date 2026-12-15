@@ -5,6 +5,7 @@ import { env } from '@/config/env.js';
 export interface PortalUrlContext {
   requestOrigin?: string | undefined;
   portalBaseUrl?: string | undefined;
+  requestHostOrigin?: string | undefined;
 }
 
 const LOCAL_HOSTNAMES = new Set(['localhost', '127.0.0.1', '0.0.0.0', '::1', '[::1]']);
@@ -40,6 +41,13 @@ export function isLocalOrigin(origin: string): boolean {
 /**
  * Extracts the browser origin (`Origin` or `Referer`) from an Express request.
  */
+function firstHeaderToken(value: string | string[] | undefined): string | undefined {
+  const raw = Array.isArray(value) ? value[0] : value;
+  if (typeof raw !== 'string') return undefined;
+  const first = raw.split(',')[0]?.trim();
+  return first || undefined;
+}
+
 export function extractRequestOrigin(req: Pick<Request, 'headers'>): string | undefined {
   const originHeader = Array.isArray(req.headers.origin)
     ? req.headers.origin[0]
@@ -54,16 +62,80 @@ export function extractRequestOrigin(req: Pick<Request, 'headers'>): string | un
 }
 
 /**
+ * Extracts the server host origin from trusted proxy headers (`X-Forwarded-Host`
+ * / `X-Forwarded-Proto` when `TRUST_PROXY_HOPS > 0`) or falls back to `Host`.
+ */
+export function extractRequestHostOrigin(
+  req: Pick<Request, 'headers'> & { protocol?: string },
+): string | undefined {
+  const trustedProxy = env.TRUST_PROXY_HOPS > 0;
+  const host =
+    (trustedProxy ? firstHeaderToken(req.headers['x-forwarded-host']) : undefined) ||
+    firstHeaderToken(req.headers.host);
+  if (!host) return undefined;
+
+  const forwardedProto = trustedProxy
+    ? firstHeaderToken(req.headers['x-forwarded-proto'])?.toLowerCase()
+    : undefined;
+  const hostNameOnly = host.replace(/^\[|\]$/g, '').split(':')[0]?.toLowerCase() ?? '';
+  const isLocalHost =
+    hostNameOnly === 'localhost' ||
+    hostNameOnly === '127.0.0.1' ||
+    hostNameOnly === '::1' ||
+    hostNameOnly.endsWith('.localhost');
+
+  const proto =
+    forwardedProto === 'http' || forwardedProto === 'https'
+      ? forwardedProto
+      : req.protocol === 'https'
+        ? 'https'
+        : isLocalHost
+          ? 'http'
+          : 'https';
+
+  return normalizeHttpOrigin(`${proto}://${host}`);
+}
+
+export function extractRequestUrlContext(
+  req: Pick<Request, 'headers'> & { protocol?: string },
+): PortalUrlContext {
+  return {
+    requestOrigin: extractRequestOrigin(req),
+    requestHostOrigin: extractRequestHostOrigin(req),
+  };
+}
+
+/**
  * Origins that links (login, invitation, password-reset) may point to.
  * Only server configuration decides this: CLIENT_PORTAL_BASE_URL, CLIENT_APP_URL
  * and CORS_ORIGINS. Outside production, local origins (localhost etc.) are also
  * accepted so dev servers on any port keep working.
  */
-export function isAllowedLinkOrigin(origin: string): boolean {
-  const configured = [env.CLIENT_PORTAL_BASE_URL, env.CLIENT_APP_URL, ...env.CORS_ORIGIN_LIST]
+function getConfiguredOrigins(): string[] {
+  return [
+    env.PROD_APP_URL,
+    env.CLIENT_PORTAL_BASE_URL,
+    env.CLIENT_APP_URL,
+    env.APP_URL,
+    env.FRONTEND_URL,
+    env.HMS_PORTAL_URL,
+    env.LOCAL_APP_URL,
+    ...env.CORS_ORIGIN_LIST,
+  ]
     .map((value) => normalizeHttpOrigin(value))
     .filter((value): value is string => Boolean(value));
+}
+
+function isSameTrustedProxyOrigin(origin: string, context?: PortalUrlContext): boolean {
+  if (env.TRUST_PROXY_HOPS <= 0) return false;
+  const trustedHostOrigin = normalizeHttpOrigin(context?.requestHostOrigin);
+  return Boolean(trustedHostOrigin && trustedHostOrigin === origin);
+}
+
+export function isAllowedLinkOrigin(origin: string, context?: PortalUrlContext): boolean {
+  const configured = getConfiguredOrigins();
   if (configured.includes(origin)) return true;
+  if (isSameTrustedProxyOrigin(origin, context)) return true;
   return !env.IS_PRODUCTION && isLocalOrigin(origin);
 }
 
@@ -82,35 +154,53 @@ export function resolveAppBaseUrl(context?: PortalUrlContext): string {
     normalizeHttpOrigin(context?.requestOrigin),
   ];
   const activeOrigin = candidates.find(
-    (origin): origin is string => Boolean(origin) && isAllowedLinkOrigin(origin as string),
+    (origin): origin is string => Boolean(origin) && isAllowedLinkOrigin(origin as string, context),
   );
 
   if (activeOrigin) {
     return activeOrigin;
   }
 
-  const envPortalUrl = normalizeHttpOrigin(env.CLIENT_PORTAL_BASE_URL);
-  const envAppUrl = normalizeHttpOrigin(env.CLIENT_APP_URL);
+  const configuredUrls = [
+    normalizeHttpOrigin(env.PROD_APP_URL),
+    normalizeHttpOrigin(env.CLIENT_PORTAL_BASE_URL),
+    normalizeHttpOrigin(env.CLIENT_APP_URL),
+    normalizeHttpOrigin(env.APP_URL),
+    normalizeHttpOrigin(env.FRONTEND_URL),
+    normalizeHttpOrigin(env.HMS_PORTAL_URL),
+  ].filter((value): value is string => Boolean(value));
+
+  const envLocalUrl = normalizeHttpOrigin(env.LOCAL_APP_URL);
   const corsOrigins = env.CORS_ORIGIN_LIST
     .map((origin) => normalizeHttpOrigin(origin))
     .filter((origin): origin is string => Boolean(origin));
 
+  const nonLocalConfigured = configuredUrls.find((origin) => !isLocalOrigin(origin));
+  const localConfigured =
+    (envLocalUrl && isLocalOrigin(envLocalUrl) ? envLocalUrl : undefined) ||
+    configuredUrls.find((origin) => isLocalOrigin(origin));
+
   const nonLocalCors = corsOrigins.find((origin) => !isLocalOrigin(origin));
   const localCors = corsOrigins.find((origin) => isLocalOrigin(origin));
 
-  if (env.IS_PRODUCTION) {
-    if (envPortalUrl && !isLocalOrigin(envPortalUrl)) return envPortalUrl;
-    if (envAppUrl && !isLocalOrigin(envAppUrl)) return envAppUrl;
+  const requestHostOrigin = normalizeHttpOrigin(context?.requestHostOrigin);
+  const isLiveRuntime =
+    env.IS_PRODUCTION || Boolean(requestHostOrigin && !isLocalOrigin(requestHostOrigin));
+
+  if (isLiveRuntime) {
+    if (nonLocalConfigured) return nonLocalConfigured;
     if (nonLocalCors) return nonLocalCors;
-    return envPortalUrl || envAppUrl || corsOrigins[0] || 'http://localhost:5173';
+    if (env.TRUST_PROXY_HOPS > 0 && requestHostOrigin && !isLocalOrigin(requestHostOrigin)) {
+      return requestHostOrigin;
+    }
+    return localConfigured || envLocalUrl || corsOrigins[0] || 'http://localhost:5173';
   }
 
   // Local / non-production environment without active request origin
-  if (envPortalUrl && isLocalOrigin(envPortalUrl)) return envPortalUrl;
-  if (envAppUrl && isLocalOrigin(envAppUrl)) return envAppUrl;
+  if (localConfigured) return localConfigured;
   if (localCors) return localCors;
 
-  return envPortalUrl || envAppUrl || nonLocalCors || 'http://localhost:5173';
+  return nonLocalConfigured || nonLocalCors || envLocalUrl || 'http://localhost:5173';
 }
 
 export function resolveClientPortalBaseUrl(context?: PortalUrlContext): string {

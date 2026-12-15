@@ -10,7 +10,7 @@ import {
   generatePasswordResetEmailText,
 } from '@/templates/passwordResetEmail.js';
 import { settingsService } from '@/modules/settings/settings.service.js';
-import { resolveAppBaseUrl } from '@/utils/portalUrl.js';
+import { type PortalUrlContext, resolveAppBaseUrl } from '@/utils/portalUrl.js';
 
 export function validatePasswordStrength(password: string): { isValid: boolean; errors: string[] } {
   const errors: string[] = [];
@@ -558,7 +558,9 @@ export class TenantAuthService {
         );
 
         // Build reset URL based on active environment (local vs production)
-        const cleanOrigin = resolveAppBaseUrl({ requestOrigin: origin }).replace(/\/+$/, '');
+        const urlContext: PortalUrlContext =
+          typeof origin === 'string' ? { requestOrigin: origin } : origin || {};
+        const cleanOrigin = resolveAppBaseUrl(urlContext).replace(/\/+$/, '');
         const resetUrl = `${cleanOrigin}/reset-password?token=${token}`;
 
         // Retrieve hospital branding settings (Hospital Name and Logo)

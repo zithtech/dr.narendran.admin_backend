@@ -1,6 +1,7 @@
 import { pool } from '@/db/pool.js';
 import { ConflictError } from '@/http/errors.js';
 import { s3Service } from '@/modules/s3/s3.service.js';
+import { validateEntityUserAccountLink } from '@/modules/user_accounts/userAccountLink.js';
 import { isActiveDoctorStatus } from './doctorStatus.js';
 
 export async function signProfileUrl(url?: string | null): Promise<string | null> {
@@ -596,6 +597,14 @@ export class DoctorsService {
       await ensureDoctorColumns(client);
       await client.query('BEGIN');
 
+      await validateEntityUserAccountLink(client, {
+        userAccountId: data.user_account_id,
+        required: true,
+        expectedRole: 'DOCTOR',
+        entityTable: 'doctors',
+        entityLabel: 'doctor',
+      });
+
       let targetHospitalId = data.hospital_id;
       if (!targetHospitalId) {
         const defHosp = await client.query(`SELECT id FROM hospitals ORDER BY created_at ASC LIMIT 1`);
@@ -733,6 +742,14 @@ export class DoctorsService {
     const client = await pool.connect();
     try {
       await ensureDoctorColumns(client);
+      await validateEntityUserAccountLink(client, {
+        userAccountId: data.user_account_id,
+        required: false,
+        expectedRole: 'DOCTOR',
+        entityTable: 'doctors',
+        entityLabel: 'doctor',
+        excludeEntityId: data.id,
+      });
       const clinicAddress =
         data.clinic_address !== undefined
           ? data.clinic_address

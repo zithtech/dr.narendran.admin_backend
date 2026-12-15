@@ -31,8 +31,8 @@ settingsRouter.get('/profile', SettingsController.getSettings);
 
 // Hospital name and logo. Same modules the Settings page checks; the permission
 // is checked before the uploaded file is read.
-const canUpdateSettings = requirePermission('SETTINGS', 'update', ['USERS', 'ROLES']);
-const canDeleteSettings = requirePermission('SETTINGS', 'delete', ['USERS', 'ROLES']);
+const canUpdateSettings = requirePermission('SETTINGS', 'update');
+const canDeleteSettings = requirePermission('SETTINGS', 'delete');
 
 settingsRouter.put('/profile', canUpdateSettings, SettingsController.updateProfile);
 settingsRouter.post('/logo', canUpdateSettings, upload.single('logo'), SettingsController.uploadLogo);

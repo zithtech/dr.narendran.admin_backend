@@ -128,43 +128,44 @@ export function requirePermission(
 }
 
 /**
- * Allows mobile/portal patients performing self-service actions (ownership checked by controller)
- * while strictly enforcing dynamic RBAC permissions for all staff/doctor/admin roles.
+ * Enforces dynamic RBAC permissions consistently for all roles, including patients.
  */
 export function requirePermissionOrPatient(
   moduleSlug: string,
   action: RbacAction,
   alternateSlugs?: string[]
 ): RequestHandler {
+  return requirePermission(moduleSlug, action, alternateSlugs);
+}
+
+
+/**
+ * Passes when the role holds ANY of the listed grants, each checked on its own
+ * module. Unlike `requirePermission`'s alternate slugs (used only when the
+ * primary module has no grant at all), a configured row on one module here
+ * never blocks a grant on another. For endpoints that genuinely belong to two
+ * modules, such as the medicine Excel import offered by both Pharmacy and
+ * Medicine Inventory.
+ */
+export function requireAnyPermission(
+  grants: readonly (readonly [moduleSlug: string, action: RbacAction])[],
+): RequestHandler {
   return (req, _res, next) => {
     void (async () => {
       try {
         const user = await resolveAuthenticatedUser(req);
-        const rawUpper = (user.rbacRole || user.role || '').trim().toUpperCase();
-        if (user.role === 'patient' && rawUpper === 'PATIENT') {
-          next();
-          return;
-        }
-
         const roleName = user.rbacRole || user.role;
-        const allowed = await rbacService.hasPermission(
-          roleName,
-          moduleSlug,
-          action,
-          alternateSlugs
-        );
-
-        if (!allowed) {
-          throw new ForbiddenError(
-            `You do not have ${action} permission for ${moduleSlug}.`
-          );
+        for (const [moduleSlug, action] of grants) {
+          if (await rbacService.hasPermission(roleName, moduleSlug, action)) {
+            next();
+            return;
+          }
         }
-
-        next();
+        const wanted = grants.map(([m, a]) => `${a} on ${m}`).join(' or ');
+        throw new ForbiddenError(`You need ${wanted} permission.`);
       } catch (error) {
         next(error);
       }
     })();
   };
 }
-

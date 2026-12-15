@@ -27,12 +27,12 @@ doctorsRouter.put('/me/locations/:id', requireAuth, DoctorsController.updateLoca
 doctorsRouter.delete('/me/locations/:id', requireAuth, DoctorsController.deleteLocation);
 doctorsRouter.put('/me/locations/:id/primary', requireAuth, DoctorsController.setPrimaryLocation);
 
-// Admin Doctor Locations Management (Requires RBAC Permission for Location Management or Doctors)
-doctorsRouter.get('/:doctorId/locations/all', requireAuth, requirePermission('LOCATIONS', 'read', ['DOCTORS']), DoctorsController.adminGetDoctorLocations);
-doctorsRouter.post('/:doctorId/locations', requireAuth, requirePermission('LOCATIONS', 'create', ['DOCTORS']), DoctorsController.adminCreateDoctorLocation);
-doctorsRouter.put('/:doctorId/locations/:locationId', requireAuth, requirePermission('LOCATIONS', 'update', ['DOCTORS']), DoctorsController.adminUpdateDoctorLocation);
-doctorsRouter.delete('/:doctorId/locations/:locationId', requireAuth, requirePermission('LOCATIONS', 'delete', ['DOCTORS']), DoctorsController.adminDeleteDoctorLocation);
-doctorsRouter.put('/:doctorId/locations/:locationId/primary', requireAuth, requirePermission('LOCATIONS', 'update', ['DOCTORS']), DoctorsController.adminSetPrimaryLocation);
+// Admin Doctor Locations Management (Requires RBAC Permission for Location Management)
+doctorsRouter.get('/:doctorId/locations/all', requireAuth, requirePermission('LOCATIONS', 'read'), DoctorsController.adminGetDoctorLocations);
+doctorsRouter.post('/:doctorId/locations', requireAuth, requirePermission('LOCATIONS', 'create'), DoctorsController.adminCreateDoctorLocation);
+doctorsRouter.put('/:doctorId/locations/:locationId', requireAuth, requirePermission('LOCATIONS', 'update'), DoctorsController.adminUpdateDoctorLocation);
+doctorsRouter.delete('/:doctorId/locations/:locationId', requireAuth, requirePermission('LOCATIONS', 'delete'), DoctorsController.adminDeleteDoctorLocation);
+doctorsRouter.put('/:doctorId/locations/:locationId/primary', requireAuth, requirePermission('LOCATIONS', 'update'), DoctorsController.adminSetPrimaryLocation);
 
 // Doctor Code Settings Endpoints (Must be defined before /:id)
 doctorsRouter.get(

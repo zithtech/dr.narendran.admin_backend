@@ -970,9 +970,18 @@ export async function createAppointmentTx(params: {
       throw new Error(`Cannot schedule appointment: Doctor has blocked this date (${reason}).`);
     }
 
+    // FOR UPDATE below cannot lock a row that does not exist yet, so two
+    // requests for the same doctor and start time (a double submit) both saw
+    // no conflict and both inserted. This lock, held until COMMIT/ROLLBACK,
+    // makes the second request wait and then find the first one's row.
+    await client.query('SELECT pg_advisory_xact_lock(hashtext($1), hashtext($2))', [
+      String(params.doctorId),
+      new Date(params.scheduledStart).toISOString(),
+    ]);
+
     const conflictRes = await client.query(
-      `SELECT id FROM appointments 
-       WHERE doctor_id = $1 
+      `SELECT id FROM appointments
+       WHERE doctor_id = $1
          AND status IN ('scheduled', 'confirmed', 'rescheduled')
          AND scheduled_start = $2 
        FOR UPDATE`,
@@ -1200,8 +1209,10 @@ export async function getAllAppointments(filters?: AdminAppointmentFilter): Prom
     FROM appointments a
     LEFT JOIN doctors d ON (a.doctor_id = d.user_account_id OR a.doctor_id = d.id)
     LEFT JOIN patients p ON (a.patient_id = p.user_account_id OR a.patient_id = p.id)
-    LEFT JOIN hospital_branches hb ON (d.branch_id = hb.id OR p.branch_id = hb.id)
-    LEFT JOIN hospitals h ON (d.hospital_id = h.id OR p.hospital_id = h.id)
+    -- One branch/hospital per appointment: the doctor's, else the patient's.
+    -- An OR join here returned the appointment twice when they differed.
+    LEFT JOIN hospital_branches hb ON hb.id = COALESCE(d.branch_id, p.branch_id)
+    LEFT JOIN hospitals h ON h.id = COALESCE(d.hospital_id, p.hospital_id)
     ${whereClause}
     ORDER BY a.scheduled_start DESC
   `;

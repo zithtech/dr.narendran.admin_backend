@@ -9,37 +9,37 @@ allianceDoctorsRouter.use(requireAuth);
 
 allianceDoctorsRouter.get(
   '/',
-  requirePermission('ALLIANCE_DOCTORS', 'read', ['DOCTORS', 'HOSPITALS']),
+  requirePermission('ALLIANCE_DOCTORS', 'read'),
   AllianceDoctorsController.getAll,
 );
 
 allianceDoctorsRouter.get(
   '/:id',
-  requirePermission('ALLIANCE_DOCTORS', 'read', ['DOCTORS', 'HOSPITALS']),
+  requirePermission('ALLIANCE_DOCTORS', 'read'),
   AllianceDoctorsController.getById,
 );
 
 allianceDoctorsRouter.post(
   '/',
-  requirePermission('ALLIANCE_DOCTORS', 'create', ['DOCTORS', 'HOSPITALS']),
+  requirePermission('ALLIANCE_DOCTORS', 'create'),
   AllianceDoctorsController.create,
 );
 
 allianceDoctorsRouter.put(
   '/:id',
-  requirePermission('ALLIANCE_DOCTORS', 'update', ['DOCTORS', 'HOSPITALS']),
+  requirePermission('ALLIANCE_DOCTORS', 'update'),
   AllianceDoctorsController.update,
 );
 
 allianceDoctorsRouter.patch(
   '/:id',
-  requirePermission('ALLIANCE_DOCTORS', 'update', ['DOCTORS', 'HOSPITALS']),
+  requirePermission('ALLIANCE_DOCTORS', 'update'),
   AllianceDoctorsController.update,
 );
 
 allianceDoctorsRouter.delete(
   '/:id',
-  requirePermission('ALLIANCE_DOCTORS', 'delete', ['DOCTORS', 'HOSPITALS']),
+  requirePermission('ALLIANCE_DOCTORS', 'delete'),
   AllianceDoctorsController.delete,
 );
 

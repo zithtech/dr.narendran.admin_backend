@@ -117,7 +117,7 @@ apiRouter.use('/upload', uploadRouter);
 
 // Fallback storage routes ensuring legacy storage URLs stream cleanly
 // Medical documents: the same login + Medical Records read permission as /:id/file.
-apiRouter.use('/medical-records/storage', requireAuth, requirePermission('MEDICAL_RECORDS', 'read', ['PATIENTS']), (req, res) => {
+apiRouter.use('/medical-records/storage', requireAuth, requirePermission('MEDICAL_RECORDS', 'read'), (req, res) => {
   const rawKey = (req.url || '').replace(/^\//, '').split('?')[0] || '';
   req.query['key'] = decodeURIComponent(rawKey);
   return proxyImage(req, res);

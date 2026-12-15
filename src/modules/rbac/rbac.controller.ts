@@ -125,10 +125,9 @@ export const rbacController = {
       if (
         rawPortalType !== 'PATIENT' &&
         rawPortalType !== 'DOCTOR' &&
-        rawPortalType !== 'ADMIN' &&
-        rawPortalType !== 'COMMON'
+        rawPortalType !== 'ADMIN'
       ) {
-        sendBadRequest(res, 'portalType must be COMMON, PATIENT, DOCTOR, or ADMIN');
+        sendBadRequest(res, 'portalType must be PATIENT, DOCTOR, or ADMIN');
         return;
       }
       const parsed = z

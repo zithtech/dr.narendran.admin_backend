@@ -71,7 +71,12 @@ async function resolveCanonicalRole(client: any, rawRole: string): Promise<strin
 
   try {
     const {rows} = await client.query(
-      `SELECT name FROM rbac_roles WHERE LOWER(name) = LOWER($1) LIMIT 1`,
+      // Exact name wins; otherwise fall back to a case-insensitive match so legacy
+      // values (e.g. "PATIENT" for "Patient") still map to the defined role.
+      `SELECT name FROM rbac_roles
+        WHERE LOWER(name) = LOWER($1)
+        ORDER BY (name = $1) DESC, created_at ASC
+        LIMIT 1`,
       [cleanRole],
     );
     if (rows[0]?.name) {

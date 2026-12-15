@@ -59,40 +59,11 @@ export async function up(pgm: MigrationBuilder): Promise<void> {
 }
 
 /**
- * Removes what this migration introduced. Branding values stored in
- * app_settings and on user rows are lost.
+ * Not reversed: app_settings, profile branding columns (first_name, last_name,
+ * logo_url), and SETTINGS RBAC grants may already exist with pre-existing
+ * hospital branding and administrator configuration prior to migration adoption.
+ * Rolling back past this point leaves all adopted schema and data intact.
  */
-export async function down(pgm: MigrationBuilder): Promise<void> {
-  pgm.sql(`
-    DO $$
-    BEGIN
-      IF to_regclass('public.rbac_role_permissions') IS NOT NULL THEN
-        DELETE FROM rbac_role_permissions WHERE module_slug = 'SETTINGS';
-      END IF;
-      IF to_regclass('public.rbac_modules') IS NOT NULL THEN
-        DELETE FROM rbac_modules WHERE slug = 'SETTINGS';
-      END IF;
-
-      IF to_regclass('public.user_accounts') IS NOT NULL THEN
-        ALTER TABLE user_accounts
-          DROP COLUMN IF EXISTS logo_url,
-          DROP COLUMN IF EXISTS last_name,
-          DROP COLUMN IF EXISTS first_name;
-      END IF;
-      IF to_regclass('public.master_admin_users') IS NOT NULL THEN
-        ALTER TABLE master_admin_users
-          DROP COLUMN IF EXISTS logo_url,
-          DROP COLUMN IF EXISTS last_name,
-          DROP COLUMN IF EXISTS first_name;
-      END IF;
-      IF to_regclass('public.admin_users') IS NOT NULL THEN
-        ALTER TABLE admin_users
-          DROP COLUMN IF EXISTS logo_url,
-          DROP COLUMN IF EXISTS last_name,
-          DROP COLUMN IF EXISTS first_name;
-      END IF;
-    END $$;
-
-    DROP TABLE IF EXISTS app_settings;
-  `);
+export async function down(_pgm: MigrationBuilder): Promise<void> {
+  // Intentionally empty: see the comment above.
 }

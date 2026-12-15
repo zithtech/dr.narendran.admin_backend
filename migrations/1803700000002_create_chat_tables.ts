@@ -56,9 +56,11 @@ export async function up(pgm: MigrationBuilder): Promise<void> {
   `);
 }
 
-export async function down(pgm: MigrationBuilder): Promise<void> {
-  pgm.sql(`
-    DROP TABLE IF EXISTS chat_messages;
-    DROP TABLE IF EXISTS chat_conversations;
-  `);
+/**
+ * Not reversed: chat_conversations and chat_messages may already exist from
+ * runtime initialization and contain pre-existing clinical chat history.
+ * Rolling back past this point leaves the tables and history intact.
+ */
+export async function down(_pgm: MigrationBuilder): Promise<void> {
+  // Intentionally empty: see the comment above.
 }

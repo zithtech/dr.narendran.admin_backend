@@ -24,6 +24,10 @@ export async function up(pgm: MigrationBuilder): Promise<void> {
   `);
 }
 
-export async function down(pgm: MigrationBuilder): Promise<void> {
-  pgm.sql(`DROP TABLE IF EXISTS password_reset_tokens;`);
+/**
+ * Not reversed: password_reset_tokens may already exist from runtime
+ * initialization prior to migration adoption. Rolling back leaves it intact.
+ */
+export async function down(_pgm: MigrationBuilder): Promise<void> {
+  // Intentionally empty: see the comment above.
 }

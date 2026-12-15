@@ -20,6 +20,10 @@ export async function up(pgm: MigrationBuilder): Promise<void> {
   `);
 }
 
-export async function down(pgm: MigrationBuilder): Promise<void> {
-  pgm.sql(`DROP TABLE IF EXISTS portal_module_configs;`);
+/**
+ * Not reversed: portal_module_configs may already exist from runtime
+ * initialization with customized portal package visibility settings.
+ */
+export async function down(_pgm: MigrationBuilder): Promise<void> {
+  // Intentionally empty: see the comment above.
 }

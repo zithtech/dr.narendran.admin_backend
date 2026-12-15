@@ -181,13 +181,11 @@ export async function up(pgm: MigrationBuilder): Promise<void> {
   `);
 }
 
-/** Drops the attendance tables. The data fixes in up() are not reversed. */
-export async function down(pgm: MigrationBuilder): Promise<void> {
-  pgm.sql(`
-    DROP TABLE IF EXISTS attendance_regularizations;
-    DROP TABLE IF EXISTS attendance_punches;
-    DROP TABLE IF EXISTS attendance_records;
-    DROP TABLE IF EXISTS user_shift_assignments;
-    DROP TABLE IF EXISTS attendance_shifts;
-  `);
+/**
+ * Not reversed: these attendance tables may already hold pre-existing runtime
+ * shifts, assignments, punches, and attendance history prior to migration adoption.
+ * Rolling back past this point leaves the tables and data intact.
+ */
+export async function down(_pgm: MigrationBuilder): Promise<void> {
+  // Intentionally empty: see the comment above.
 }

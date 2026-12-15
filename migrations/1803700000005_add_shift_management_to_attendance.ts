@@ -61,42 +61,10 @@ export async function up(pgm: MigrationBuilder): Promise<void> {
 }
 
 /**
- * Drops the added columns. user_shift_assignments.shift_id stays nullable:
- * week-off assignments have no shift, so NOT NULL cannot be restored safely.
+ * Not reversed: these shift management columns and shift snapshots may have
+ * existed before migration adoption (created at runtime) and hold active shift
+ * schedules and historical attendance snapshots.
  */
-export async function down(pgm: MigrationBuilder): Promise<void> {
-  pgm.sql(`
-    DROP INDEX IF EXISTS idx_user_shift_assign_status;
-
-    ALTER TABLE attendance_records
-      DROP COLUMN IF EXISTS shift_name,
-      DROP COLUMN IF EXISTS shift_code,
-      DROP COLUMN IF EXISTS shift_start_time,
-      DROP COLUMN IF EXISTS shift_end_time,
-      DROP COLUMN IF EXISTS shift_break_minutes,
-      DROP COLUMN IF EXISTS shift_grace_minutes,
-      DROP COLUMN IF EXISTS shift_assignment_id,
-      DROP COLUMN IF EXISTS shift_status;
-
-    ALTER TABLE user_shift_assignments
-      DROP COLUMN IF EXISTS assignment_type,
-      DROP COLUMN IF EXISTS is_week_off,
-      DROP COLUMN IF EXISTS rotation_pattern,
-      DROP COLUMN IF EXISTS batch_id,
-      DROP COLUMN IF EXISTS status,
-      DROP COLUMN IF EXISTS approval_status,
-      DROP COLUMN IF EXISTS notes,
-      DROP COLUMN IF EXISTS user_role,
-      DROP COLUMN IF EXISTS cancelled_by,
-      DROP COLUMN IF EXISTS cancelled_at,
-      DROP COLUMN IF EXISTS cancel_reason;
-
-    ALTER TABLE attendance_shifts
-      DROP COLUMN IF EXISTS description,
-      DROP COLUMN IF EXISTS break_minutes,
-      DROP COLUMN IF EXISTS applicable_roles,
-      DROP COLUMN IF EXISTS department,
-      DROP COLUMN IF EXISTS created_by,
-      DROP COLUMN IF EXISTS updated_by;
-  `);
+export async function down(_pgm: MigrationBuilder): Promise<void> {
+  // Intentionally empty: see the comment above.
 }

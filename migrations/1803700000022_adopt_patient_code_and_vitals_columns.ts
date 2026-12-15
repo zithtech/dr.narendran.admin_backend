@@ -55,19 +55,11 @@ export async function up(pgm: MigrationBuilder): Promise<void> {
   `);
 }
 
-/** The patient_code backfill is not reversed: the column is dropped. */
-export async function down(pgm: MigrationBuilder): Promise<void> {
-  pgm.sql(`
-    DROP INDEX IF EXISTS idx_patients_patient_code;
-    DROP INDEX IF EXISTS idx_patients_legacy_patient_code;
-    ALTER TABLE patients
-      DROP COLUMN IF EXISTS alliance_doctor_id,
-      DROP COLUMN IF EXISTS custom_vitals,
-      DROP COLUMN IF EXISTS body_temperature,
-      DROP COLUMN IF EXISTS blood_sugar,
-      DROP COLUMN IF EXISTS blood_pressure,
-      DROP COLUMN IF EXISTS legacy_patient_code,
-      DROP COLUMN IF EXISTS patient_code;
-    DROP TABLE IF EXISTS hospital_patient_settings;
-  `);
+/**
+ * Not reversed: patient codes, per-hospital sequence settings, and patient
+ * vitals columns may already exist with populated clinical data prior to
+ * migration adoption, so rolling back leaves them intact.
+ */
+export async function down(_pgm: MigrationBuilder): Promise<void> {
+  // Intentionally empty: see the comment above.
 }

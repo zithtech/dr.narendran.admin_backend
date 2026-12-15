@@ -419,8 +419,8 @@ export class ChatService {
       let lastMessageAt: string | undefined = undefined;
       let unreadCount: number | undefined = undefined;
 
-      if (callerIds.length > 0) {
-        const stats = await chatRepo.getLastMessageAndUnread(callerIds, row.id);
+      if (callerId && callerIds.length > 0) {
+        const stats = await chatRepo.getLastMessageAndUnread(callerIds, row.id, callerId);
         lastMessage = stats?.lastMessage;
         lastMessageAt = stats?.lastMessageAt;
         unreadCount = stats?.unreadCount;
@@ -490,8 +490,8 @@ export class ChatService {
       let lastMessageAt: string | undefined = undefined;
       let unreadCount: number | undefined = undefined;
 
-      if (callerIds.length > 0) {
-        const stats = await chatRepo.getLastMessageAndUnread(callerIds, row.id);
+      if (callerId && callerIds.length > 0) {
+        const stats = await chatRepo.getLastMessageAndUnread(callerIds, row.id, callerId);
         lastMessage = stats?.lastMessage;
         lastMessageAt = stats?.lastMessageAt;
         unreadCount = stats?.unreadCount;
@@ -544,8 +544,8 @@ export class ChatService {
       let lastMessageAt: string | undefined = undefined;
       let unreadCount: number | undefined = undefined;
 
-      if (callerIds.length > 0) {
-        const stats = await chatRepo.getLastMessageAndUnread(callerIds, row.id);
+      if (callerId && callerIds.length > 0) {
+        const stats = await chatRepo.getLastMessageAndUnread(callerIds, row.id, callerId);
         lastMessage = stats?.lastMessage;
         lastMessageAt = stats?.lastMessageAt;
         unreadCount = stats?.unreadCount;
@@ -623,7 +623,7 @@ export class ChatService {
       throw new ForbiddenError('Only doctors can list their patients');
     }
     const rows = await getRelatedPatients(this.doctorKeysOf(identity, userId), search);
-    return Promise.all(rows.map((row) => toChatContact(row, 'PATIENT')));
+    return this.toContacts(rows, 'PATIENT', userId);
   }
 
   /**
@@ -637,7 +637,28 @@ export class ChatService {
       throw new ForbiddenError('Only patients can list their doctors');
     }
     const rows = await getRelatedDoctors(this.patientKeysOf(identity, userId), search);
-    return Promise.all(rows.map((row) => toChatContact(row, 'DOCTOR')));
+    return this.toContacts(rows, 'DOCTOR', userId);
+  }
+
+  /** List rows, previewing the latest message the caller has not deleted for themselves. */
+  private async toContacts(
+    rows: ChatContactRow[],
+    role: 'PATIENT' | 'DOCTOR',
+    userId: string,
+  ): Promise<ChatContact[]> {
+    const ids = rows.flatMap((row) => (row.conversation_id ? [row.conversation_id] : []));
+    const last = await chatRepo.getLastVisibleMessages(ids, userId);
+    return Promise.all(
+      rows.map((row) => {
+        const visible = row.conversation_id ? last.get(row.conversation_id) : undefined;
+        return toChatContact(
+          visible
+            ? { ...row, last_message: visible.message, last_message_type: visible.message_type }
+            : row,
+          role,
+        );
+      }),
+    );
   }
 
   /** Every id the calling doctor's record is stored under. */
@@ -817,7 +838,7 @@ export class ChatService {
       ),
     );
 
-    const convs = await chatRepo.getAllConversationsForUser(callerIds);
+    const convs = await chatRepo.getAllConversationsForUser(callerIds, userId);
 
     return Promise.all(
       convs.map(async (c: any) => {
@@ -933,8 +954,27 @@ export class ChatService {
     limit = 30,
     beforeId?: string,
   ): Promise<ChatMessage[]> {
+    return (await this.getMessagesPage(conversationId, userId, role, limit, beforeId)).messages;
+  }
+
+  /** One page of history, oldest first, and whether older messages remain. */
+  async getMessagesPage(
+    conversationId: string,
+    userId: string,
+    role: string,
+    limit = 30,
+    beforeId?: string,
+  ): Promise<{ messages: ChatMessage[]; hasMore: boolean }> {
     await this.authorizeConversation(conversationId, userId, role);
-    const messages = await chatRepo.getMessagesByConversation(conversationId, limit, beforeId);
+    // One extra message tells whether there is another page.
+    const found = await chatRepo.getMessagesByConversation(
+      conversationId,
+      limit + 1,
+      beforeId,
+      userId,
+    );
+    const hasMore = found.length > limit;
+    const messages = hasMore ? found.slice(-limit) : found;
 
     const identity = await this.resolveUserIdentity(userId, role);
     const callerIds = Array.from(
@@ -953,7 +993,7 @@ export class ChatService {
     );
 
     // Dynamically sign attachment URLs if storage_key is present
-    return Promise.all(
+    const signed = await Promise.all(
       messages.map(async msg => {
         let attachmentUrl = msg.attachment_url || null;
         if (msg.storage_key) {
@@ -1003,6 +1043,7 @@ export class ChatService {
         };
       }),
     );
+    return { messages: signed, hasMore };
   }
 
   async searchMessages(
@@ -1023,6 +1064,7 @@ export class ChatService {
       query.trim(),
       limit,
       offset,
+      userId,
     );
 
     const identity = await this.resolveUserIdentity(userId, role);
@@ -1411,11 +1453,16 @@ export class ChatService {
     return chatRepo.markMessagesAsRead(conversationId, senderType, messageIds);
   }
 
+  /**
+   * FOR_EVERYONE replaces the message for both sides and removes its file.
+   * FOR_ME only hides it from this user, whoever sent it.
+   */
   async deleteMessage(
     conversationId: string,
     messageId: string,
     userId: string,
     role: string,
+    deleteType: 'FOR_ME' | 'FOR_EVERYONE' = 'FOR_EVERYONE',
   ): Promise<ChatMessage> {
     const { conversation, senderType } = await this.authorizeConversation(
       conversationId,
@@ -1426,6 +1473,24 @@ export class ChatService {
     const message = await chatRepo.findMessageById(messageId);
     if (!message || message.conversation_id !== conversationId) {
       throw new NotFoundError('Message not found');
+    }
+
+    if (deleteType === 'FOR_ME') {
+      await chatRepo.deleteMessageForUser(messageId, userId);
+      try {
+        // Only to this user's own sessions.
+        getIO().to(getUserRoom(userId)).emit('chat:message:deleted', {
+          conversationId,
+          conversation_id: conversationId,
+          messageId,
+          message_id: messageId,
+          deleteType,
+          deleteForEveryone: false,
+        });
+      } catch {
+        // Socket may not be initialized in test environments
+      }
+      return message;
     }
 
     const identity = await this.resolveUserIdentity(userId, role);
@@ -1445,6 +1510,14 @@ export class ChatService {
       throw new NotFoundError('Message not found or already deleted');
     }
 
+    if (message.storage_key) {
+      try {
+        await s3Service.deleteFile(decodeURIComponent(message.storage_key));
+      } catch (err) {
+        logger.warn({ err, messageId }, '[Chat] Failed to remove the file of a deleted message');
+      }
+    }
+
     // Broadcast deletion over Socket.IO if active
     try {
       const io = getIO();
@@ -1453,6 +1526,8 @@ export class ChatService {
         conversation_id: conversationId,
         messageId,
         message_id: messageId,
+        deleteType,
+        deleteForEveryone: true,
         message: deleted,
       };
       const convRoom = getConversationRoom(conversationId);

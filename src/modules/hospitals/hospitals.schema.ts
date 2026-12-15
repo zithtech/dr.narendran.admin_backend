@@ -1,5 +1,7 @@
 import { z } from 'zod';
 
+import { isShortMapLink } from './mapLink.js';
+
 export const hospitalSchema = z.object({
   name: z
     .string()
@@ -103,7 +105,34 @@ export const hospitalSchema = z.object({
     ])
     .optional()
     .nullable(),
+  // Shown as a link and a map, so only web addresses are accepted. Left out of
+  // an update, the stored link is kept; blank or null clears it.
+  map_link: z
+    .union([
+      z
+        .string()
+        .trim()
+        .max(2048, 'Map link cannot exceed 2048 characters')
+        .refine((val) => !val || isWebUrl(val), {
+          message: 'Map link must be a valid web address starting with http:// or https://',
+        }),
+      z.null(),
+    ])
+    .optional(),
   status: z.enum(['ACTIVE', 'INACTIVE']),
+});
+
+function isWebUrl(value: string): boolean {
+  return /^https?:\/\/\S+$/i.test(value) && URL.canParse(value);
+}
+
+/** Query of `GET /hospitals/map-link?url=`, which expands a Google Maps short link. */
+export const mapLinkQuerySchema = z.object({
+  url: z
+    .string({ message: 'url is required' })
+    .trim()
+    .max(2048, 'url cannot exceed 2048 characters')
+    .refine(isShortMapLink, { message: 'url must be a Google Maps short link' }),
 });
 
 export type HospitalInput = z.infer<typeof hospitalSchema>;

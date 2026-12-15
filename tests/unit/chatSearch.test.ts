@@ -71,6 +71,7 @@ describe('Chat Search Feature Unit Tests', () => {
       'fever',
       10,
       0,
+      DOCTOR_USER_ID,
     );
     expect(results).toHaveLength(1);
     expect(results[0]!.id).toBe('msg-1');

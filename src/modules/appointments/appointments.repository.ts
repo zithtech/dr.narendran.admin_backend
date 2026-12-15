@@ -73,6 +73,7 @@ import type {
   DoctorScheduleAppointmentItem,
   DoctorScheduleSummary,
 } from './appointments.types.js';
+import { getVisitProgress } from './visitProgress.js';
 
 interface DBDoctorProfileRow {
   userId: string;
@@ -1289,6 +1290,7 @@ export async function getDoctorDailySchedules(params?: {
     SELECT 
       a.id,
       a.patient_id AS "patientId",
+      p.id AS "patientRecordId",
       COALESCE(CASE WHEN p.patient_id IS NOT NULL AND p.patient_id != '' THEN p.name || ' (' || p.patient_id || ')' ELSE p.name END, a.patient_name, 'Patient') AS "patientName",
       COALESCE(p.phone, a.patient_phone, '') AS "patientPhone",
       p.email AS "patientEmail",
@@ -1308,6 +1310,8 @@ export async function getDoctorDailySchedules(params?: {
     ORDER BY a.scheduled_start ASC
   `;
   const { rows: apptRows } = await pool.query<any>(apptQuery, [targetDate]);
+
+  const progress = await getVisitProgress(apptRows);
 
   // 3. Group appointments by doctor
   let totalAppointments = 0;
@@ -1341,6 +1345,8 @@ export async function getDoctorDailySchedules(params?: {
         rescheduleReason: a.rescheduleReason ?? undefined,
         cancellationReason: a.cancellationReason ?? undefined,
         createdAt: new Date(a.createdAt).toISOString(),
+        patientRecordId: a.patientRecordId ?? undefined,
+        ...progress.get(a.id),
       };
     });
 

@@ -10,8 +10,9 @@ import {
   sendSuccess,
 } from '@/shared/index.js';
 
-import { hospitalListQuerySchema, hospitalSchema } from './hospitals.schema.js';
+import { hospitalListQuerySchema, hospitalSchema, mapLinkQuerySchema } from './hospitals.schema.js';
 import { hospitalsService } from './hospitals.service.js';
+import { resolveShortMapLink } from './mapLink.js';
 
 export const HospitalsController = {
   async getAll(req: Request, res: Response) {
@@ -42,6 +43,16 @@ export const HospitalsController = {
     }
   },
 
+  /** The full address behind a Google Maps short link; `url` is null when it leads nowhere. */
+  async expandMapLink(req: Request, res: Response) {
+    try {
+      const { url } = mapLinkQuerySchema.parse(req.query);
+      sendSuccess(res, { url: await resolveShortMapLink(url) });
+    } catch (err: unknown) {
+      handleControllerError(res, err, 'Failed to read the map link');
+    }
+  },
+
   async create(req: Request, res: Response) {
     try {
       const data = hospitalSchema.parse(req.body);
@@ -55,6 +66,7 @@ export const HospitalsController = {
         pincode: data.pincode || null,
         phone: data.phone || null,
         email: data.email || null,
+        map_link: data.map_link === undefined ? undefined : data.map_link || null,
       };
       const hospital = await hospitalsService.createHospital(cleanData);
       sendCreated(res, hospital);
@@ -81,6 +93,7 @@ export const HospitalsController = {
         pincode: data.pincode || null,
         phone: data.phone || null,
         email: data.email || null,
+        map_link: data.map_link === undefined ? undefined : data.map_link || null,
       };
       const hospital = await hospitalsService.updateHospital({
         id,

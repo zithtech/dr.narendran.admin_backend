@@ -165,6 +165,12 @@ export interface DoctorScheduleAppointmentItem {
   status: AppointmentStatus;
   rescheduleReason?: string | undefined;
   cancellationReason?: string | undefined;
+  /** Id of the patient record; `patientId` may be the patient's login account instead. */
+  patientRecordId?: string | undefined;
+  checkedInAt?: string | undefined;
+  consultationStartedAt?: string | undefined;
+  /** The staff's own note; patients never see it. */
+  staffNote?: string | undefined;
   createdAt: string;
 }
 

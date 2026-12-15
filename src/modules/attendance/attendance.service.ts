@@ -16,12 +16,21 @@ import type {
 import * as repository from './attendance.repository.js';
 import { BadRequestError, NotFoundError } from '@/http/errors.js';
 
+/**
+ * Attendance days follow Indian Standard Time, like the rest of the app
+ * (appointments, reminders). Using the server's own clock made the day boundary
+ * depend on where the server runs: on a UTC server, check-ins between 00:00 and
+ * 05:30 IST landed on the previous day's record.
+ */
+export const ATTENDANCE_TIME_ZONE = 'Asia/Kolkata';
+
+/** YYYY-MM-DD of the given instant in the attendance time zone. */
+export function getAttendanceDateStr(at: Date = new Date()): string {
+  return at.toLocaleDateString('en-CA', { timeZone: ATTENDANCE_TIME_ZONE });
+}
+
 function getTodayDateStr(): string {
-  const now = new Date();
-  const year = now.getFullYear();
-  const month = String(now.getMonth() + 1).padStart(2, '0');
-  const day = String(now.getDate()).padStart(2, '0');
-  return `${year}-${month}-${day}`;
+  return getAttendanceDateStr();
 }
 
 export function calculatePunchDurations(
@@ -494,10 +503,29 @@ export async function getMyHistory(
 
 export async function getAdminDashboardSummary(
   date?: string,
-  tenantId = repository.DEFAULT_TENANT_ID
+  tenantId = repository.DEFAULT_TENANT_ID,
+  endDate?: string
 ): Promise<AttendanceDashboardSummary> {
   const targetDate = date || getTodayDateStr();
-  return repository.getAdminDashboardStats(targetDate, tenantId);
+  return repository.getAdminDashboardStats(targetDate, tenantId, endDate || targetDate);
+}
+
+const EXPORT_PAGE_SIZE = 1000;
+
+/** Every record matching the filters, read page by page so that a long range is never cut off. */
+export async function getAllAdminRecords(
+  filters: AttendanceFilterParams,
+  tenantId = repository.DEFAULT_TENANT_ID
+): Promise<AttendanceRecord[]> {
+  const all: AttendanceRecord[] = [];
+  for (let page = 1; ; page += 1) {
+    const { records, total } = await repository.getAdminAttendanceRecords(
+      { ...filters, page, limit: EXPORT_PAGE_SIZE },
+      tenantId
+    );
+    all.push(...records);
+    if (records.length < EXPORT_PAGE_SIZE || all.length >= total) return all;
+  }
 }
 
 export async function getAdminRecords(

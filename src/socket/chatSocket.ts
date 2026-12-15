@@ -1,6 +1,7 @@
 import type { Server, Socket } from 'socket.io';
 
 import { logger } from '@/lib/logger.js';
+import { parseDeleteType } from '@/modules/chat/chat.controller.js';
 import * as chatRepo from '@/modules/chat/chat.repository.js';
 import { chatService } from '@/modules/chat/chat.service.js';
 import { notificationService } from '@/modules/notifications/notification.service.js';
@@ -590,7 +591,7 @@ export function registerChatSocketHandlers(io: Server, socket: Socket): void {
 
   // --- chat:delete / chat:message:delete ---
   const handleDelete = (
-    data: { conversationId: string; messageId: string },
+    data: { conversationId: string; messageId: string; deleteType?: string; deleteForEveryone?: boolean },
     callback?: (res: any) => void,
   ) => {
     void (async () => {
@@ -605,6 +606,7 @@ export function registerChatSocketHandlers(io: Server, socket: Socket): void {
           messageId,
           userId,
           userRole,
+          parseDeleteType(data),
         );
         callback?.({ success: true, message: deleted });
       } catch (err: any) {

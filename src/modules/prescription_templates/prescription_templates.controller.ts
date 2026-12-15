@@ -1,15 +1,89 @@
 import type { Request, Response } from "express";
 
+import { pool } from "@/db/pool.js";
+import { toAppError } from "@/http/toAppError.js";
 import { logger } from "@/lib/logger.js";
 import { s3Service } from "@/modules/s3/s3.service.js";
+import { resolveHomeTenantId } from "@/modules/tenant/currentTenant.js";
 
 import { PrescriptionTemplatesService } from "./prescription_templates.service.js";
+
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+function pickId(value: unknown): string | null {
+  const v = Array.isArray(value) ? value[0] : value;
+  return typeof v === "string" && v.trim() !== "" ? v.trim() : null;
+}
+
+/**
+ * A client-supplied hospital_id / branch_id only *selects* a hospital inside the
+ * caller's tenant; it never sets the tenant. The tenant always comes from the
+ * verified access token (`req.tenantScope`, set by the auth middleware). An id
+ * that does not exist, or belongs to another tenant, gets a 403.
+ *
+ * The tenant check is explicit (not left to row-level security alone) so it
+ * holds even while the app still connects with a role that bypasses RLS.
+ *
+ * Returns null after sending the error response.
+ */
+async function scopedHospital(
+  req: Request,
+  res: Response,
+  rawHospitalId: unknown,
+  rawBranchId?: unknown,
+): Promise<{ hospitalId: string | null; branchId: string | null } | null> {
+  const hospitalId = pickId(rawHospitalId);
+  const branchId = pickId(rawBranchId);
+  if (!hospitalId && !branchId) return { hospitalId: null, branchId: null };
+
+  if ((hospitalId && !UUID_RE.test(hospitalId)) || (branchId && !UUID_RE.test(branchId))) {
+    res.status(400).json({ error: "hospital_id and branch_id must be valid UUIDs." });
+    return null;
+  }
+
+  const scope = req.tenantScope;
+  const isMasterAdmin = scope?.isMasterAdmin === true;
+  const tenantId = scope?.tenantId ?? (await resolveHomeTenantId());
+
+  if (hospitalId) {
+    const { rowCount } = await pool.query(
+      `SELECT 1 FROM hospitals WHERE id = $1::uuid AND ($2::boolean OR tenant_id = $3::uuid)`,
+      [hospitalId, isMasterAdmin, tenantId],
+    );
+    if (!rowCount) {
+      res.status(403).json({ error: "You do not have access to this hospital." });
+      return null;
+    }
+  }
+
+  if (branchId) {
+    const { rowCount } = await pool.query(
+      `SELECT 1 FROM hospital_branches
+        WHERE id = $1::uuid
+          AND ($2::boolean OR tenant_id = $3::uuid)
+          AND ($4::uuid IS NULL OR hospital_id = $4::uuid)`,
+      [branchId, isMasterAdmin, tenantId, hospitalId],
+    );
+    if (!rowCount) {
+      res.status(403).json({ error: "You do not have access to this branch." });
+      return null;
+    }
+  }
+
+  return { hospitalId, branchId };
+}
 
 export class PrescriptionTemplatesController {
   public static async getActive(req: Request, res: Response): Promise<void> {
     try {
-      const hospitalId = (req.query["hospital_id"] as string) || (req.query["hospitalId"] as string) || (req as any).user?.hospital_id || null;
-      const branchId = (req.query["branch_id"] as string) || (req.query["branchId"] as string) || (req as any).user?.branch_id || null;
+      const scoped = await scopedHospital(
+        req,
+        res,
+        req.query["hospital_id"] ?? req.query["hospitalId"],
+        req.query["branch_id"] ?? req.query["branchId"],
+      );
+      if (!scoped) return;
+      const { hospitalId, branchId } = scoped;
 
       const template = await PrescriptionTemplatesService.getActiveTemplate(hospitalId, branchId);
       res.json({
@@ -33,7 +107,9 @@ export class PrescriptionTemplatesController {
 
   public static async getAll(req: Request, res: Response): Promise<void> {
     try {
-      const hospitalId = (req.query["hospital_id"] as string) || (req.query["hospitalId"] as string) || (req as any).user?.hospital_id || null;
+      const scoped = await scopedHospital(req, res, req.query["hospital_id"] ?? req.query["hospitalId"]);
+      if (!scoped) return;
+      const { hospitalId } = scoped;
       const status = (req.query["status"] as string) || null;
       const search = (req.query["search"] as string) || null;
 
@@ -57,7 +133,9 @@ export class PrescriptionTemplatesController {
         res.status(400).json({ error: "Template ID is required" });
         return;
       }
-      const hospitalId = (req as any).user?.hospital_id || (req.query["hospital_id"] as string) || null;
+      const scoped = await scopedHospital(req, res, req.query["hospital_id"]);
+      if (!scoped) return;
+      const { hospitalId } = scoped;
       const template = await PrescriptionTemplatesService.getTemplateById(id, hospitalId);
 
       if (!template) {
@@ -66,9 +144,8 @@ export class PrescriptionTemplatesController {
       }
 
       res.json({ template, data: template });
-    } catch (e: any) {
-      logger.error({ err: e }, "Failed to get prescription template by ID");
-      res.status(500).json({ error: e?.message || "Internal Server Error" });
+    } catch (e) {
+      throw toAppError(e, "Failed to get prescription template by ID");
     }
   }
 
@@ -84,8 +161,9 @@ export class PrescriptionTemplatesController {
         return;
       }
 
-      const targetHospitalId = hospital_id || (req as any).user?.hospital_id || null;
-      const targetBranchId = branch_id || (req as any).user?.branch_id || null;
+      const scoped = await scopedHospital(req, res, hospital_id, branch_id);
+      if (!scoped) return;
+      const { hospitalId: targetHospitalId, branchId: targetBranchId } = scoped;
       const userId = (req as any).user?.id || null;
 
       const created = await PrescriptionTemplatesService.createTemplate({
@@ -105,9 +183,8 @@ export class PrescriptionTemplatesController {
         data: created,
         template: created,
       });
-    } catch (e: any) {
-      logger.error({ err: e }, "Failed to create prescription template");
-      res.status(500).json({ error: "Internal Server Error", details: e?.message });
+    } catch (e) {
+      throw toAppError(e, "Failed to create prescription template");
     }
   }
 
@@ -123,8 +200,9 @@ export class PrescriptionTemplatesController {
       const paramId = Array.isArray(rawParamId) ? rawParamId[0] : rawParamId;
       const targetId = bodyId || paramId;
 
-      const targetHospitalId = hospital_id || (req as any).user?.hospital_id || null;
-      const targetBranchId = branch_id || (req as any).user?.branch_id || null;
+      const scoped = await scopedHospital(req, res, hospital_id, branch_id);
+      if (!scoped) return;
+      const { hospitalId: targetHospitalId, branchId: targetBranchId } = scoped;
       const userId = (req as any).user?.id || null;
 
       const updated = await PrescriptionTemplatesService.saveOrUpdateTemplate({
@@ -149,9 +227,8 @@ export class PrescriptionTemplatesController {
         layout_config: updated.layout_config,
         updated_at: updated.updated_at,
       });
-    } catch (e: any) {
-      logger.error({ err: e }, "Failed to update prescription template");
-      res.status(500).json({ error: "Internal Server Error", details: e?.message });
+    } catch (e) {
+      throw toAppError(e, "Failed to update prescription template");
     }
   }
 
@@ -164,7 +241,9 @@ export class PrescriptionTemplatesController {
         return;
       }
 
-      const hospitalId = (req as any).user?.hospital_id || (req.body?.hospital_id as string) || null;
+      const scoped = await scopedHospital(req, res, req.body?.hospital_id);
+      if (!scoped) return;
+      const { hospitalId } = scoped;
       const activated = await PrescriptionTemplatesService.activateTemplate(id, hospitalId);
 
       res.json({
@@ -172,9 +251,8 @@ export class PrescriptionTemplatesController {
         message: "Prescription template activated successfully",
         data: activated,
       });
-    } catch (e: any) {
-      logger.error({ err: e }, "Failed to activate prescription template");
-      res.status(500).json({ error: e?.message || "Internal Server Error" });
+    } catch (e) {
+      throw toAppError(e, "Failed to activate prescription template");
     }
   }
 
@@ -187,7 +265,9 @@ export class PrescriptionTemplatesController {
         return;
       }
 
-      const hospitalId = (req as any).user?.hospital_id || (req.body?.hospital_id as string) || null;
+      const scoped = await scopedHospital(req, res, req.body?.hospital_id);
+      if (!scoped) return;
+      const { hospitalId } = scoped;
       const userId = (req as any).user?.id || null;
 
       const duplicated = await PrescriptionTemplatesService.duplicateTemplate(id, hospitalId, userId);
@@ -197,9 +277,8 @@ export class PrescriptionTemplatesController {
         message: "Template duplicated as draft",
         data: duplicated,
       });
-    } catch (e: any) {
-      logger.error({ err: e }, "Failed to duplicate prescription template");
-      res.status(500).json({ error: e?.message || "Internal Server Error" });
+    } catch (e) {
+      throw toAppError(e, "Failed to duplicate prescription template");
     }
   }
 
@@ -212,7 +291,9 @@ export class PrescriptionTemplatesController {
         return;
       }
 
-      const hospitalId = (req as any).user?.hospital_id || (req.query["hospital_id"] as string) || null;
+      const scoped = await scopedHospital(req, res, req.query["hospital_id"]);
+      if (!scoped) return;
+      const { hospitalId } = scoped;
       const deleted = await PrescriptionTemplatesService.deleteTemplate(id, hospitalId);
 
       if (!deleted) {
@@ -224,9 +305,8 @@ export class PrescriptionTemplatesController {
         status: "success",
         message: "Prescription template deleted successfully",
       });
-    } catch (e: any) {
-      logger.error({ err: e }, "Failed to delete prescription template");
-      res.status(500).json({ error: e?.message || "Internal Server Error" });
+    } catch (e) {
+      throw toAppError(e, "Failed to delete prescription template");
     }
   }
 
@@ -236,8 +316,9 @@ export class PrescriptionTemplatesController {
 
       let finalHtml = html;
       if (!finalHtml && data) {
-        const hospitalId = hospital_id || (req as any).user?.hospital_id || null;
-        const branchId = branch_id || (req as any).user?.branch_id || null;
+        const scoped = await scopedHospital(req, res, hospital_id, branch_id);
+        if (!scoped) return;
+        const { hospitalId, branchId } = scoped;
         const activeTemplate = await PrescriptionTemplatesService.getActiveTemplate(hospitalId, branchId);
         finalHtml = PrescriptionTemplatesService.resolveTemplate(activeTemplate.html_content, data);
       }
@@ -253,7 +334,7 @@ export class PrescriptionTemplatesController {
         const userId = (req as any).user?.id || "preview";
         const key = `prescriptions/previews/${userId}/preview_${Date.now()}.pdf`;
         const { fileUrl } = await s3Service.uploadBuffer(key, pdfBuffer, "application/pdf");
-        const signedUrl = await s3Service.getReadUrl(key, 86400);
+        const signedUrl = await s3Service.getReadUrl(key);
 
         const { prescriptionId, appointmentId } = req.body || {};
         const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -292,9 +373,8 @@ export class PrescriptionTemplatesController {
       res.setHeader("Content-Type", "application/pdf");
       res.setHeader("Content-Disposition", 'attachment; filename="prescription_preview.pdf"');
       res.send(pdfBuffer);
-    } catch (e: any) {
-      logger.error({ err: e }, "Failed to generate preview PDF");
-      res.status(500).json({ error: "Failed to generate preview PDF", details: e?.message });
+    } catch (e) {
+      throw toAppError(e, "Failed to generate preview PDF");
     }
   }
 
@@ -307,10 +387,10 @@ export class PrescriptionTemplatesController {
       }
 
       const mime = file.mimetype.toLowerCase();
-      const ALLOWED = ["image/jpeg", "image/png", "image/webp", "image/gif", "image/svg+xml"];
-      if (!ALLOWED.includes(mime) && !mime.startsWith("image/")) {
+      const ALLOWED = ["image/jpeg", "image/png", "image/webp", "image/gif"];
+      if (!ALLOWED.includes(mime)) {
         res.status(400).json({
-          error: `Unsupported image format (${file.mimetype}). Allowed formats: JPG, PNG, WEBP, SVG.`,
+          error: `Unsupported image format (${file.mimetype}). Allowed formats: JPG, PNG, WEBP, GIF.`,
         });
         return;
       }
@@ -320,15 +400,17 @@ export class PrescriptionTemplatesController {
         return;
       }
 
-      const rawHospitalId = (req.body?.hospital_id as string) || (req as any).user?.hospital_id || "common";
-      const sanitizedHospitalId = String(rawHospitalId).replace(/[^a-zA-Z0-9_-]/g, "_");
+      const scoped = await scopedHospital(req, res, req.body?.hospital_id);
+      if (!scoped) return;
+      // Already a validated UUID (or the shared folder), so it is safe as a key segment.
+      const sanitizedHospitalId = scoped.hospitalId ?? "common";
       const sanitizedFileName = (file.originalname || "image.png").replace(/[^a-zA-Z0-9._-]/g, "_");
       const storageKey = `uploads/prescription_templates/${sanitizedHospitalId}/${Date.now()}_${sanitizedFileName}`;
 
       const uploadResult = await s3Service.uploadBuffer(
         storageKey,
         file.buffer,
-        file.mimetype || "image/png"
+        mime
       );
 
       res.status(200).json({
@@ -341,9 +423,8 @@ export class PrescriptionTemplatesController {
           mimeType: file.mimetype,
         },
       });
-    } catch (e: any) {
-      logger.error({ err: e }, "Failed to upload prescription template image");
-      res.status(500).json({ error: "Failed to upload image", details: e?.message });
+    } catch (e) {
+      throw toAppError(e, "Failed to upload prescription template image");
     }
   }
 }

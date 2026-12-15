@@ -5,9 +5,11 @@ import {
   ValidationError,
 } from '@/http/errors.js';
 import { logger } from '@/lib/logger.js';
+import { toMobile } from '@/lib/phone.js';
 import { notificationService } from '@/modules/notifications/notification.service.js';
 import { NotificationType } from '@/modules/notifications/notification.types.js';
 import { s3Service } from '@/modules/s3/s3.service.js';
+import { signPhotoUrl } from '@/modules/s3/signStoredUrl.js';
 import { getIO } from '@/socket/index.js';
 import { presenceManager } from '@/socket/presenceManager.js';
 import { getConversationRoom, getUserRoom } from '@/socket/socketRooms.js';
@@ -31,6 +33,12 @@ import {
   isDoctorPatientRelated,
   uniqueIds,
 } from './chatContacts.js';
+import {
+  ADMIN_CHAT_FILE_TYPES,
+  generateSafeStorageKey,
+  MAX_ATTACHMENT_SIZE,
+  validateFileContent,
+} from './fileValidation.js';
 
 export interface ResolvedIdentity {
   patientId?: string;
@@ -44,22 +52,7 @@ export interface ResolvedIdentity {
 
 
 async function signProfileImageUrl(rawUrl?: string | null): Promise<string | null> {
-  if (!rawUrl || !rawUrl.trim()) return null;
-  const trimmed = rawUrl.trim();
-  if (trimmed.includes('amazonaws.com')) {
-    try {
-      const parts = trimmed.split('.amazonaws.com/');
-      if (parts[1]) {
-        const key = parts[1].split('?')[0];
-        if (key) {
-          return await s3Service.getReadUrl(decodeURIComponent(key), 86400);
-        }
-      }
-    } catch {
-      return trimmed;
-    }
-  }
-  return trimmed;
+  return signPhotoUrl(rawUrl);
 }
 
 async function toChatContact(
@@ -275,17 +268,18 @@ export class ChatService {
 
       const { rows: fallbackPatientRows } = await client.query(
         `SELECT id, name, user_account_id, phone, email FROM patients
-         WHERE (phone IS NOT NULL AND $1::text IS NOT NULL AND phone = $1::text)
+         WHERE ($1::text IS NOT NULL AND (phone = $1::text OR RIGHT(REGEXP_REPLACE(phone, '[^0-9]', '', 'g'), 10) = $4::text))
             OR (email IS NOT NULL AND $2::text IS NOT NULL AND lower(email) = lower($2::text))
             OR ($3::text IS NOT NULL AND name ILIKE $3::text)
          LIMIT 1`,
-        [pPhone || null, pEmail || null, pName || null],
+        [pPhone || null, pEmail || null, pName || null, toMobile(pPhone)],
       );
 
 
       if (fallbackPatientRows.length > 0) {
         const p = fallbackPatientRows[0];
-        if (!p.user_account_id) {
+        // Never hand a patient record to a doctor login that shares the number.
+        if (!p.user_account_id && accountRole !== 'doctor') {
           try {
             await client.query(
               `UPDATE patients SET user_account_id = $1, updated_at = NOW() WHERE id = $2`,
@@ -998,7 +992,7 @@ export class ChatService {
         let attachmentUrl = msg.attachment_url || null;
         if (msg.storage_key) {
           try {
-            attachmentUrl = await s3Service.getReadUrl(decodeURIComponent(msg.storage_key), 86400);
+            attachmentUrl = await s3Service.getReadUrl(decodeURIComponent(msg.storage_key));
           } catch (err) {
             logger.warn({ err, messageId: msg.id }, '[Chat] Failed to sign attachment URL');
           }
@@ -1089,7 +1083,7 @@ export class ChatService {
         let attachmentUrl = msg.attachment_url || null;
         if (msg.storage_key) {
           try {
-            attachmentUrl = await s3Service.getReadUrl(decodeURIComponent(msg.storage_key), 86400);
+            attachmentUrl = await s3Service.getReadUrl(decodeURIComponent(msg.storage_key));
           } catch (err) {
             logger.warn({ err, messageId: msg.id }, '[Chat] Failed to sign attachment URL in search');
           }
@@ -1156,111 +1150,23 @@ export class ChatService {
       role,
     );
 
-    const allowedMimes = [
-      'image/jpeg',
-      'image/png',
-      'image/webp',
-      'image/gif',
-      'image/jpg',
-      'application/pdf',
-      'application/msword',
-      'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
-      'application/vnd.ms-excel',
-      'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
-      'text/csv',
-      'text/plain',
-      'audio/webm',
-      'audio/ogg',
-      'audio/mp4',
-      'audio/mpeg',
-      'audio/mp3',
-      'audio/wav',
-      'audio/x-m4a',
-      'audio/aac',
-    ];
-
-    const ext = (file.fileName.toLowerCase().split('.').pop() || '').trim();
-    const allowedExts = [
-      'jpg',
-      'jpeg',
-      'png',
-      'webp',
-      'gif',
-      'pdf',
-      'doc',
-      'docx',
-      'xls',
-      'xlsx',
-      'csv',
-      'txt',
-      'webm',
-      'ogg',
-      'mp3',
-      'wav',
-      'm4a',
-      'aac',
-      'mp4',
-    ];
-
-    const normalizedMime = (file.mimeType || '').toLowerCase();
-    const isAudio =
-      normalizedMime.startsWith('audio/') ||
-      ['webm', 'ogg', 'mp3', 'wav', 'm4a', 'aac'].includes(ext);
-
-    const isAllowed =
-      allowedMimes.includes(normalizedMime) ||
-      normalizedMime.startsWith('image/') ||
-      isAudio ||
-      allowedExts.includes(ext);
-
-    if (!isAllowed) {
-      throw new ValidationError(
-        'Invalid file type. Only images (JPG, PNG, WEBP), documents (PDF, DOC, DOCX), spreadsheets (XLS, XLSX, CSV), and voice notes (WEBM, MP3, WAV, OGG, M4A) are allowed.',
-      );
-    }
-
-    const MAX_SIZE = 15 * 1024 * 1024; // 15 MB
-    if (file.fileSize > MAX_SIZE) {
+    if (file.fileSize > MAX_ATTACHMENT_SIZE) {
       throw new ValidationError('File size exceeds the 15 MB limit.');
     }
 
-    const safeFileName = file.fileName.replace(/[^a-zA-Z0-9._-]/g, '_');
-    const storageKey = `chat/${conversationId}/${Date.now()}_${safeFileName}`;
-    let contentType = normalizedMime;
-    if (!contentType || contentType === 'application/octet-stream') {
-      if (ext === 'pdf') contentType = 'application/pdf';
-      else if (ext === 'doc') contentType = 'application/msword';
-      else if (ext === 'docx') contentType = 'application/vnd.openxmlformats-officedocument.wordprocessingml.document';
-      else if (ext === 'xls') contentType = 'application/vnd.ms-excel';
-      else if (ext === 'xlsx') contentType = 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';
-      else if (ext === 'csv') contentType = 'text/csv';
-      else if (ext === 'png') contentType = 'image/png';
-      else if (ext === 'webp') contentType = 'image/webp';
-      else if (ext === 'jpg' || ext === 'jpeg') contentType = 'image/jpeg';
-      else if (ext === 'webm') contentType = 'audio/webm';
-      else if (ext === 'ogg') contentType = 'audio/ogg';
-      else if (ext === 'mp3') contentType = 'audio/mpeg';
-      else if (ext === 'wav') contentType = 'audio/wav';
-      else if (ext === 'm4a') contentType = 'audio/x-m4a';
-      else if (ext === 'aac') contentType = 'audio/aac';
-      else contentType = 'application/octet-stream';
-    }
+    const {
+      fileName,
+      mimeType: contentType,
+      messageType,
+    } = validateFileContent(file.buffer, file.fileName, file.mimeType, {
+      allowed: ADMIN_CHAT_FILE_TYPES,
+    });
+    const storageKey = generateSafeStorageKey(conversationId, fileName);
 
     await s3Service.uploadBuffer(storageKey, file.buffer, contentType);
-    const signedUrl = await s3Service.getReadUrl(storageKey, 86400);
+    const signedUrl = await s3Service.getReadUrl(storageKey);
 
-    let messageType = 'DOCUMENT';
-    if (isAudio) {
-      messageType = 'VOICE';
-    } else if (normalizedMime.startsWith('image/') || ['jpg', 'jpeg', 'png', 'webp', 'gif'].includes(ext)) {
-      messageType = 'IMAGE';
-    } else if (normalizedMime.includes('pdf') || ext === 'pdf') {
-      messageType = 'PDF';
-    } else if (['xls', 'xlsx', 'csv'].includes(ext) || normalizedMime.includes('excel') || normalizedMime.includes('spreadsheet') || normalizedMime.includes('csv')) {
-      messageType = 'SPREADSHEET';
-    }
-
-    const defaultText = messageType === 'VOICE' ? 'Voice message' : file.fileName;
+    const defaultText = messageType === 'VOICE' ? 'Voice message' : fileName;
     const messageText = caption && caption.trim().length > 0 ? caption.trim() : defaultText;
 
     const savedMessage = await chatRepo.saveMessage(
@@ -1271,7 +1177,7 @@ export class ChatService {
       messageType,
       {
         attachmentUrl: signedUrl,
-        attachmentName: file.fileName,
+        attachmentName: fileName,
         attachmentType: contentType,
         attachmentSize: file.fileSize,
         storageKey,
@@ -1323,8 +1229,8 @@ export class ChatService {
       createdAt: savedMessage.created_at,
       attachment_url: signedUrl,
       attachmentUrl: signedUrl,
-      attachment_name: file.fileName,
-      attachmentName: file.fileName,
+      attachment_name: fileName,
+      attachmentName: fileName,
       attachment_type: contentType,
       attachmentType: contentType,
       attachment_size: file.fileSize,
@@ -1364,7 +1270,7 @@ export class ChatService {
       const notificationBody =
         messageType === 'IMAGE'
           ? 'Sent an image.'
-          : `Sent a PDF document: ${file.fileName}`;
+          : `Sent a PDF document: ${fileName}`;
 
       void Promise.resolve(
         notificationService.sendToUser(
@@ -1402,8 +1308,8 @@ export class ChatService {
       isOutgoing: true,
       attachment_url: signedUrl,
       attachmentUrl: signedUrl,
-      attachment_name: file.fileName,
-      attachmentName: file.fileName,
+      attachment_name: fileName,
+      attachmentName: fileName,
       attachment_type: contentType,
       attachmentType: contentType,
       attachment_size: file.fileSize,
@@ -1430,7 +1336,7 @@ export class ChatService {
       throw new NotFoundError('No attachment associated with this message');
     }
 
-    const downloadUrl = await s3Service.getReadUrl(decodeURIComponent(message.storage_key), 86400);
+    const downloadUrl = await s3Service.getReadUrl(decodeURIComponent(message.storage_key));
 
     return {
       downloadUrl,

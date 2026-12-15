@@ -11,6 +11,7 @@ import {
   UnauthorizedError,
   ValidationError,
 } from '@/http/errors.js';
+import { toMobile } from '@/lib/phone.js';
 import { uploadDocumentToS3 } from '@/modules/medical_records/medicalRecords.service.js';
 import { notifyLabReportUploaded } from '@/modules/notifications/labReportNotifications.js';
 import { s3Service } from '@/modules/s3/s3.service.js';
@@ -371,7 +372,7 @@ export class LabPortalService {
         type: 'LAB_PORTAL_CLIENT',
       };
 
-      const token = jwt.sign(payload, env.JWT_SECRET, { expiresIn: '7d' });
+      const token = jwt.sign(payload, env.JWT_SECRET, { expiresIn: env.WEB_SESSION_EXPIRES_IN as any });
 
       return {
         token,
@@ -985,7 +986,7 @@ export class LabPortalService {
           let signedUrl = row.document_url;
           if (row.storage_key) {
             try {
-              signedUrl = await s3Service.getReadUrl(decodeURIComponent(row.storage_key), 86400);
+              signedUrl = await s3Service.getReadUrl(decodeURIComponent(row.storage_key));
             } catch {
               signedUrl = row.document_url;
             }
@@ -1163,8 +1164,8 @@ export class LabPortalService {
              )
            )
            LEFT JOIN patients pt_phone ON (
-             (appt.patient_phone IS NOT NULL AND pt_phone.phone = appt.patient_phone)
-             OR (p.patient_phone IS NOT NULL AND pt_phone.phone = p.patient_phone)
+             (LENGTH(REGEXP_REPLACE(appt.patient_phone, '[^0-9]', '', 'g')) >= 10 AND RIGHT(REGEXP_REPLACE(pt_phone.phone, '[^0-9]', '', 'g'), 10) = RIGHT(REGEXP_REPLACE(appt.patient_phone, '[^0-9]', '', 'g'), 10))
+             OR (LENGTH(REGEXP_REPLACE(p.patient_phone, '[^0-9]', '', 'g')) >= 10 AND RIGHT(REGEXP_REPLACE(pt_phone.phone, '[^0-9]', '', 'g'), 10) = RIGHT(REGEXP_REPLACE(p.patient_phone, '[^0-9]', '', 'g'), 10))
            )
            WHERE ($1::text IS NOT NULL AND (plt.id::text = $1::text OR plt.prescription_id::text = $1::text))
               OR ($2::text IS NOT NULL AND (p.id::text = $2::text OR plt.prescription_id::text = $2::text))
@@ -1190,8 +1191,10 @@ export class LabPortalService {
       // 3. Fallback: match by patientPhone or patientName if provided
       if (!actualPatientId && patientPhone && patientPhone.trim()) {
         const phoneRes = await client.query(
-          `SELECT id FROM patients WHERE phone = $1 LIMIT 1`,
-          [patientPhone.trim()],
+          `SELECT id FROM patients
+           WHERE phone = $1 OR RIGHT(REGEXP_REPLACE(phone, '[^0-9]', '', 'g'), 10) = $2
+           LIMIT 1`,
+          [patientPhone.trim(), toMobile(patientPhone)],
         );
         if (phoneRes.rows.length > 0) {
           actualPatientId = phoneRes.rows[0].id;
@@ -1284,7 +1287,7 @@ export class LabPortalService {
       let signedUrl = inserted.document_url;
       if (inserted.storage_key) {
         try {
-          signedUrl = await s3Service.getReadUrl(decodeURIComponent(inserted.storage_key), 86400);
+          signedUrl = await s3Service.getReadUrl(decodeURIComponent(inserted.storage_key));
         } catch {
           signedUrl = inserted.document_url;
         }
@@ -1403,7 +1406,7 @@ export class LabPortalService {
             OR pt.user_account_id::text = appt.patient_id::text 
             OR pt.user_id::text = appt.patient_id::text
           ))
-          OR (appt.patient_phone IS NOT NULL AND pt.phone = appt.patient_phone)
+          OR (LENGTH(REGEXP_REPLACE(appt.patient_phone, '[^0-9]', '', 'g')) >= 10 AND RIGHT(REGEXP_REPLACE(pt.phone, '[^0-9]', '', 'g'), 10) = RIGHT(REGEXP_REPLACE(appt.patient_phone, '[^0-9]', '', 'g'), 10))
         )
         LEFT JOIN lab_tests lt ON lt.id::text = plt.lab_test_id::text
         LEFT JOIN labs l ON l.id::text = plt.lab_id::text

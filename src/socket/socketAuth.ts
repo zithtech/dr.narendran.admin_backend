@@ -1,5 +1,7 @@
 import type { Socket } from 'socket.io';
 
+import { toClientMessage } from '@/http/toAppError.js';
+import { logger } from '@/lib/logger.js';
 import { verifyAccessToken } from '@/modules/auth/tokens.js';
 import { chatService } from '@/modules/chat/chat.service.js';
 import * as usersRepository from '@/modules/users/users.repository.js';
@@ -10,13 +12,11 @@ export async function socketAuthMiddleware(
 ): Promise<void> {
   try {
     const authObj = socket.handshake.auth as Record<string, unknown> | undefined;
-    const queryObj = socket.handshake.query as Record<string, unknown> | undefined;
     const headersObj = socket.handshake.headers as Record<string, unknown> | undefined;
 
     const rawToken =
       authObj?.['token'] ||
-      headersObj?.['authorization'] ||
-      queryObj?.['token'];
+      headersObj?.['authorization'];
 
     if (!rawToken || typeof rawToken !== 'string') {
       return next(new Error('Authentication required'));
@@ -61,7 +61,8 @@ export async function socketAuthMiddleware(
     };
 
     next();
-  } catch (err: any) {
-    next(new Error(err?.message || 'Authentication failed'));
+  } catch (err) {
+    logger.warn({ err }, '[Socket] Authentication failed');
+    next(new Error(toClientMessage(err, 'Authentication failed')));
   }
 }

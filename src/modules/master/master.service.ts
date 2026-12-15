@@ -1,9 +1,15 @@
 /* eslint-disable */
 // @ts-nocheck
 import {pool} from '@/db/pool.js';
+import {
+  dropTenantDatabase,
+  grantRuntimeRoleAccess,
+  runtimeRoleNeedingGrants,
+  withProvisioningClient,
+} from '@/db/provisioning.js';
 import {getTenantPool} from '@/db/tenant-pool.js';
 import {env} from '@/config/env.js';
-import {ConflictError} from '@/http/errors.js';
+import { BadRequestError, ConflictError, NotFoundError } from '@/http/errors.js';
 import pg from 'pg';
 import * as pgMigrate from 'node-pg-migrate';
 import crypto from 'crypto';
@@ -83,33 +89,62 @@ export async function ensureMasterTables(client?: any): Promise<void> {
   }
 }
 
+export const DATABASE_NAME_REGEX = /^[a-z_][a-z0-9_]{1,62}$/;
+const RESERVED_DATABASE_NAMES = new Set(['postgres', 'template0', 'template1']);
+
+function getPrimaryDatabaseName(): string | null {
+  try {
+    return new URL(env.DATABASE_URL_ACTIVE).pathname.replace(/^\//, '').trim().toLowerCase() || null;
+  } catch {
+    return null;
+  }
+}
+
+export function validateDatabaseName(databaseName: string): string {
+  const cleanDbName = typeof databaseName === 'string' ? databaseName.trim() : '';
+  if (!DATABASE_NAME_REGEX.test(cleanDbName)) {
+    throw new BadRequestError(
+      'Invalid database name. Must be 2-63 characters matching ^[a-z_][a-z0-9_]{1,62}$.',
+    );
+  }
+  const primaryDb = getPrimaryDatabaseName();
+  if (RESERVED_DATABASE_NAMES.has(cleanDbName) || (primaryDb && cleanDbName === primaryDb)) {
+    throw new BadRequestError(
+      `Database name "${cleanDbName}" is protected and cannot be modified or dropped.`,
+    );
+  }
+  return cleanDbName;
+}
+
 export class MasterService {
   /**
-   * Creates a new tenant, provisions their database, and runs migrations.
+   * Creates a new tenant: its database, its schema, then its `tenants` row.
+   *
+   * Database-level work runs on the owner (provisioning) login, never on the
+   * runtime pool, whose row-level-security role is NOCREATEDB. The tenant row is
+   * written last, so a tenant is only ever listed once its database is ready;
+   * if any step after CREATE DATABASE fails, the new database is dropped again.
    */
   async createTenant(
     tenantName: string,
     databaseName: string,
     status: 'ACTIVE' | 'INACTIVE',
   ) {
-    const cleanDbName = databaseName.trim().toLowerCase();
+    const cleanDbName = validateDatabaseName(databaseName);
+    const quotedDbName = pg.escapeIdentifier(cleanDbName);
     const cleanTenantName = tenantName.trim();
 
-    // 1. Generate unique tenant code
-    const randomHex = crypto.randomBytes(3).toString('hex').toUpperCase(); // e.g., 'A1B2C3'
-    const tenantCode = `T-${randomHex}`;
+    // Unique tenant code, e.g. 'T-A1B2C3'
+    const tenantCode = `T-${crypto.randomBytes(3).toString('hex').toUpperCase()}`;
 
     console.log(
       `Starting tenant provisioning for: ${cleanTenantName} (${tenantCode}, ${cleanDbName})`,
     );
 
+    // 1. The name must not belong to a registered tenant.
     const client = await pool.connect();
-    let tenantId: number;
-
     try {
       await ensureMasterTables(client);
-
-      // 1. Check if database name already exists in tenants table
       const existingTenant = await client.query(
         'SELECT id, tenant_name, database_name FROM tenants WHERE LOWER(database_name) = LOWER($1)',
         [cleanDbName],
@@ -119,40 +154,94 @@ export class MasterService {
           `A tenant with database name "${cleanDbName}" already exists ("${existingTenant.rows[0].tenant_name}"). Please choose a unique database name.`,
         );
       }
+    } finally {
+      client.release();
+    }
 
-      // 2. Check if database already exists in PostgreSQL
-      const existingDb = await client.query(
-        'SELECT 1 FROM pg_database WHERE datname = $1',
-        [cleanDbName],
-      );
-      if (existingDb.rows.length > 0) {
+    // 2. Create the database as the owner login.
+    try {
+      await withProvisioningClient(async (admin) => {
+        const existingDb = await admin.query('SELECT 1 FROM pg_database WHERE datname = $1', [
+          cleanDbName,
+        ]);
+        if (existingDb.rows.length > 0) {
+          throw new ConflictError(
+            `PostgreSQL database "${cleanDbName}" already exists on the server. Please choose a different database name.`,
+          );
+        }
+        console.log(`Creating PostgreSQL database: ${cleanDbName}`);
+        await admin.query(`CREATE DATABASE ${quotedDbName}`);
+      });
+    } catch (error: any) {
+      if (error?.code === '42P04') {
         throw new ConflictError(
           `PostgreSQL database "${cleanDbName}" already exists on the server. Please choose a different database name.`,
         );
       }
+      if (!(error instanceof ConflictError)) {
+        console.error(`Failed to create tenant database ${cleanDbName}:`, error);
+      }
+      throw error; // nothing was created, nothing to clean up
+    }
 
-      await client.query('BEGIN');
-
-      // 2. Insert into tenants table
-      const result = await client.query(
-        `INSERT INTO tenants (tenant_code, tenant_name, database_name, status)
-         VALUES ($1, $2, $3, $4) RETURNING id`,
-        [tenantCode, cleanTenantName, cleanDbName, status],
-      );
-      tenantId = result.rows[0].id;
-
-      // 3. Create actual database (Postgres doesn't allow CREATE DATABASE inside a transaction block)
-      await client.query('COMMIT');
-
-      console.log(`Creating PostgreSQL database: ${cleanDbName}`);
-      await client.query(`CREATE DATABASE "${cleanDbName}"`);
-    } catch (error: any) {
+    // 3. From here on the database exists: any failure drops it again.
+    let tenantId: number;
+    try {
+      // Schema, as the owner, so the tables belong to the migration login.
+      console.log(`Running tenant schema migrations for ${cleanDbName}`);
       try {
-        await client.query('ROLLBACK');
-      } catch (_rb) {}
+        await withProvisioningClient(async (tenantClient) => {
+          // @ts-ignore
+          const migrate =
+            pgMigrate.runner ||
+            pgMigrate.default?.default ||
+            pgMigrate.default ||
+            pgMigrate;
 
-      if (error.code === '23505') {
-        if (error.constraint === 'tenants_database_name_key' || error.detail?.includes('database_name')) {
+          await migrate({
+            dbClient: tenantClient,
+            dir: 'migrations-tenant',
+            direction: 'up',
+            migrationsTable: 'pgmigrations',
+            log: () => {}, // silence output
+          });
+
+          const runtimeRole = runtimeRoleNeedingGrants();
+          if (runtimeRole) {
+            await grantRuntimeRoleAccess(tenantClient, cleanDbName, runtimeRole);
+          }
+        }, cleanDbName);
+      } catch (error: any) {
+        throw new Error(`Tenant database schema setup failed: ${error?.message || error}`);
+      }
+      console.log(`Tenant migrations completed successfully for ${cleanDbName}`);
+
+      // 4. Register the tenant only now that its database is usable.
+      const registerClient = await pool.connect();
+      try {
+        const result = await registerClient.query(
+          `INSERT INTO tenants (tenant_code, tenant_name, database_name, status)
+           VALUES ($1, $2, $3, $4) RETURNING id`,
+          [tenantCode, cleanTenantName, cleanDbName, status],
+        );
+        tenantId = result.rows[0].id;
+      } finally {
+        registerClient.release();
+      }
+    } catch (error: any) {
+      console.error(`Failed to provision tenant ${cleanTenantName} (${cleanDbName}):`, error);
+      try {
+        await dropTenantDatabase(cleanDbName);
+        console.log(`Cleaned up failed tenant database ${cleanDbName}`);
+      } catch (cleanupErr) {
+        console.warn(`Failed to clean up tenant database ${cleanDbName}:`, cleanupErr);
+      }
+
+      if (error?.code === '23505') {
+        if (
+          error.constraint === 'tenants_database_name_key' ||
+          error.detail?.includes('database_name')
+        ) {
           throw new ConflictError(
             `Database name "${cleanDbName}" already exists. Please choose a different database name.`,
           );
@@ -161,78 +250,7 @@ export class MasterService {
           throw new ConflictError(`Tenant code collision generated. Please try submitting again.`);
         }
       }
-
-      console.error(`Failed to provision tenant DB for ${cleanTenantName}:`, error);
       throw error;
-    } finally {
-      client.release();
-    }
-
-    // 4. Run tenant migrations programmatically
-    console.log(`Running tenant schema migrations for ${cleanDbName}`);
-
-    const masterUrl = new URL(env.DATABASE_URL_ACTIVE);
-    masterUrl.pathname = `/${cleanDbName}`;
-    const tenantConnectionString = masterUrl.toString();
-
-    const tenantClient = new pg.Client({
-      connectionString: tenantConnectionString,
-      ssl: env.DB_SSL
-        ? {rejectUnauthorized: env.DB_SSL_REJECT_UNAUTHORIZED}
-        : false,
-    });
-    await tenantClient.connect();
-
-    try {
-      // @ts-ignore
-      const migrate =
-        pgMigrate.runner ||
-        pgMigrate.default?.default ||
-        pgMigrate.default ||
-        pgMigrate;
-
-      await migrate({
-        dbClient: tenantClient,
-        dir: 'migrations-tenant',
-        direction: 'up',
-        migrationsTable: 'pgmigrations',
-        log: () => {}, // silence output
-      });
-
-      console.log(
-        `Tenant migrations completed successfully for ${cleanDbName}`,
-      );
-    } catch (error: any) {
-      console.error(
-        `Failed to run tenant migrations or seed for ${cleanDbName}:`,
-        error,
-      );
-
-      // Clean up orphaned tenant row and database if migrations failed
-      if (tenantId) {
-        try {
-          const cleanupClient = await pool.connect();
-          try {
-            await cleanupClient.query('DELETE FROM tenants WHERE id = $1', [tenantId]);
-            await cleanupClient.query(
-              `SELECT pg_terminate_backend(pg_stat_activity.pid)
-               FROM pg_stat_activity
-               WHERE pg_stat_activity.datname = $1 AND pid <> pg_backend_pid()`,
-              [cleanDbName],
-            );
-            await cleanupClient.query(`DROP DATABASE IF EXISTS "${cleanDbName}"`);
-            console.log(`Cleaned up failed tenant database ${cleanDbName}`);
-          } finally {
-            cleanupClient.release();
-          }
-        } catch (cleanupErr) {
-          console.warn(`Failed to clean up failed tenant ${cleanDbName}:`, cleanupErr);
-        }
-      }
-
-      throw new Error(`Tenant database schema setup failed: ${error.message || error}`);
-    } finally {
-      await tenantClient.end();
     }
 
     return {
@@ -294,9 +312,9 @@ export class MasterService {
         [tenantId],
       );
       if (rows.length === 0) {
-        throw new Error('Tenant not found');
+        throw new NotFoundError('Tenant not found');
       }
-      databaseName = rows[0].database_name;
+      databaseName = validateDatabaseName(rows[0].database_name);
       tenantName = rows[0].tenant_name;
 
       console.log(
@@ -306,23 +324,10 @@ export class MasterService {
       // 2. Delete the row from the Master DB (cascades to tenant_admin_master_login)
       await client.query('DELETE FROM tenants WHERE id = $1', [tenantId]);
 
-      // 3. Drop the physical database
-      // Must not be in a transaction block
+      // 3. Drop the physical database, as the owner login: the runtime role
+      // (row-level security, NOCREATEDB) cannot drop databases.
       console.log(`Dropping PostgreSQL database: ${databaseName}`);
-
-      // We must close all existing connections to the DB before dropping it.
-      // In PostgreSQL we can terminate connections:
-      await client.query(
-        `
-        SELECT pg_terminate_backend(pg_stat_activity.pid)
-        FROM pg_stat_activity
-        WHERE pg_stat_activity.datname = $1
-          AND pid <> pg_backend_pid()
-      `,
-        [databaseName],
-      );
-
-      await client.query(`DROP DATABASE IF EXISTS "${databaseName}"`);
+      await dropTenantDatabase(databaseName);
 
       console.log(`Tenant ${tenantName} deleted successfully`);
       return {success: true};
@@ -371,7 +376,7 @@ export class MasterService {
         'SELECT database_name FROM tenants WHERE id = $1',
         [tenantId],
       );
-      if (tenantRows.length === 0) throw new Error('Tenant not found');
+      if (tenantRows.length === 0) throw new NotFoundError('Tenant');
       const databaseName = tenantRows[0].database_name;
 
       // 2. Insert into Master DB
@@ -397,7 +402,7 @@ export class MasterService {
       return rows[0];
     } catch (err: any) {
       if (err.code === '23505') {
-        throw new Error('Admin username already exists');
+        throw new BadRequestError('Admin username already exists');
       }
       throw err;
     } finally {
@@ -422,7 +427,7 @@ export class MasterService {
         [adminId],
       );
 
-      if (adminRows.length === 0) throw new Error('Admin not found');
+      if (adminRows.length === 0) throw new NotFoundError('Admin');
       const {username, database_name} = adminRows[0];
 
       // 2. Update Master DB
@@ -463,7 +468,7 @@ export class MasterService {
         [adminId],
       );
 
-      if (adminRows.length === 0) throw new Error('Admin not found');
+      if (adminRows.length === 0) throw new NotFoundError('Admin');
       const {username, database_name} = adminRows[0];
 
       // 2. Update Master DB
@@ -510,7 +515,7 @@ export class MasterService {
         [adminId],
       );
 
-      if (adminRows.length === 0) throw new Error('Admin not found');
+      if (adminRows.length === 0) throw new NotFoundError('Admin');
       const {old_username, database_name} = adminRows[0];
 
       let passwordHash: string | undefined;
@@ -593,7 +598,7 @@ export class MasterService {
       }
     } catch (err: any) {
       if (err.code === '23505') {
-        throw new Error('Admin username already exists');
+        throw new BadRequestError('Admin username already exists');
       }
       throw err;
     } finally {
@@ -615,7 +620,7 @@ export class MasterService {
         [adminId],
       );
 
-      if (adminRows.length === 0) throw new Error('Admin not found');
+      if (adminRows.length === 0) throw new NotFoundError('Admin');
       const {username, database_name} = adminRows[0];
 
       // 2. Delete from Master DB
@@ -675,7 +680,7 @@ export class MasterService {
       );
       return rows[0];
     } catch (err: any) {
-      if (err.code === '23505') throw new Error('Email already exists');
+      if (err.code === '23505') throw new BadRequestError('Email already exists');
       throw err;
     } finally {
       client.release();
@@ -782,8 +787,9 @@ export class MasterService {
         },
       });
 
-      const appBaseUrl = resolveAppBaseUrl(urlContext);
-      const resetUrl = `${appBaseUrl}/master/reset-password?token=${token}`;
+      // Build reset URL strictly from server-configured APP_URL (never request Origin/Referer)
+      const baseUrl = env.APP_URL.replace(/\/+$/, '');
+      const resetUrl = `${baseUrl}/master/reset-password?token=${token}`;
 
       const emailHtml = generatePasswordResetEmailHtml({
         name: user.name || user.email,
@@ -791,7 +797,7 @@ export class MasterService {
         expiresMinutes: 60,
         hospitalName: 'HMS Admin',
         hospitalSubtext: 'Healthcare Platform Administration',
-        logoUrl: `${appBaseUrl}/assets/brand-logo.png`,
+        logoUrl: `${baseUrl}/assets/brand-logo.png`,
       });
       const emailText = generatePasswordResetEmailText({
         name: user.name || user.email,
@@ -830,7 +836,7 @@ export class MasterService {
       );
 
       if (rows.length === 0) {
-        throw new Error('Invalid or expired token');
+        throw new BadRequestError('Invalid or expired token');
       }
 
       const userId = rows[0].id;

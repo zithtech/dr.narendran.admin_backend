@@ -1,7 +1,5 @@
 import { Router } from 'express';
 
-import { requireAuth } from '@/http/middleware/authenticate.js';
-import { requirePermission } from '@/http/middleware/rbac.middleware.js';
 import { allianceCategoriesRouter } from '@/modules/alliances/allianceCategories.routes.js';
 import { allianceDoctorsRouter } from '@/modules/alliances/allianceDoctors.routes.js';
 import { allianceSpecializationsRouter } from '@/modules/alliances/allianceSpecializations.routes.js';
@@ -37,7 +35,6 @@ import { pharmacyOrdersRouter } from '@/modules/pharmacy_orders/pharmacy_orders.
 import { prescriptionTemplatesRouter } from '@/modules/prescription_templates/prescription_templates.routes.js';
 import { prescriptionsRouter } from '@/modules/prescriptions/prescriptions.routes.js';
 import { profileRouter } from '@/modules/profile/profile.routes.js';
-import { proxyImage } from '@/modules/proxy/proxy.controller.js';
 import { proxyRouter } from '@/modules/proxy/proxy.routes.js';
 import { rbacRouter } from '@/modules/rbac/rbac.routes.js';
 import { referralsRouter } from '@/modules/referrals/referrals.routes.js';
@@ -114,18 +111,4 @@ apiRouter.use('/patient-timelines', patientTimelinesRouter);
 apiRouter.use('/admin/medical-records', medicalRecordsRouter);
 apiRouter.use('/medical-records', medicalRecordsRouter);
 apiRouter.use('/upload', uploadRouter);
-
-// Fallback storage routes ensuring legacy storage URLs stream cleanly
-// Medical documents: the same login + Medical Records read permission as /:id/file.
-apiRouter.use('/medical-records/storage', requireAuth, requirePermission('MEDICAL_RECORDS', 'read', ['PATIENTS']), (req, res) => {
-  const rawKey = (req.url || '').replace(/^\//, '').split('?')[0] || '';
-  req.query['key'] = decodeURIComponent(rawKey);
-  return proxyImage(req, res);
-});
-apiRouter.use('/staff/storage', (req, res) => {
-  const rawKey = (req.url || '').replace(/^\//, '').split('?')[0] || '';
-  req.query['key'] = decodeURIComponent(rawKey);
-  return proxyImage(req, res);
-});
-
 

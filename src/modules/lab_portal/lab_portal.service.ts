@@ -372,7 +372,7 @@ export class LabPortalService {
         type: 'LAB_PORTAL_CLIENT',
       };
 
-      const token = jwt.sign(payload, env.JWT_SECRET, { expiresIn: '7d' });
+      const token = jwt.sign(payload, env.JWT_SECRET, { expiresIn: env.WEB_SESSION_EXPIRES_IN as any });
 
       return {
         token,

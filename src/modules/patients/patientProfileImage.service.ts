@@ -11,7 +11,9 @@ import { s3Service } from '@/modules/s3/s3.service.js';
  * Patient profile image storage.
  *
  * Every patient profile photo (admin Create/Edit Patient, and the patient's own
- * avatar upload) goes through here, and from here to S3.
+ * avatar upload) goes through here, and from here through `s3Service.uploadBuffer`,
+ * which stores the object in S3/R2 only and throws (503) when it cannot, so no
+ * server-local reference is ever stored on a patient record.
  */
 
 export const PATIENT_PROFILE_IMAGE_PREFIX = 'uploads/patient-profiles/';
@@ -85,6 +87,7 @@ export async function uploadPatientProfileImage(params: {
   const type = validatePatientProfileImage(params.buffer, params.mimeType);
   const key = buildKey(type, params.originalName, params.subfolder);
 
+  // Throws ServiceUnavailableError (503) if the object could not be stored.
   const result = await s3Service.uploadBuffer(key, params.buffer, type.mime);
   return { url: result.fileUrl, key: result.key || key, mimeType: type.mime, size: params.buffer.length };
 }

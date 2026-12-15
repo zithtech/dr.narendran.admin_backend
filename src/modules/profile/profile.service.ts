@@ -2,8 +2,11 @@ import { NotFoundError, ValidationError } from '@/http/errors.js';
 import { imageExtensionForUpload } from '@/modules/chat/fileValidation.js';
 import { signPhotoUrl } from '@/modules/s3/signStoredUrl.js';
 
+import { env } from '@/config/env.js';
+
 import {
   deletePatientProfileImage,
+  normalizeProfileImageReference,
   uploadPatientProfileImage,
 } from '../patients/patientProfileImage.service.js';
 import { validatePatientAndEmergencyPhones } from '../patients/phoneValidation.utils.js';
@@ -77,6 +80,49 @@ export async function getPresignedUploadUrl(
   return s3Service.getUploadUrl(key, contentType);
 }
 
+/**
+ * Accepts a client-supplied avatar reference only if it points at our object
+ * storage: an S3 / R2 object URL (presigned query strings are stripped) or a bare
+ * storage key. Local paths such as `/uploads/...` and arbitrary external URLs are
+ * rejected, so an avatar can never reference the container disk.
+ */
+function toStorageAvatarReference(value?: string | null): string | null {
+  if (value === undefined || value === null || value.trim() === '') return null;
+  const ref = normalizeProfileImageReference(value);
+  if (!ref) return null;
+
+  if (/^https:\/\//i.test(ref)) {
+    let host = '';
+    try {
+      host = new URL(ref).hostname.toLowerCase();
+    } catch {
+      throw new ValidationError('Invalid avatar URL.');
+    }
+    let r2PublicHost = '';
+    try {
+      r2PublicHost = env.R2_PUBLIC_URL ? new URL(env.R2_PUBLIC_URL).hostname.toLowerCase() : '';
+    } catch {
+      r2PublicHost = '';
+    }
+    if (
+      host.endsWith('.amazonaws.com') ||
+      host.endsWith('.r2.cloudflarestorage.com') ||
+      (r2PublicHost !== '' && host === r2PublicHost)
+    ) {
+      return ref;
+    }
+    throw new ValidationError('Avatar must be stored in the application\'s file storage.');
+  }
+
+  // A bare object-storage key (e.g. patient-profiles/<user>/profile_picture_123.jpg or
+  // uploads/patient-profiles/...). A leading "/" (a local path such as /uploads/x.jpg),
+  // a scheme or a traversal segment is rejected.
+  if (!/^[a-zA-Z0-9][a-zA-Z0-9_./-]*$/.test(ref) || ref.includes('..')) {
+    throw new ValidationError('Avatar must be stored in the application\'s file storage.');
+  }
+  return ref;
+}
+
 export async function uploadAvatar(
   userId: string,
   options: {
@@ -86,7 +132,7 @@ export async function uploadAvatar(
     mimeType?: string | undefined;
   },
 ): Promise<{avatarUrl: string}> {
-  const directUrl = options.avatarUrl ?? options.profileImageUrl;
+  const directUrl = toStorageAvatarReference(options.avatarUrl ?? options.profileImageUrl);
   if (directUrl) {
     await profileRepository.updateAvatarUrl(userId, directUrl);
 

@@ -1,9 +1,10 @@
 import type { Request, Response } from "express";
 
-import { ForbiddenError, ValidationError } from "@/http/errors.js";
+import { pool } from "@/db/pool.js";
+import { ForbiddenError, UnauthorizedError, ValidationError } from "@/http/errors.js";
 import { toAppError } from "@/http/toAppError.js";
+import { patientTimelinesService } from "@/modules/patient_timelines/patientTimelines.service.js";
 
-import { PrescriptionTemplatesService } from "../prescription_templates/prescription_templates.service.js";
 import { prescriptionsService } from "./prescriptions.service.js";
 
 /**
@@ -185,6 +186,19 @@ export const PrescriptionsController = {
         res.status(400).json({ error: "Invalid prescription ID" });
         return;
       }
+      const prescription = await prescriptionsService.getPrescriptionById(id);
+      if (!prescription) {
+        res.status(404).json({ error: "Prescription not found" });
+        return;
+      }
+      const user = (req as any).user;
+      if (!user) {
+        throw new UnauthorizedError("Authentication required.");
+      }
+      const isAuthorized = await prescriptionsService.canAccessPrescription(user.id, user.rbacRole || user.role, prescription);
+      if (!isAuthorized) {
+        throw new ForbiddenError("You do not have permission to view this prescription.");
+      }
       const { pdfBuffer, filename } = await prescriptionsService.generatePrescriptionPdf(id);
       const disposition = req.query["inline"] === "true" ? "inline" : "attachment";
       const safeFilename = filename.replace(/["\r\n]/g, "");
@@ -204,6 +218,19 @@ export const PrescriptionsController = {
         res.status(400).json({ error: "Invalid prescription ID" });
         return;
       }
+      const prescription = await prescriptionsService.getPrescriptionById(id);
+      if (!prescription) {
+        res.status(404).json({ error: "Prescription not found" });
+        return;
+      }
+      const user = (req as any).user;
+      if (!user) {
+        throw new UnauthorizedError("Authentication required.");
+      }
+      const isAuthorized = await prescriptionsService.canAccessPrescription(user.id, user.rbacRole || user.role, prescription);
+      if (!isAuthorized) {
+        throw new ForbiddenError("You do not have permission to view this prescription.");
+      }
       const html = await prescriptionsService.generatePrescriptionHtml(id);
       res.setHeader("Content-Type", "text/html");
       res.send(html);
@@ -214,22 +241,77 @@ export const PrescriptionsController = {
 
   async renderHtmlToPdf(req: Request, res: Response) {
     try {
-      const rawHtml = typeof req.body?.html === 'string' ? req.body.html : '';
-      if (!rawHtml || !rawHtml.trim()) {
-        res.status(400).json({ error: "HTML content is required to render PDF" });
+      if (req.body?.html !== undefined) {
+        res.status(400).json({
+          error: "Raw HTML rendering is not permitted. Only server-managed templates may be rendered.",
+        });
         return;
       }
-      const html = rawHtml.replace(/\bDr\.?\s+Dr\.?\s+/gi, 'Dr. ');
-      const rawFilename = typeof req.body?.filename === 'string' && req.body.filename.trim()
-        ? req.body.filename.trim()
-        : 'clinical_dossier.pdf';
-      const safeFilename = rawFilename.replace(/["\r\n]/g, "");
 
-      const pdfBuffer = await PrescriptionTemplatesService.generatePdfBuffer(html);
-      res.setHeader("Content-Type", "application/pdf");
-      res.setHeader("Content-Disposition", `attachment; filename="${safeFilename}"`);
-      res.setHeader("Access-Control-Expose-Headers", "Content-Disposition");
-      res.send(pdfBuffer);
+      const prescriptionId = typeof req.body?.prescriptionId === "string" ? req.body.prescriptionId.trim() : "";
+      const patientId = typeof req.body?.patientId === "string" ? req.body.patientId.trim() : "";
+      const user = (req as any).user;
+
+      if (prescriptionId) {
+        const prescription = await prescriptionsService.getPrescriptionById(prescriptionId);
+        if (!prescription) {
+          res.status(404).json({ error: "Prescription not found" });
+          return;
+        }
+        if (user) {
+          const isAuthorized = await prescriptionsService.canAccessPrescription(
+            user.id,
+            user.rbacRole || user.role,
+            prescription,
+          );
+          if (!isAuthorized) {
+            throw new ForbiddenError("You do not have permission to view this prescription.");
+          }
+        }
+        const { pdfBuffer, filename } = await prescriptionsService.generatePrescriptionPdf(prescriptionId);
+        const rawFilename =
+          typeof req.body?.filename === "string" && req.body.filename.trim()
+            ? req.body.filename.trim()
+            : filename;
+        const safeFilename = rawFilename.replace(/["\r\n]/g, "");
+        res.setHeader("Content-Type", "application/pdf");
+        res.setHeader("Content-Disposition", `attachment; filename="${safeFilename}"`);
+        res.setHeader("Access-Control-Expose-Headers", "Content-Disposition");
+        res.send(pdfBuffer);
+        return;
+      }
+
+      if (patientId) {
+        const userRole = String(user?.role || "").toLowerCase();
+        if (userRole === "patient" && user?.id) {
+          const ownership = await pool.query(
+            `SELECT 1 FROM patients
+              WHERE (id::text = $1 OR user_account_id::text = $1 OR user_id::text = $1)
+                AND (id::text = $2 OR user_account_id::text = $2 OR user_id::text = $2)
+              LIMIT 1`,
+            [patientId, String(user.id)],
+          );
+          if (ownership.rows.length === 0) {
+            throw new ForbiddenError("You do not have permission to export this patient dossier.");
+          }
+        }
+
+        const pdfBuffer = await patientTimelinesService.getPatientHistoryPdf(patientId);
+        const rawFilename =
+          typeof req.body?.filename === "string" && req.body.filename.trim()
+            ? req.body.filename.trim()
+            : `Clinical_Dossier_${patientId.slice(0, 8)}.pdf`;
+        const safeFilename = rawFilename.replace(/["\r\n]/g, "");
+        res.setHeader("Content-Type", "application/pdf");
+        res.setHeader("Content-Disposition", `attachment; filename="${safeFilename}"`);
+        res.setHeader("Access-Control-Expose-Headers", "Content-Disposition");
+        res.send(pdfBuffer);
+        return;
+      }
+
+      res.status(400).json({
+        error: "A server template identifier (patientId or prescriptionId) is required.",
+      });
     } catch (err) {
       throw toAppError(err, "Failed to render PDF");
     }

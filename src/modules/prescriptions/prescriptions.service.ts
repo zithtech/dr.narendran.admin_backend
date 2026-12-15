@@ -435,7 +435,7 @@ export class PrescriptionsService {
         SELECT 
           p.id,
           ${rxColSelect},
-          p.patient_id,
+          COALESCE(pat.id, pat_appt.id, p.patient_id) as patient_id,
           p.appointment_id,
           p.prescription_date,
           p.status,
@@ -682,7 +682,7 @@ export class PrescriptionsService {
         SELECT 
           p.id,
           ${rxColSelect},
-          p.patient_id,
+          COALESCE(pat.id, pat_appt.id, p.patient_id) as patient_id,
           p.appointment_id,
           p.prescription_date,
           p.status,
@@ -1597,7 +1597,8 @@ export class PrescriptionsService {
     role: string | undefined,
     prescription: FormattedPrescription,
   ): Promise<boolean> {
-    if (role && ["doctor", "admin", "superadmin"].includes(role.toLowerCase())) {
+    const normalizedRole = role ? role.trim().toLowerCase() : "";
+    if (normalizedRole && normalizedRole !== "patient" && normalizedRole !== "patients") {
       return true;
     }
     if (!prescription.patient_id) return false;

@@ -1,10 +1,11 @@
 /* eslint-disable */
 // @ts-nocheck
+import { resolveHomeTenantId } from './currentTenant.js';
 import type { Request, Response } from 'express';
 import { z } from 'zod';
 import { toAppError } from '@/http/toAppError.js';
 import { tenantAuthService } from './tenant.auth.service.js';
-import { extractRequestOrigin } from '@/utils/portalUrl.js';
+import { env } from '@/config/env.js';
 import { signAccessToken } from '@/modules/auth/tokens.js';
 import { scheduleOnboardingEmail } from '@/modules/onboarding/onboardingEmail.service.js';
 import { settingsService } from '@/modules/settings/settings.service.js';
@@ -53,7 +54,8 @@ export const TenantAuthController = {
         email: user.username || 'admin@drnarendran.com',
         role,
         tokenVersion: 0,
-      });
+        tenantId: user.tenantId,
+      }, { expiresIn: env.WEB_SESSION_EXPIRES_IN });
 
       let settings: any = null;
       try {
@@ -108,7 +110,10 @@ export const TenantAuthController = {
         email: user.username || 'admin@drnarendran.com',
         role,
         tokenVersion: 0,
-      });
+        // A central tenant-admin account carries its own tenant; accounts that
+        // live in this database belong to its home tenant.
+        tenantId: user.tenantId ?? (await resolveHomeTenantId()),
+      }, { expiresIn: env.WEB_SESSION_EXPIRES_IN });
 
       let settings: any = null;
       try {
@@ -161,6 +166,7 @@ export const TenantAuthController = {
         email: user.username || 'patient@drnarendran.com',
         role: 'patient',
         tokenVersion: 0,
+        tenantId: await resolveHomeTenantId(),
       });
 
       let settings: any = null;
@@ -193,8 +199,7 @@ export const TenantAuthController = {
         return;
       }
 
-      const origin = extractRequestOrigin(req);
-      const result = await tenantAuthService.requestPasswordReset(email.trim(), origin);
+      const result = await tenantAuthService.requestPasswordReset(email.trim());
       res.json(result);
     } catch (err) {
       throw toAppError(err, 'Failed to process forgot password request');

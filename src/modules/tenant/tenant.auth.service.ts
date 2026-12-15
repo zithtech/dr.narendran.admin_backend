@@ -3,6 +3,7 @@
 import crypto from 'crypto';
 import { hash, verify } from 'argon2';
 import { pool } from '@/db/pool.js';
+import { isTenantId } from '@/db/tenantContext.js';
 import { getTenantPool } from '@/db/tenant-pool.js';
 import { env } from '@/config/env.js';
 import { BadRequestError, ForbiddenError, UnauthorizedError } from '@/http/errors.js';
@@ -47,6 +48,15 @@ async function verifyPasswordSafe(hashStr: string | null | undefined, plain: str
   return hashStr === plain;
 }
 
+/** An account accepted by the central admin login. */
+export interface AdminLoginAccount {
+  id: string;
+  username: string;
+  role: string;
+  /** The account's tenant; null means the home tenant of this database. */
+  tenantId: string | null;
+}
+
 export class TenantAuthService {
   async getDatabaseNameForTenantCode(
     tenantCode: string,
@@ -69,7 +79,7 @@ export class TenantAuthService {
     try {
       const { rows } = await client.query(
         `
-        SELECT a.id, a.username, a.password_hash, a.role, a.status, t.database_name 
+        SELECT a.id, a.username, a.password_hash, a.role, a.status, t.database_name, a.tenant_id::text AS tenant_id
         FROM tenant_admin_master_login a
         JOIN tenants t ON a.tenant_id = t.id
         WHERE a.username = $1 AND t.tenant_code = $2
@@ -97,13 +107,14 @@ export class TenantAuthService {
         role: user.role,
         tenantCode,
         databaseName: user.database_name,
+        tenantId: user.tenant_id as string,
       };
     } finally {
       client.release();
     }
   }
 
-  async adminLogin(username: string, passwordPlain: string) {
+  async adminLogin(username: string, passwordPlain: string): Promise<AdminLoginAccount> {
     const client = await pool.connect();
     try {
       const cleanIdentifier = (username || '').trim();
@@ -132,6 +143,7 @@ export class TenantAuthService {
               id: user.id,
               username: user.username,
               role: user.role,
+              tenantId: null,
             };
           }
         }
@@ -162,6 +174,7 @@ export class TenantAuthService {
               id: user.id,
               username: user.username,
               role: user.role,
+              tenantId: null,
             };
           }
         }
@@ -191,6 +204,7 @@ export class TenantAuthService {
               id: user.id,
               username: user.email || user.name,
               role: user.role || 'SUPER_ADMIN',
+              tenantId: null,
             };
           }
         }
@@ -200,31 +214,47 @@ export class TenantAuthService {
         }
       }
 
-      // 4. Check tenant_admin_master_login table
+      // 4. Check tenant_admin_master_login (central table: rows of many tenants).
+      //    The token must carry the tenant the matched account belongs to, never
+      //    this database's home tenant; usernames are only unique per tenant, so
+      //    every row with this username is checked and an ambiguous match refused.
       try {
         const { rows } = await client.query(
-          `SELECT id, username, password_hash, role, status
-           FROM tenant_admin_master_login
-           WHERE lower(username) = lower($1)`,
+          `SELECT a.id, a.username, a.password_hash, a.role, a.status, a.tenant_id::text AS tenant_id
+           FROM tenant_admin_master_login a
+           JOIN tenants t ON t.id = a.tenant_id
+           WHERE lower(a.username) = lower($1)`,
           [cleanIdentifier],
         );
 
-        if (rows.length > 0) {
-          const user = rows[0];
-          const isValid = await verifyPasswordSafe(user.password_hash, passwordPlain);
-          if (isValid) {
-            if (user.status && user.status.toUpperCase() !== 'ACTIVE') {
-              throw new UnauthorizedError('Account is inactive');
-            }
-            return {
-              id: user.id,
-              username: user.username,
-              role: user.role || 'ADMIN',
-            };
+        const matches = [];
+        for (const row of rows) {
+          if (await verifyPasswordSafe(row.password_hash, passwordPlain)) matches.push(row);
+        }
+
+        if (matches.length > 1) {
+          // Same username and password at more than one tenant: the caller must
+          // say which one, through the tenant login (tenant code).
+          throw new Error('Invalid credentials');
+        }
+
+        const user = matches[0];
+        if (user) {
+          if (user.status && user.status.toUpperCase() !== 'ACTIVE') {
+            throw new Error('Account is inactive');
           }
+          if (!isTenantId(user.tenant_id)) {
+            throw new Error('Invalid credentials');
+          }
+          return {
+            id: user.id,
+            username: user.username,
+            role: user.role || 'ADMIN',
+            tenantId: user.tenant_id,
+          };
         }
       } catch (err: any) {
-        if (err.message === 'Account is inactive') {
+        if (err.message === 'Account is inactive' || err.message === 'Invalid credentials') {
           throw err;
         }
       }
@@ -251,6 +281,7 @@ export class TenantAuthService {
               id: user.id,
               username: user.email || user.phone,
               role: user.role || 'patient',
+              tenantId: null,
             };
           }
         }
@@ -438,7 +469,7 @@ export class TenantAuthService {
     `);
   }
 
-  async requestPasswordReset(identifier: string, origin?: string): Promise<{ message: string }> {
+  async requestPasswordReset(identifier: string): Promise<{ message: string }> {
     const client = await pool.connect();
     try {
       await this.initResetTokensTable(client);
@@ -558,8 +589,8 @@ export class TenantAuthService {
           [email.toLowerCase(), token, matchedUser.id, matchedUser.table, expiresAt],
         );
 
-        // Build reset URL based on active environment (local vs production)
-        const cleanOrigin = resolveAppBaseUrl({ requestOrigin: origin }).replace(/\/+$/, '');
+        // Build reset URL strictly from server-configured APP_URL (never request Origin/Referer)
+        const cleanOrigin = env.APP_URL.replace(/\/+$/, '');
         const resetUrl = `${cleanOrigin}/reset-password?token=${token}`;
 
         // Retrieve hospital branding settings (Hospital Name and Logo)

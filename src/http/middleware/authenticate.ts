@@ -2,6 +2,7 @@ import type {Request, RequestHandler} from 'express';
 import jwt from 'jsonwebtoken';
 
 import {env} from '@/config/env.js';
+import {runWithTenantScope, tenantScopeFromToken} from '@/db/tenantContext.js';
 import {ForbiddenError, UnauthorizedError} from '@/http/errors.js';
 import {verifyAccessToken} from '@/modules/auth/tokens.js';
 import * as usersRepository from '@/modules/users/users.repository.js';
@@ -62,28 +63,38 @@ export const requireAuth: RequestHandler = (req, _res, next) => {
 
       try {
         const payload = verifyAccessToken(token);
+        const scope = tenantScopeFromToken(payload);
+        req.tenantScope = scope;
 
-        const current = await usersRepository.findAuthContextById(payload.sub);
-
-        /* Deleted (or never existed) - 401 so the app clears its stored token
-           rather than retrying forever with a token for a dead account. */
-        if (current === null) {
-          throw new UnauthorizedError('Your session is no longer valid.');
-        }
-
-        if (current.tokenVersion !== payload.tokenVersion) {
-          throw new UnauthorizedError(
-            'Your session has been revoked. Please log in again.',
+        /* The account lookup and the whole downstream handler chain run with the
+           token's tenant applied to every pooled connection (row-level security). */
+        await runWithTenantScope(scope, async () => {
+          const current = await usersRepository.findAuthContextById(
+            payload.sub,
+            payload.role,
           );
-        }
 
-        req.user = {
-          id: current.id,
-          email: current.email,
-          role: current.role,
-          ...(current.rbacRole ? {rbacRole: current.rbacRole} : {}),
-        };
-        next();
+          /* Deleted (or never existed) - 401 so the app clears its stored token
+             rather than retrying forever with a token for a dead account. */
+          if (current === null) {
+            throw new UnauthorizedError('Your session is no longer valid.');
+          }
+
+          if (current.tokenVersion !== payload.tokenVersion) {
+            throw new UnauthorizedError(
+              'Your session has been revoked. Please log in again.',
+            );
+          }
+
+          req.user = {
+            id: current.id,
+            email: current.email,
+            role: current.role,
+            ...(current.rbacRole ? {rbacRole: current.rbacRole} : {}),
+            ...(current.isMasterAdmin ? {isMasterAdmin: true} : {}),
+          };
+          next();
+        });
         return;
       } catch (authErr) {
         // Support Client Portal JWT tokens issued by client_portals.service.ts
@@ -103,19 +114,28 @@ export const requireAuth: RequestHandler = (req, _res, next) => {
             typeof decoded.id === 'string' &&
             typeof decoded.role === 'string'
           ) {
-            // Portal tokens resolve ONLY against client_portals, as a restricted
-            // client_portal identity (never admin).
-            const current = await usersRepository.findClientPortalAuthContextById(decoded.id);
-            if (!current) {
-              throw new UnauthorizedError('Your session is no longer valid.');
-            }
-            req.user = {
-              id: current.id,
-              email: current.email,
-              role: current.role,
-              ...(current.rbacRole ? {rbacRole: current.rbacRole} : {}),
-            };
-            next();
+            // Client-portal tokens carry no tenant: confine them to the home tenant
+            // and resolve ONLY against client_portals (restricted identity, never admin).
+            const portalScope = tenantScopeFromToken({
+              tenantId: null,
+              role: 'client-portal',
+            });
+            req.tenantScope = portalScope;
+            await runWithTenantScope(portalScope, async () => {
+              const current = await usersRepository.findClientPortalAuthContextById(
+                decoded.id as string,
+              );
+              if (!current) {
+                throw new UnauthorizedError('Your session is no longer valid.');
+              }
+              req.user = {
+                id: current.id,
+                email: current.email,
+                role: current.role,
+                ...(current.rbacRole ? {rbacRole: current.rbacRole} : {}),
+              };
+              next();
+            });
             return;
           }
         } catch (portalErr) {
@@ -154,6 +174,29 @@ export function requireRole(...roles: readonly UserRole[]): RequestHandler {
     next();
   };
 }
+
+/**
+ * Requires an active platform master-admin account (`master_admin_users`).
+ * Regular tenant admins, doctors, and patients are rejected with 403.
+ *
+ * Only `isMasterAdmin` counts: requireAuth sets it solely after finding the
+ * account ACTIVE in master_admin_users on this request. Role names do not:
+ * tenant admins name their own RBAC roles, so a custom role called
+ * "master-admin" must grant nothing at platform level.
+ */
+export const requireMasterAdmin: RequestHandler = (req, _res, next) => {
+  if (!req.user) {
+    next(new UnauthorizedError('Authentication required.'));
+    return;
+  }
+
+  if (req.user.isMasterAdmin !== true) {
+    next(new ForbiddenError('Master admin privileges required.'));
+    return;
+  }
+
+  next();
+};
 
 /**
  * Allows the acting user to operate on their own record, or any of `roles`

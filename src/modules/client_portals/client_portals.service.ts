@@ -569,7 +569,7 @@ export const clientPortalsService = {
           isClientPortal: true,
         },
         env.JWT_SECRET,
-        { expiresIn: env.JWT_EXPIRES_IN as any }
+        { expiresIn: env.WEB_SESSION_EXPIRES_IN as any }
       );
 
       return {

@@ -1,4 +1,4 @@
-import express, { Router } from "express";
+import { Router } from "express";
 
 import { requireAuth } from "@/http/middleware/authenticate.js";
 import {
@@ -17,7 +17,12 @@ prescriptionsRouter.get("/schedule/history", requireAuth, MedicineScheduleContro
 prescriptionsRouter.patch("/schedule/:id/taken", requireAuth, MedicineScheduleController.markTaken);
 prescriptionsRouter.patch("/schedule/:id/skipped", requireAuth, MedicineScheduleController.skipDose);
 prescriptionsRouter.get("/schedule/patient/:patientId/monitoring", requireAuth, MedicineScheduleController.getDoctorMonitoring);
-prescriptionsRouter.post("/schedule/check-reminders", MedicineScheduleController.checkReminders);
+prescriptionsRouter.post(
+  "/schedule/check-reminders",
+  requireAuth,
+  requirePermission("PRESCRIPTIONS", "manage"),
+  MedicineScheduleController.checkReminders,
+);
 
 // Prescription endpoints
 prescriptionsRouter.get(
@@ -48,9 +53,24 @@ prescriptionsRouter.get(
 prescriptionsRouter.post("/", requireAuth, requirePermission("PRESCRIPTIONS", "create"), PrescriptionsController.create);
 prescriptionsRouter.put("/:id", requireAuth, requirePermission("PRESCRIPTIONS", "update"), PrescriptionsController.update);
 
-prescriptionsRouter.post("/render-pdf", express.json({ limit: "15mb" }), PrescriptionsController.renderHtmlToPdf);
-prescriptionsRouter.get("/:id/pdf", PrescriptionsController.downloadPdf);
-prescriptionsRouter.get("/:id/html", PrescriptionsController.downloadHtml);
+prescriptionsRouter.post(
+  "/render-pdf",
+  requireAuth,
+  requirePermission("PRESCRIPTIONS", "read", ["PATIENTS", "PATIENT_TIMELINES", "MEDICAL_RECORDS", "APPOINTMENTS", "TODAYS_SCHEDULE"]),
+  PrescriptionsController.renderHtmlToPdf,
+);
+prescriptionsRouter.get(
+  "/:id/pdf",
+  requireAuth,
+  requirePermissionOrPatient("PRESCRIPTIONS", "read", ["APPOINTMENTS", "TODAYS_SCHEDULE", "PATIENTS"]),
+  PrescriptionsController.downloadPdf,
+);
+prescriptionsRouter.get(
+  "/:id/html",
+  requireAuth,
+  requirePermissionOrPatient("PRESCRIPTIONS", "read", ["APPOINTMENTS", "TODAYS_SCHEDULE", "PATIENTS"]),
+  PrescriptionsController.downloadHtml,
+);
 prescriptionsRouter.get(
   "/:id/medicines",
   requireAuth,

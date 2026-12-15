@@ -26,8 +26,8 @@ export const patientsRouter = Router();
 // Patient profile images are stored in S3 only (see patientProfileImage.service.ts).
 patientsRouter.post('/upload-image', requireAuth, parseProfileImage, uploadProfileImage);
 patientsRouter.delete('/upload-image', requireAuth, discardProfileImage);
-// Unauthenticated proxy for patient images
-patientsRouter.get('/proxy-image', proxyImage);
+// Authenticated proxy for patient images
+patientsRouter.get('/proxy-image', requireAuth, proxyImage);
 
 // Authenticated Patient Medical History, Timeline & Summary (Must be defined before /:id)
 patientsRouter.get('/me/medical-history/pdf', requireAuth, MedicalTimelineController.downloadMedicalHistoryPdf);

@@ -5,6 +5,7 @@ import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
 
 import { env } from '@/config/env.js';
 import { ServiceUnavailableError } from '@/http/errors.js';
+import { logger } from '@/lib/logger.js';
 import { mimeTypeFromFileName } from '@/modules/chat/fileValidation.js';
 import { READ_URL_TTL_SECONDS } from '@/modules/s3/fileAccess.js';
 
@@ -90,6 +91,7 @@ export class S3Service {
 
       return { fileUrl, key };
     } catch (err) {
+      logger.error({ err, key }, 'Object storage upload failed');
       throw new ServiceUnavailableError(STORAGE_UNAVAILABLE, { cause: err });
     }
   }
@@ -162,7 +164,8 @@ export class S3Service {
   }
 
   /**
-   * Delete an object from Cloudflare R2 / S3
+   * Delete an object from Cloudflare R2 / AWS S3. Best-effort: callers use it for
+   * cleanup after the database change, so a failure is logged, not thrown.
    */
   async deleteFile(key: string): Promise<void> {
     try {
@@ -170,9 +173,8 @@ export class S3Service {
         Bucket: this.bucketName,
         Key: key,
       });
-    } catch (cloudErr: unknown) {
-      const msg = cloudErr instanceof Error ? cloudErr.message : String(cloudErr);
-      console.warn(`[S3Service] Cloud storage delete skipped/failed (${msg}).`);
+    } catch (err) {
+      logger.warn({ err, key }, 'Object storage delete failed');
     }
   }
 }

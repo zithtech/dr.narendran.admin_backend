@@ -1,5 +1,6 @@
 import express, { Router } from "express";
 
+import { requireAuth } from "@/http/middleware/authenticate.js";
 import { requirePermission } from "@/http/middleware/rbac.middleware.js";
 import { uploadSingle } from "@/http/middleware/uploadSingle.js";
 import { IMAGE_FILE_TYPES } from "@/modules/chat/fileValidation.js";
@@ -13,6 +14,7 @@ const uploadFile = uploadSingle("file", {
 
 export const prescriptionTemplatesRouter: Router = Router();
 
+prescriptionTemplatesRouter.use(requireAuth);
 prescriptionTemplatesRouter.use(express.json({ limit: "15mb" }));
 
 // Active template

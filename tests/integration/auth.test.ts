@@ -229,7 +229,7 @@ describe('POST /api/auth/logout-all', () => {
 });
 
 describe('POST /api/auth/otp/send & /api/auth/send-otp', () => {
-  it('returns success for valid mobile number', async () => {
+  it('returns success for valid mobile number without leaking otp fields', async () => {
     const res = await request(app)
       .post('/api/auth/otp/send')
       .send({ phone: '+91 9876543210' });
@@ -238,6 +238,9 @@ describe('POST /api/auth/otp/send & /api/auth/send-otp', () => {
     expect(res.body.success).toBe(true);
     expect(res.body.phone).toBe('+91 9876543210');
     expect(res.body.expiresInSeconds).toBe(300);
+    expect(res.body.otp).toBeUndefined();
+    expect(res.body.devOtp).toBeUndefined();
+    expect(res.body.otpCode).toBeUndefined();
   });
 
   it('400s if phone is missing or empty', async () => {
@@ -249,28 +252,18 @@ describe('POST /api/auth/otp/send & /api/auth/send-otp', () => {
 });
 
 describe('POST /api/auth/otp/verify & /api/auth/verify-otp', () => {
-  it('verifies code 123456 and returns session token for existing patient user', async () => {
-    vi.mocked(usersRepository.findAuthContextById).mockResolvedValue(
-      makeAuthContext(),
-    );
-
-    const res = await request(app)
+  it('rejects hardcoded 123456 bypass code with 401', async () => {
+    const res1 = await request(app)
       .post('/api/auth/otp/verify')
       .send({ phone: '+91 9876543210', code: '123456' });
+    expect(res1.status).toBe(401);
+    expect(res1.body.error).toMatch(/incorrect verification code/i);
 
-    expect(res.status).toBe(200);
-    expect(res.body.success).toBe(true);
-  });
-
-  it('returns isNewUser: true and verificationToken for unrecognised phone number', async () => {
-    const res = await request(app)
+    const res2 = await request(app)
       .post('/api/auth/verify-otp')
       .send({ phone: '+91 9999999999', code: '123456' });
-
-    expect(res.status).toBe(200);
-    expect(res.body.success).toBe(true);
-    expect(res.body.isNewUser).toBe(true);
-    expect(typeof res.body.verificationToken).toBe('string');
+    expect(res2.status).toBe(401);
+    expect(res2.body.error).toMatch(/incorrect verification code/i);
   });
 
   it('401s on invalid OTP codes (000000 or 999999 or wrong code)', async () => {

@@ -224,6 +224,7 @@ export class MedicalRecordsService {
     const sanitizedFileName = (file.originalname || 'document').replace(/[^a-zA-Z0-9._-]/g, '_');
     const storageKey = `lab_reports/${patientId}/${prescriptionLabTestId || 'external'}/${Date.now()}_${sanitizedFileName}`;
 
+    // S3 only: no local copy is kept, and if upload fails, uploadDocumentToS3 throws and no record is saved.
     const uploadResult = await uploadDocumentToS3(storageKey, file.buffer, mimeType);
 
     try {
@@ -346,7 +347,8 @@ export class MedicalRecordsService {
     const key = validStorageKey(record.storageKey) ?? keyFromBucketUrl(documentUrl);
     const otherBucket = /^https:\/\//i.test(documentUrl) && !isLocalDocumentUrl(documentUrl) && !keyFromBucketUrl(documentUrl);
 
-    if (!key) {
+    // A record saved by the old local-disk fallback must not be served from disk.
+    if (!key || isLocalDocumentUrl(documentUrl)) {
       throw new ConflictError(REQUIRES_MIGRATION_MESSAGE, { details: { requiresMigration: true } });
     }
 

@@ -1,10 +1,84 @@
-import puppeteer from "puppeteer";
-
+import net from "node:net";
+import puppeteer, { type Page } from "puppeteer";
+import { env } from "@/config/env.js";
 import { pool } from "@/db/pool.js";
 import { BadRequestError, ForbiddenError, NotFoundError } from '@/http/errors.js';
 import { logger } from "@/lib/logger.js";
 import { calculateAge } from "@/modules/patients/medicalSummary.service.js";
 import { readStoredFile } from "@/modules/s3/storedFile.js";
+
+const ALLOWED_IMAGE_MIME_TYPES = new Set([
+  "image/png",
+  "image/jpeg",
+  "image/jpg",
+  "image/webp",
+  "image/gif",
+  "image/svg+xml",
+]);
+
+function isPrivateOrLocalHostname(hostname: string): boolean {
+  const lower = hostname.toLowerCase().replace(/^\[|\]$/g, "");
+  if (
+    lower === "localhost" ||
+    lower.endsWith(".localhost") ||
+    lower.endsWith(".local") ||
+    lower.endsWith(".internal")
+  ) {
+    return true;
+  }
+  const ipVersion = net.isIP(lower);
+  if (ipVersion === 4) {
+    const parts = lower.split(".").map(Number);
+    const [a = 0, b = 0] = parts;
+    if (a === 10 || a === 127 || a === 0) return true;
+    if (a === 169 && b === 254) return true;
+    if (a === 172 && b >= 16 && b <= 31) return true;
+    if (a === 192 && b === 168) return true;
+    if (a === 100 && b >= 64 && b <= 127) return true;
+  } else if (ipVersion === 6) {
+    if (lower === "::1" || lower === "::" || lower.startsWith("fe80:") || lower.startsWith("fc") || lower.startsWith("fd")) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function isAllowedRemoteImageUrl(rawUrl: string): boolean {
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.protocol !== "https:") return false;
+    if (isPrivateOrLocalHostname(parsed.hostname)) return false;
+
+    const r2Public = env.R2_PUBLIC_URL?.trim();
+    if (r2Public) {
+      try {
+        const r2Origin = new URL(r2Public).origin;
+        if (parsed.origin === r2Origin) return true;
+      } catch {}
+    }
+
+    return (
+      parsed.hostname.endsWith(".amazonaws.com") ||
+      parsed.hostname.endsWith(".cloudflarestorage.com") ||
+      parsed.hostname.endsWith(".r2.dev")
+    );
+  } catch {
+    return false;
+  }
+}
+
+export async function configureSafePdfPage(page: Page): Promise<void> {
+  await page.setJavaScriptEnabled(false);
+  await page.setRequestInterception(true);
+  page.on("request", (req) => {
+    const reqUrl = req.url().toLowerCase();
+    if (reqUrl === "about:blank" || reqUrl.startsWith("data:")) {
+      void req.continue();
+    } else {
+      void req.abort("blockedbyclient");
+    }
+  });
+}
 
 export const DEFAULT_STATIC_HTML_TEMPLATE = `<!DOCTYPE html>
 <html lang="en">
@@ -916,14 +990,19 @@ export class PrescriptionTemplatesService {
   public static async resolveImageBuffer(src: string): Promise<{ buffer: Buffer; mimeType: string } | null> {
     if (!src || typeof src !== "string") return null;
     const cleanSrc = src.trim();
-    if (!cleanSrc || cleanSrc === "null" || cleanSrc === "undefined") return null;
+    if (!cleanSrc || cleanSrc === "null" || cleanSrc === "undefined" || cleanSrc.includes("\0")) return null;
 
-    // 1. Data URL
+    // Never allow file: scheme or local filesystem traversal
+    if (/^file:/i.test(cleanSrc)) {
+      return null;
+    }
+
+    // 1. Data URL (allow raster/SVG image MIME types only)
     if (cleanSrc.startsWith("data:")) {
       const match = cleanSrc.match(/^data:([a-zA-Z0-9/+-]+);base64,(.+)$/s);
-      if (match && match[1] && match[2]) {
+      if (match && match[1] && match[2] && ALLOWED_IMAGE_MIME_TYPES.has(match[1].toLowerCase())) {
         return {
-          mimeType: match[1],
+          mimeType: match[1].toLowerCase(),
           buffer: Buffer.from(match[2], "base64"),
         };
       }
@@ -934,14 +1013,16 @@ export class PrescriptionTemplatesService {
     const stored = await readStoredFile(cleanSrc.replace(/&amp;/g, "&")).catch(() => null);
     if (stored && stored.buffer.length > 0) return stored;
 
-    // 3. Network fetch fallback
-    if (cleanSrc.startsWith("http://") || cleanSrc.startsWith("https://")) {
+    // 3. Restricted remote fetch fallback (only HTTPS object storage URLs, no local/private SSRF)
+    if (isAllowedRemoteImageUrl(cleanSrc)) {
       try {
         const res = await fetch(cleanSrc, { signal: AbortSignal.timeout(5000) });
         if (res.ok) {
-          const ab = await res.arrayBuffer();
-          const mimeType = res.headers.get("content-type") || "image/png";
-          return { buffer: Buffer.from(ab), mimeType };
+          const contentType = (res.headers.get("content-type") || "").split(";")[0]?.trim().toLowerCase() || "";
+          if (ALLOWED_IMAGE_MIME_TYPES.has(contentType)) {
+            const ab = await res.arrayBuffer();
+            return { buffer: Buffer.from(ab), mimeType: contentType };
+          }
         }
       } catch {}
     }
@@ -1592,21 +1673,8 @@ export class PrescriptionTemplatesService {
 
     try {
       const page = await browser.newPage();
-      await page.setContent(inlinedHtml, { waitUntil: "domcontentloaded", timeout: 30000 });
-      await page.evaluate(async () => {
-        const doc = (globalThis as any).document;
-        if (!doc || !doc.images) return;
-        const images: any[] = Array.from(doc.images);
-        await Promise.all(
-          images.map((img: any) => {
-            if (img.complete) return Promise.resolve();
-            return new Promise((resolve) => {
-              img.onload = resolve;
-              img.onerror = resolve;
-            });
-          })
-        );
-      });
+      await configureSafePdfPage(page);
+      await page.setContent(inlinedHtml, { waitUntil: "load", timeout: 30000 });
       await new Promise((resolve) => setTimeout(resolve, 80));
       const pdf = await page.pdf({
         format: "A4",

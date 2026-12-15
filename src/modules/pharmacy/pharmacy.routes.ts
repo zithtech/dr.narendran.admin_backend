@@ -1,4 +1,14 @@
-import { Router } from "express";
+import { type NextFunction, type Request, type Response, Router } from "express";
+
+import { ForbiddenError, UnauthorizedError } from "@/http/errors.js";
+import { requireAuth } from "@/http/middleware/authenticate.js";
+import { requirePermission } from "@/http/middleware/rbac.middleware.js";
+import { validate } from "@/http/middleware/validate.js";
+import { OrdersController } from "@/modules/orders/orders.controller.js";
+import {
+  orderIdParamSchema,
+  updateOrderStatusSchema,
+} from "@/modules/orders/orders.schema.js";
 
 import { toAppError } from "@/http/toAppError.js";
 
@@ -6,23 +16,27 @@ import { PharmacyController } from "./pharmacy.controller.js";
 
 export const pharmacyRouter: Router = Router();
 
+pharmacyRouter.use(requireAuth);
+
 pharmacyRouter.get("/orders/my-orders", PharmacyController.getMyPharmacyOrders);
 pharmacyRouter.get("/orders", PharmacyController.getMyPharmacyOrders);
 pharmacyRouter.post("/orders", PharmacyController.createOrder);
 pharmacyRouter.get("/orders/:id", PharmacyController.getOrderById);
 
-pharmacyRouter.patch("/orders/:id/status", async (req, res) => {
-  try {
-    const id = String(req.params.id || "").trim();
-    const { status, note } = req.body || {};
-    if (!id || !status) {
-      res.status(400).json({ error: "Order ID and status are required" });
+pharmacyRouter.patch(
+  "/orders/:id/status",
+  requirePermission("ORDERS", "update", ["PHARMACY"]),
+  (req: Request, _res: Response, next: NextFunction) => {
+    if (!req.user?.id) {
+      next(new UnauthorizedError("Authentication required."));
       return;
     }
-    const { ordersService } = await import("../orders/orders.service.js");
-    const result = await ordersService.updateOrderStatus(id, status, { note });
-    res.json({ status: "success", data: result });
-  } catch (err) {
-    throw toAppError(err, "Failed to update order status");
-  }
-});
+    if (req.user.role === "patient") {
+      next(new ForbiddenError("Patients are not allowed to update order status."));
+      return;
+    }
+    next();
+  },
+  validate({ params: orderIdParamSchema, body: updateOrderStatusSchema }),
+  OrdersController.updateStatus,
+);

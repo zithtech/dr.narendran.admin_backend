@@ -1,6 +1,5 @@
 /* eslint-disable */
 // @ts-nocheck
-
 import cors from 'cors';
 import express, { type Express } from 'express';
 import helmet from 'helmet';
@@ -11,6 +10,7 @@ import { apiRouter } from '@/routes.js';
 import { errorHandler, notFoundHandler } from './middleware/errorHandler.js';
 import { httpLogger } from './middleware/httpLogger.js';
 import { apiRateLimiter } from './middleware/rateLimit.js';
+import { serveUploads } from '@/modules/s3/storedFile.js';
 
 /**
  * Builds the Express application WITHOUT starting a server.
@@ -75,9 +75,12 @@ export function buildApp(): Express {
   app.use(httpLogger);
   app.use((req, res, next) => {
     const start = Date.now();
+    /* Path only: query strings can carry tokens and patient data. Read it now,
+       because Express strips the mount prefix from req.path inside routers. */
+    const { path: requestPath } = req;
     res.on('finish', () => {
       const ms = Date.now() - start;
-      console.log(`[${req.method}] ${req.url} - ${res.statusCode} [${ms}ms]`);
+      console.log(`[${req.method}] ${requestPath} - ${res.statusCode} [${ms}ms]`);
     });
     next();
   });
@@ -92,8 +95,8 @@ export function buildApp(): Express {
   app.use(express.json({ limit: '100kb' }));
   app.use(express.urlencoded({ extended: false, limit: '100kb' }));
 
-  /* No static /uploads mount: uploaded files live only in object storage (S3/R2)
-     and are read through authenticated routes or short-lived presigned URLs. */
+  /* Old /uploads/... URLs, read from S3 */
+  app.get(/^\/uploads\//, apiRateLimiter, serveUploads);
 
   /* 6. Broad rate limit across the whole API. The tighter login-specific
         limiter is mounted on that route in auth.routes.ts. */

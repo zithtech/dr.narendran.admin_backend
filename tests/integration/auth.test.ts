@@ -1,12 +1,26 @@
 import request from 'supertest';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
+import type * as QueryModule from '@/db/query.js';
+
 /* Hoisted above the imports by Vitest. Mocking the repository is what lets the
    whole HTTP stack run for real without a database - only the SQL layer is
    replaced. */
 vi.mock('@/modules/users/users.repository.js');
+/* Registration must persist a real login, so its database calls are stubbed
+   per test; everything else still goes to the real (unreachable) helpers. */
+vi.mock('@/db/query.js', async (importOriginal) => {
+  const real = await importOriginal<typeof QueryModule>();
+  return { ...real, query: vi.fn(real.query), queryOne: vi.fn(real.queryOne) };
+});
+vi.mock('@/modules/auth/patientAccount.js', () => ({
+  findOrCreatePatientAccount: vi.fn(),
+  linkPatientAccount: vi.fn(),
+}));
 
+import { query, queryOne } from '@/db/query.js';
 import { buildApp } from '@/http/app.js';
+import { findOrCreatePatientAccount } from '@/modules/auth/patientAccount.js';
 import * as usersRepository from '@/modules/users/users.repository.js';
 
 import {
@@ -114,6 +128,28 @@ describe('GET /api/auth/me', () => {
   it('401s when the Authorization header is absent', async () => {
     const res = await request(app).get('/api/auth/me');
     expect(res.status).toBe(401);
+  });
+
+  it('401s when a valid token is sent in the URL instead of the header', async () => {
+    vi.mocked(usersRepository.findAuthContextById).mockResolvedValue(
+      makeAuthContext(),
+    );
+
+    const res = await request(app).get(`/api/auth/me?token=${tokenFor()}`);
+
+    expect(res.status).toBe(401);
+    expect(usersRepository.findAuthContextById).not.toHaveBeenCalled();
+  });
+
+  it('logs the full request path without the query string', async () => {
+    const log = vi.spyOn(console, 'log').mockImplementation(() => undefined);
+
+    await request(app).get('/api/auth/me?token=secret-value');
+    const lines = log.mock.calls.map((args) => String(args[0]));
+    log.mockRestore();
+
+    expect(lines.some((l) => l.startsWith('[GET] /api/auth/me - 401'))).toBe(true);
+    expect(lines.join('\n')).not.toContain('secret-value');
   });
 
   it.each([
@@ -256,6 +292,16 @@ describe('POST /api/auth/otp/verify & /api/auth/verify-otp', () => {
 
 describe('POST /api/auth/register', () => {
   it('registers a new patient profile and returns token + user payload', async () => {
+    vi.mocked(findOrCreatePatientAccount).mockResolvedValue('acc-1');
+    vi.mocked(queryOne).mockResolvedValue({
+      id: 'acc-1',
+      email: '9876543210',
+      fullName: '9876543210',
+      role: 'PATIENT',
+      tokenVersion: 0,
+    });
+    vi.mocked(query).mockResolvedValue([]);
+
     const res = await request(app)
       .post('/api/auth/register')
       .send({
@@ -277,6 +323,7 @@ describe('POST /api/auth/register', () => {
     expect(res.status).toBe(200);
     expect(typeof res.body.token).toBe('string');
     expect(res.body.user).toMatchObject({
+      id: 'acc-1',
       phone: '+91 9876543210',
       fullName: 'Kavitha Ramesh',
       email: 'kavitha@example.com',
@@ -316,5 +363,19 @@ describe('POST /api/auth/register', () => {
 
     expect(res.status).toBe(400);
     expect(res.body.code).toBe('VALIDATION_ERROR');
+  });
+
+  it('400s for a number that is not an Indian mobile', async () => {
+    const res = await request(app)
+      .post('/api/auth/register')
+      .send({
+        phone: '+65 9123 4567',
+        profile: { fullName: 'Kavitha Ramesh' },
+        consents: { records: true },
+      });
+
+    expect(res.status).toBe(400);
+    expect(res.body.code).toBe('VALIDATION_ERROR');
+    expect(findOrCreatePatientAccount).not.toHaveBeenCalled();
   });
 });

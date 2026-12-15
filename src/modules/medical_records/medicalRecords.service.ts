@@ -388,8 +388,7 @@ export class MedicalRecordsService {
    * object is first opened exactly as the streaming endpoint does, so a record
    * that is missing from S3 or needs migration fails here with the same error.
    * `url` is null when no direct S3 link can be given (a type that must not be
-   * rendered, or a legacy file still served from the server); the client then
-   * uses the streaming endpoint instead.
+   * rendered); the client then uses the streaming endpoint instead.
    */
   async getPreviewUrl(id: string): Promise<{ url: string | null; expiresIn: number; fileName: string; fileType: string }> {
     const doc = await this.getRecordStream(id);
@@ -402,8 +401,8 @@ export class MedicalRecordsService {
 }
 
 /**
- * Upload a medical document to S3, treating anything other than an S3 URL in
- * the configured bucket as a failed upload so the caller never saves a record.
+ * Upload a medical document to S3. Anything other than an S3 URL in the configured
+ * bucket is treated as a failed upload, so the caller never saves a record.
  */
 export async function uploadDocumentToS3(
   storageKey: string,

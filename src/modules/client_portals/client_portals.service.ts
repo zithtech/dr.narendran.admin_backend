@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+
 import * as argon2 from 'argon2';
 import jwt from 'jsonwebtoken';
 import nodemailer from 'nodemailer';
@@ -6,7 +7,7 @@ import type { PoolClient } from 'pg';
 
 import { env } from '@/config/env.js';
 import { pool } from '@/db/pool.js';
-import { NotFoundError, ValidationError } from '@/http/errors.js';
+import { NotFoundError, UnauthorizedError, ValidationError } from '@/http/errors.js';
 import { labPortalService } from '@/modules/lab_portal/lab_portal.service.js';
 import { buildClientPortalLoginUrl, type PortalUrlContext } from '@/utils/portalUrl.js';
 
@@ -542,22 +543,22 @@ export const clientPortalsService = {
       const { rows } = await client.query(query, queryParams);
 
       if (rows.length === 0) {
-        throw new Error('Invalid email or password');
+        throw new UnauthorizedError('Invalid email or password');
       }
 
       const user = rows[0];
 
       if (user.status !== 'ACTIVE') {
-        throw new Error('Your portal account is currently inactive. Please contact your administrator.');
+        throw new UnauthorizedError('Your portal account is currently inactive. Please contact your administrator.');
       }
 
       if (user.role === 'SUPER_ADMIN' || user.is_system_role === true) {
-        throw new Error('This account is an Administrator. Please log in using the Admin Portal.');
+        throw new UnauthorizedError('This account is an Administrator. Please log in using the Admin Portal.');
       }
 
       const isValid = await argon2.verify(user.password_hash, passwordPlain);
       if (!isValid) {
-        throw new Error('Invalid email or password');
+        throw new UnauthorizedError('Invalid email or password');
       }
 
       const token = jwt.sign(

@@ -35,7 +35,14 @@ app.use((err: { statusCode?: number; status?: number; message: string }, _req: R
   res.status(err.statusCode ?? err.status ?? 500).json({ error: err.message });
 });
 
-const upload = () => request(app).post('/settings/logo').attach('logo', Buffer.from('png'), { filename: 'logo.png', contentType: 'image/png' });
+/** A real 1x1 PNG, so the upload passes content validation and is not just named .png. */
+const PNG_1X1 = Buffer.from(
+  'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==',
+  'base64',
+);
+const SVG = Buffer.from('<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>');
+
+const upload = () => request(app).post('/settings/logo').attach('logo', PNG_1X1, { filename: 'logo.png', contentType: 'image/png' });
 const save = () => request(app).put('/settings/profile').send({ firstName: 'A', lastName: 'B', logoUrl: 'https://example.test/x.png' });
 const remove = () => request(app).delete('/settings/logo');
 
@@ -62,5 +69,34 @@ describe('Settings write permissions', () => {
     state.allowed = new Set(['SETTINGS:delete']);
     expect((await remove()).status).toBe(200);
     expect((await upload()).status).toBe(403);
+  });
+
+  it('stores a valid PNG with the type read from its content', async () => {
+    state.allowed = new Set(['SETTINGS:update']);
+    const res = await request(app)
+      .post('/settings/logo')
+      .attach('logo', PNG_1X1, { filename: 'logo.bin', contentType: 'application/octet-stream' });
+    expect(res.status).toBe(200);
+    const [, , fileName, mimeType] = vi.mocked(settingsService.uploadLogo).mock.calls[0] ?? [];
+    expect(mimeType).toBe('image/png');
+    expect(fileName).toMatch(/\.png$/);
+  });
+
+  it('rejects an SVG logo, whatever it is called', async () => {
+    state.allowed = new Set(['SETTINGS:update']);
+    for (const [filename, contentType] of [
+      ['logo.svg', 'image/svg+xml'],
+      ['logo.png', 'image/png'],
+    ] as const) {
+      const res = await request(app).post('/settings/logo').attach('logo', SVG, { filename, contentType });
+      expect(res.status).toBe(400);
+    }
+    expect(settingsService.uploadLogo).not.toHaveBeenCalled();
+  });
+
+  it('rejects a disguised file before reading it when the user lacks update permission', async () => {
+    state.allowed = new Set(['SETTINGS:read']);
+    const res = await request(app).post('/settings/logo').attach('logo', SVG, { filename: 'logo.svg', contentType: 'image/svg+xml' });
+    expect(res.status).toBe(403);
   });
 });

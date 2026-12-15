@@ -8,6 +8,8 @@ import {
 } from "@/http/errors.js";
 import { rbacService } from "@/modules/rbac/rbac.service.js";
 
+import { toAppError } from "@/http/toAppError.js";
+
 import { pharmacyService } from "./pharmacy.service.js";
 
 function getAuthenticatedUser(req: Request): NonNullable<Request["user"]> {
@@ -29,11 +31,11 @@ export const PharmacyController = {
       });
       res.json({ success: true, orders });
     } catch (err) {
-      next(err);
+      throw toAppError(err, "Failed to fetch pharmacy orders");
     }
   },
 
-  async createOrder(req: Request, res: Response, next: NextFunction) {
+  async createOrder(req: Request, res: Response, _next: NextFunction) {
     try {
       const user = getAuthenticatedUser(req);
       const { prescription_id, items, delivery_address } = req.body || {};
@@ -49,11 +51,11 @@ export const PharmacyController = {
       });
       res.status(201).json({ status: "success", data: order });
     } catch (err) {
-      next(err);
+      throw toAppError(err, "Failed to place pharmacy order");
     }
   },
 
-  async getOrderById(req: Request, res: Response, next: NextFunction) {
+  async getOrderById(req: Request, res: Response, _next: NextFunction) {
     try {
       const user = getAuthenticatedUser(req);
       const id = String(req.params["id"] || "").trim();
@@ -80,7 +82,7 @@ export const PharmacyController = {
 
       res.json({ status: "success", data: order });
     } catch (err) {
-      next(err);
+      throw toAppError(err, "Failed to fetch pharmacy order");
     }
   },
 };

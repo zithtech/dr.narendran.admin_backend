@@ -10,6 +10,8 @@ import {
   updateOrderStatusSchema,
 } from "@/modules/orders/orders.schema.js";
 
+import { toAppError } from "@/http/toAppError.js";
+
 import { PharmacyController } from "./pharmacy.controller.js";
 
 export const pharmacyRouter: Router = Router();

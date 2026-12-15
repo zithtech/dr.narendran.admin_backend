@@ -1,10 +1,12 @@
-import type {Request, Response} from 'express';
-import {z} from 'zod';
+import type { Request, Response } from 'express';
+import { z } from 'zod';
 
-import {AppError} from '@/http/errors.js';
-import {logger} from '@/lib/logger.js';
+import { toAppError } from '@/http/toAppError.js';
 
-import {doctorAvailabilityService} from './doctor_availability.service.js';
+import { AppError } from '@/http/errors.js';
+import { logger } from '@/lib/logger.js';
+
+import { doctorAvailabilityService } from './doctor_availability.service.js';
 
 const availabilitySchema = z.object({
   doctor_id: z.string().uuid(),
@@ -42,7 +44,7 @@ export const DoctorAvailabilityController = {
       const availabilities = await doctorAvailabilityService.getAllAvailabilities(doctorId);
       res.json(availabilities);
     } catch (err: unknown) {
-      res.status(500).json({error: 'Failed to fetch doctor availabilities'});
+      res.status(500).json({ error: 'Failed to fetch doctor availabilities' });
     }
   },
 
@@ -50,14 +52,14 @@ export const DoctorAvailabilityController = {
     try {
       const doctorId = String(req.params['doctorId']);
       if (!doctorId) {
-        res.status(400).json({error: 'Invalid doctor ID'});
+        res.status(400).json({ error: 'Invalid doctor ID' });
         return;
       }
       const availabilities =
         await doctorAvailabilityService.getAvailabilityByDoctor(doctorId);
       res.json(availabilities);
     } catch (err: any) {
-      res.status(500).json({error: 'Failed to fetch doctor availability'});
+      res.status(500).json({ error: 'Failed to fetch doctor availability' });
     }
   },
 
@@ -73,15 +75,15 @@ export const DoctorAvailabilityController = {
       res.status(201).json(availability);
     } catch (err: unknown) {
       if (err instanceof z.ZodError) {
-        res.status(400).json({error: (err as any).issues[0].message});
+        res.status(400).json({ error: (err as any).issues[0].message });
         return;
       }
       if (err instanceof AppError) {
-        res.status(err.statusCode).json({error: err.message});
+        res.status(err.statusCode).json({ error: err.message });
         return;
       }
-      logger.error({err}, 'Failed to create availability');
-      res.status(500).json({error: 'Failed to create availability'});
+      logger.error({ err }, 'Failed to create availability');
+      res.status(500).json({ error: 'Failed to create availability' });
     }
   },
 
@@ -89,7 +91,7 @@ export const DoctorAvailabilityController = {
     try {
       const id = String(req.params['id']);
       if (!id) {
-        res.status(400).json({error: 'Invalid availability ID'});
+        res.status(400).json({ error: 'Invalid availability ID' });
         return;
       }
       const data = availabilitySchema.parse(req.body);
@@ -101,21 +103,21 @@ export const DoctorAvailabilityController = {
         data,
       );
       if (!availability) {
-        res.status(404).json({error: 'Availability not found'});
+        res.status(404).json({ error: 'Availability not found' });
         return;
       }
       res.json(availability);
     } catch (err: unknown) {
       if (err instanceof z.ZodError) {
-        res.status(400).json({error: (err as any).issues[0].message});
+        res.status(400).json({ error: (err as any).issues[0].message });
         return;
       }
       if (err instanceof AppError) {
-        res.status(err.statusCode).json({error: err.message});
+        res.status(err.statusCode).json({ error: err.message });
         return;
       }
-      logger.error({err}, 'Failed to update availability');
-      res.status(500).json({error: 'Failed to update availability'});
+      logger.error({ err }, 'Failed to update availability');
+      res.status(500).json({ error: 'Failed to update availability' });
     }
   },
 
@@ -123,17 +125,17 @@ export const DoctorAvailabilityController = {
     try {
       const id = String(req.params['id']);
       if (!id) {
-        res.status(400).json({error: 'Invalid availability ID'});
+        res.status(400).json({ error: 'Invalid availability ID' });
         return;
       }
       const success = await doctorAvailabilityService.deleteAvailability(id);
       if (!success) {
-        res.status(404).json({error: 'Availability not found'});
+        res.status(404).json({ error: 'Availability not found' });
         return;
       }
       res.status(204).send();
     } catch (err: unknown) {
-      res.status(500).json({error: 'Failed to delete availability'});
+      res.status(500).json({ error: 'Failed to delete availability' });
     }
   },
 
@@ -141,12 +143,12 @@ export const DoctorAvailabilityController = {
     try {
       const doctorId = String(req.params['doctorId']);
       if (!doctorId) {
-        res.status(400).json({error: 'Invalid doctor ID'});
+        res.status(400).json({ error: 'Invalid doctor ID' });
         return;
       }
       const slotLength = Number(req.body['slot_length'] ?? req.body['slotLength']);
       if (!slotLength || isNaN(slotLength) || slotLength < 5 || slotLength > 240) {
-        res.status(400).json({error: 'Slot length must be between 5 and 240 minutes'});
+        res.status(400).json({ error: 'Slot length must be between 5 and 240 minutes' });
         return;
       }
       const updated = await doctorAvailabilityService.updateSlotLengthForDoctor(
@@ -160,7 +162,7 @@ export const DoctorAvailabilityController = {
         data: updated,
       });
     } catch (err: unknown) {
-      res.status(500).json({error: 'Failed to update doctor slot duration'});
+      res.status(500).json({ error: 'Failed to update doctor slot duration' });
     }
   },
 
@@ -224,21 +226,8 @@ export const DoctorAvailabilityController = {
         reason: parsed.reason,
       });
       res.status(201).json(record);
-    } catch (err: unknown) {
-      if (err instanceof z.ZodError) {
-        res
-          .status(400)
-          .json({ error: (err as any).issues[0]?.message || 'Validation error' });
-        return;
-      }
-      console.error('Error creating blocked date:', err);
-      const msg = (err as any)?.message || 'Failed to create blocked date';
-      const isConflict =
-        msg.toLowerCase().includes('already blocked') ||
-        msg.toLowerCase().includes('duplicate') ||
-        msg.toLowerCase().includes('overlap') ||
-        msg.toLowerCase().includes('already exists');
-      res.status(isConflict ? 409 : 500).json({ error: msg });
+    } catch (err) {
+      throw toAppError(err, 'Failed to create blocked date');
     }
   },
 
@@ -280,20 +269,8 @@ export const DoctorAvailabilityController = {
         return;
       }
       res.json(record);
-    } catch (err: unknown) {
-      if (err instanceof z.ZodError) {
-        res
-          .status(400)
-          .json({ error: (err as any).issues[0]?.message || 'Validation error' });
-        return;
-      }
-      const msg = (err as any)?.message || 'Failed to update blocked date';
-      const isConflict =
-        msg.toLowerCase().includes('already blocked') ||
-        msg.toLowerCase().includes('duplicate') ||
-        msg.toLowerCase().includes('overlap') ||
-        msg.toLowerCase().includes('already exists');
-      res.status(isConflict ? 409 : 500).json({ error: msg });
+    } catch (err) {
+      throw toAppError(err, 'Failed to update blocked date');
     }
   },
 

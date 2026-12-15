@@ -1,20 +1,21 @@
 import { Router } from 'express';
-import multer from 'multer';
 
 import { requireAuth, requireRole } from '@/http/middleware/authenticate.js';
 import { requirePermission } from '@/http/middleware/rbac.middleware.js';
+import { uploadSingle } from '@/http/middleware/uploadSingle.js';
+import { IMAGE_FILE_TYPES } from '@/modules/chat/fileValidation.js';
 import { uploadImage } from '@/modules/upload/upload.controller.js';
 
 import { DoctorsController } from './doctors.controller.js';
 
-const upload = multer({
-  storage: multer.memoryStorage(),
-  limits: { fileSize: 10 * 1024 * 1024 },
+const uploadFile = uploadSingle('file', {
+  allowed: IMAGE_FILE_TYPES,
+  maxBytes: 10 * 1024 * 1024,
 });
 
 export const doctorsRouter = Router();
 
-doctorsRouter.post('/upload-image', requireAuth, upload.single('file'), uploadImage);
+doctorsRouter.post('/upload-image', requireAuth, uploadFile, uploadImage);
 
 doctorsRouter.get('/me', requireAuth, DoctorsController.getMe);
 doctorsRouter.put('/me', requireAuth, DoctorsController.updateMe);

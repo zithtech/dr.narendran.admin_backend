@@ -87,7 +87,7 @@ export async function resolvePatientId(userId: string): Promise<string> {
 export async function signDocumentUrl(storageKey: string | null, fallbackUrl: string): Promise<string> {
   if (!storageKey) return fallbackUrl;
   try {
-    return await s3Service.getReadUrl(decodeURIComponent(storageKey), 86400);
+    return await s3Service.getReadUrl(decodeURIComponent(storageKey));
   } catch {
     return fallbackUrl;
   }

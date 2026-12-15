@@ -1,4 +1,3 @@
-import path from 'node:path';
 import type { Readable } from 'node:stream';
 
 import { GetObjectCommand, PutObjectCommand, S3 } from '@aws-sdk/client-s3';
@@ -7,37 +6,13 @@ import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
 import { env } from '@/config/env.js';
 import { ServiceUnavailableError } from '@/http/errors.js';
 import { logger } from '@/lib/logger.js';
+import { mimeTypeFromFileName } from '@/modules/chat/fileValidation.js';
+import { READ_URL_TTL_SECONDS } from '@/modules/s3/fileAccess.js';
 
-/**
- * Object storage (Cloudflare R2 / AWS S3) - the ONLY place uploaded files live.
- *
- * Nothing is written to or read from the container disk: a local copy would be
- * lost on every redeploy, differ between instances, and (via the old /uploads
- * static mount) was served without authentication. A failed upload throws
- * ServiceUnavailableError (503) instead of reporting success with a local URL.
- */
+const STORAGE_UNAVAILABLE = 'The file could not be saved to storage. Please try again.';
 
 function getContentTypeFromKey(key: string): string {
-  const ext = path.extname(key).toLowerCase();
-  switch (ext) {
-    case '.pdf':
-      return 'application/pdf';
-    case '.png':
-      return 'image/png';
-    case '.jpg':
-    case '.jpeg':
-      return 'image/jpeg';
-    case '.webp':
-      return 'image/webp';
-    case '.doc':
-      return 'application/msword';
-    case '.docx':
-      return 'application/vnd.openxmlformats-officedocument.wordprocessingml.document';
-    case '.txt':
-      return 'text/plain';
-    default:
-      return 'application/octet-stream';
-  }
+  return mimeTypeFromFileName(key) ?? 'application/octet-stream';
 }
 
 export class S3Service {
@@ -84,24 +59,9 @@ export class S3Service {
     return this.bucketName;
   }
 
-  private objectUrl(key: string): string {
-    if (this.isR2 && env.R2_PUBLIC_URL) {
-      return `${env.R2_PUBLIC_URL.replace(/\/$/, '')}/${key}`;
-    }
-    const region = env.AWS_REGION || 'ap-south-2';
-    if (this.isR2) {
-      return `https://${this.bucketName}.r2.cloudflarestorage.com/${key}`;
-    }
-    if (this.bucketName.includes('.')) {
-      // Dotted bucket names break the virtual-hosted TLS wildcard cert: use path-style.
-      return `https://s3.${region}.amazonaws.com/${this.bucketName}/${key}`;
-    }
-    return `https://${this.bucketName}.s3.${region}.amazonaws.com/${key}`;
-  }
-
   /**
-   * Upload a Buffer to Cloudflare R2 / AWS S3.
-   * Throws ServiceUnavailableError when the object could not be stored.
+   * Upload a Buffer to Cloudflare R2 / AWS S3. Throws when the upload fails: a
+   * record must never point at a file that was not stored.
    */
   async uploadBuffer(
     key: string,
@@ -109,19 +69,31 @@ export class S3Service {
     contentType = 'application/pdf',
   ): Promise<{ fileUrl: string; key: string }> {
     try {
-      await this.s3.send(
-        new PutObjectCommand({
-          Bucket: this.bucketName,
-          Key: key,
-          Body: buffer,
-          ContentType: contentType,
-        }),
-      );
+      const command = new PutObjectCommand({
+        Bucket: this.bucketName,
+        Key: key,
+        Body: buffer,
+        ContentType: contentType,
+      });
+      await this.s3.send(command);
+
+      const region = env.AWS_REGION || 'ap-south-2';
+      let fileUrl: string;
+      if (this.isR2) {
+        fileUrl = `https://${this.bucketName}.r2.cloudflarestorage.com/${key}`;
+      } else if (this.bucketName.includes('.')) {
+        // When bucket name contains dots, virtual-hosted style fails TLS wildcard cert (*.s3.region.amazonaws.com).
+        // Use standard AWS path-style URL.
+        fileUrl = `https://s3.${region}.amazonaws.com/${this.bucketName}/${key}`;
+      } else {
+        fileUrl = `https://${this.bucketName}.s3.${region}.amazonaws.com/${key}`;
+      }
+
+      return { fileUrl, key };
     } catch (err) {
       logger.error({ err, key }, 'Object storage upload failed');
-      throw new ServiceUnavailableError('Could not upload the file to storage. Please try again.');
+      throw new ServiceUnavailableError(STORAGE_UNAVAILABLE, { cause: err });
     }
-    return { fileUrl: this.objectUrl(key), key };
   }
 
   async getUploadUrl(
@@ -129,57 +101,62 @@ export class S3Service {
     contentType: string,
     expiresIn = 60,
   ): Promise<{ uploadUrl: string; fileUrl: string; key: string }> {
-    try {
-      const command = new PutObjectCommand({
-        Bucket: this.bucketName,
-        Key: key,
-        ContentType: contentType,
-      });
-      const uploadUrl = await getSignedUrl(this.s3, command, { expiresIn });
-      return { uploadUrl, fileUrl: this.objectUrl(key), key };
-    } catch (err) {
-      logger.error({ err, key }, 'Could not create a presigned upload URL');
-      throw new ServiceUnavailableError('Could not prepare the upload. Please try again.');
+    const command = new PutObjectCommand({
+      Bucket: this.bucketName,
+      Key: key,
+      ContentType: contentType,
+    });
+
+    const uploadUrl = await getSignedUrl(this.s3, command, { expiresIn });
+    const region = env.AWS_REGION || 'ap-south-2';
+    let fileUrl: string;
+    if (this.isR2) {
+      fileUrl = `https://${this.bucketName}.r2.cloudflarestorage.com/${key}`;
+    } else if (this.bucketName.includes('.')) {
+      fileUrl = `https://s3.${region}.amazonaws.com/${this.bucketName}/${key}`;
+    } else {
+      fileUrl = `https://${this.bucketName}.s3.${region}.amazonaws.com/${key}`;
     }
+
+    return { uploadUrl, fileUrl, key };
   }
 
   /**
-   * Generate a pre-signed URL for reading a file (GET). If signing fails, returns the
-   * authenticated proxy route, which streams from object storage (never local disk).
+   * Generate a pre-signed URL for reading a file (GET).
+   *
+   * It never lasts longer than READ_URL_TTL_SECONDS, whatever the caller asks
+   * for, so do not save it or email it: save the key or the plain `fileUrl` and
+   * sign on read. R2_PUBLIC_URL is not used here: those links never expire.
    */
-  async getReadUrl(rawKey: string, expiresIn = 3600): Promise<string> {
+  async getReadUrl(rawKey: string, expiresIn = READ_URL_TTL_SECONDS): Promise<string> {
     let key = rawKey.replace(/^\/+/, '');
     if (this.bucketName && key.startsWith(`${this.bucketName}/`)) {
       key = key.slice(this.bucketName.length + 1);
     }
 
-    if (this.isR2 && env.R2_PUBLIC_URL) {
-      return `${env.R2_PUBLIC_URL.replace(/\/$/, '')}/${key}`;
-    }
-
-    try {
-      const command = new GetObjectCommand({
-        Bucket: this.bucketName,
-        Key: key,
-      });
-      return await getSignedUrl(this.s3, command, { expiresIn });
-    } catch {
-      return `/api/proxy/image?key=${encodeURIComponent(key)}`;
-    }
+    const command = new GetObjectCommand({
+      Bucket: this.bucketName,
+      Key: key,
+      ResponseCacheControl: 'private, no-store',
+      // A type we do not accept (e.g. an old SVG) must download, not open as a page.
+      ...(mimeTypeFromFileName(key) ? {} : { ResponseContentDisposition: 'attachment' }),
+    });
+    return getSignedUrl(this.s3, command, {
+      expiresIn: Math.min(expiresIn, READ_URL_TTL_SECONDS),
+    });
   }
 
   /**
-   * Stream an object from Cloudflare R2 / AWS S3.
+   * Stream object from Cloudflare R2 / AWS S3
    */
   async getObjectStream(
     key: string,
   ): Promise<{ stream: Readable; contentType: string }> {
-    const response = await this.s3.send(
-      new GetObjectCommand({
-        Bucket: this.bucketName,
-        Key: key,
-      }),
-    );
+    const command = new GetObjectCommand({
+      Bucket: this.bucketName,
+      Key: key,
+    });
+    const response = await this.s3.send(command);
     return {
       stream: response.Body as Readable,
       contentType: response.ContentType ?? getContentTypeFromKey(key),

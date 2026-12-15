@@ -13,13 +13,9 @@ import {verifyAccessToken} from '@/modules/auth/tokens.js';
 import {rbacService, type RbacAction} from '@/modules/rbac/rbac.service.js';
 import * as usersRepository from '@/modules/users/users.repository.js';
 
+/** Authorization header only - see extractBearerToken in authenticate.ts. */
 function extractToken(req: Request): string {
   const header = req.headers.authorization;
-  const queryToken = req.query['token'];
-
-  if (typeof queryToken === 'string' && queryToken.length > 0) {
-    return queryToken;
-  }
 
   if (typeof header !== 'string' || header.length === 0) {
     throw new UnauthorizedError('Authentication required.');

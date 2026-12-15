@@ -68,14 +68,41 @@ function firstContact(value: unknown): EmergencyContact | null {
   };
 }
 
+type QueryExecutor = Pick<typeof pool, 'query'>;
+
+const SCALAR_PROFILE_COLUMNS = [
+  'name',
+  'date_of_birth',
+  'gender',
+  'marital_status',
+  'occupation',
+  'address_line_1',
+  'address_line_2',
+  'city',
+  'state',
+  'pincode',
+] as const;
+
+const ADDRESS_PART_COLUMNS = [
+  'address_line_1',
+  'address_line_2',
+  'city',
+  'state',
+  'pincode',
+] as const;
+
 /**
  * The signed-in patient's own record: the one linked to the login or, for a login the
  * hospital has not linked yet, the single unlinked record carrying its phone or email
  * (the same match the portal uses for appointments and prescriptions).
  */
-async function findOwnRecord(userId: string): Promise<PatientRow | null> {
+async function findOwnRecord(
+  userId: string,
+  db: QueryExecutor = pool,
+  lock = false,
+): Promise<PatientRow | null> {
   const ids = await patientPortalService.resolveAllPatientIdentityIds(userId);
-  const { rows } = await pool.query<PatientRow>(
+  const { rows } = await db.query<PatientRow>(
     `SELECT p.id, p.user_account_id, COALESCE(p.patient_code, p.patient_id) AS patient_code,
             p.name, p.phone, p.email, p.date_of_birth::text AS date_of_birth, p.gender,
             p.marital_status, p.occupation, p.blood_group, p.height_cm, p.weight_kg, p.address,
@@ -87,7 +114,7 @@ async function findOwnRecord(userId: string): Promise<PatientRow | null> {
        LEFT JOIN hospital_branches b ON b.id = p.branch_id
       WHERE p.id = ANY($1::uuid[]) AND (p.user_account_id IS NULL OR p.user_account_id = $2)
       ORDER BY (p.user_account_id IS NOT NULL) DESC
-      LIMIT 2`,
+      LIMIT 2${lock ? '\n     FOR UPDATE OF p' : ''}`,
     [ids, userId],
   );
   const first = rows[0];
@@ -96,12 +123,40 @@ async function findOwnRecord(userId: string): Promise<PatientRow | null> {
   return first.user_account_id || rows.length === 1 ? first : null;
 }
 
-async function requireOwnRecord(userId: string): Promise<PatientRow> {
-  const record = await findOwnRecord(userId);
+async function requireOwnRecord(
+  userId: string,
+  db: QueryExecutor = pool,
+  lock = false,
+): Promise<PatientRow> {
+  const record = await findOwnRecord(userId, db, lock);
   if (!record) {
     throw new NotFoundError('Your login is not linked to a patient record yet.');
   }
   return record;
+}
+
+/**
+ * Serializes concurrent own-profile mutations against the patient row with FOR UPDATE
+ * so partial updates and composite merges (address, emergency_contacts, photo) cannot
+ * overwrite each other.
+ */
+async function withOwnRecordLock<T>(
+  userId: string,
+  work: (client: QueryExecutor, record: PatientRow) => Promise<T>,
+): Promise<T> {
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    const record = await requireOwnRecord(userId, client, true);
+    const result = await work(client, record);
+    await client.query('COMMIT');
+    return result;
+  } catch (error) {
+    await client.query('ROLLBACK').catch(() => undefined);
+    throw error;
+  } finally {
+    client.release();
+  }
 }
 
 async function getOwnProfile(userId: string): Promise<OwnProfile | null> {
@@ -117,8 +172,12 @@ async function getOwnProfile(userId: string): Promise<OwnProfile | null> {
   };
 }
 
-async function setPhoto(patientId: string, url: string | null): Promise<void> {
-  await pool.query(
+async function setPhoto(
+  patientId: string,
+  url: string | null,
+  db: QueryExecutor = pool,
+): Promise<void> {
+  await db.query(
     'UPDATE patients SET profile_image_url = $2, updated_at = NOW() WHERE id = $1',
     [patientId, url],
   );
@@ -128,53 +187,52 @@ export const patientOwnProfileService = {
   getOwnProfile,
 
   async updateOwnProfile(userId: string, input: UpdateOwnProfileInput): Promise<OwnProfile | null> {
-    const current = await requireOwnRecord(userId);
-    const { emergency_contact: contact, ...fields } = input;
-    const next = { ...current, ...fields };
+    await withOwnRecordLock(userId, async (client, current) => {
+      const { emergency_contact: contact, ...fields } = input;
+      const assignments: string[] = [];
+      const params: unknown[] = [current.id];
+      const pushColumn = (column: string, value: unknown, cast = '') => {
+        params.push(value);
+        assignments.push(`${column} = $${params.length}${cast}`);
+      };
 
-    const touchesAddress = (
-      ['address_line_1', 'address_line_2', 'city', 'state', 'pincode'] as const
-    ).some((key) => key in fields);
-    if (touchesAddress) {
-      next.address =
-        [next.address_line_1, next.address_line_2, next.city, next.state, next.pincode]
-          .filter(Boolean)
-          .join(', ') || null;
-    }
+      for (const key of SCALAR_PROFILE_COLUMNS) {
+        if (fields[key] !== undefined) {
+          pushColumn(key, fields[key]);
+        }
+      }
 
-    let contacts = current.emergency_contacts;
-    if (contact !== undefined) {
-      if (contact) validatePatientAndEmergencyPhones(current.phone, [contact]);
-      // Only the first contact is shown here, so any others are kept.
-      contacts = [...(contact ? [contact] : []), ...contactList(contacts).slice(1)];
-    }
+      const touchesAddress = ADDRESS_PART_COLUMNS.some((key) => fields[key] !== undefined);
+      if (touchesAddress) {
+        const nextParts = ADDRESS_PART_COLUMNS.map((key) =>
+          fields[key] !== undefined ? fields[key] : current[key],
+        );
+        const combined = nextParts.filter(Boolean).join(', ') || null;
+        pushColumn('address', combined);
+      }
 
-    try {
-      await pool.query(
-        `UPDATE patients
-            SET name = $2, date_of_birth = $3, gender = $4, marital_status = $5, occupation = $6,
-                address = $7, address_line_1 = $8, address_line_2 = $9, city = $10, state = $11,
-                pincode = $12, emergency_contacts = $13::jsonb, updated_at = NOW()
-          WHERE id = $1`,
-        [
-          current.id,
-          next.name,
-          next.date_of_birth,
-          next.gender,
-          next.marital_status,
-          next.occupation,
-          next.address,
-          next.address_line_1,
-          next.address_line_2,
-          next.city,
-          next.state,
-          next.pincode,
-          contacts === null ? null : JSON.stringify(contacts),
-        ],
-      );
-    } catch (error) {
-      throw mapDatabaseError(error);
-    }
+      if (contact !== undefined) {
+        if (contact) validatePatientAndEmergencyPhones(current.phone, [contact]);
+        // Only the first contact is shown here, so any others are kept.
+        const contacts = [
+          ...(contact ? [contact] : []),
+          ...contactList(current.emergency_contacts).slice(1),
+        ];
+        pushColumn('emergency_contacts', JSON.stringify(contacts), '::jsonb');
+      }
+
+      if (assignments.length === 0) return;
+
+      assignments.push('updated_at = NOW()');
+      try {
+        await client.query(
+          `UPDATE patients SET ${assignments.join(', ')} WHERE id = $1`,
+          params,
+        );
+      } catch (error) {
+        throw mapDatabaseError(error);
+      }
+    });
     return getOwnProfile(userId);
   },
 
@@ -190,7 +248,9 @@ export const patientOwnProfileService = {
       subfolder: record.id,
     });
     try {
-      await setPhoto(record.id, uploaded.url);
+      await withOwnRecordLock(userId, async (client, locked) => {
+        await setPhoto(locked.id, uploaded.url, client);
+      });
     } catch (error) {
       await deletePatientProfileImage(uploaded.key);
       throw error;
@@ -199,8 +259,9 @@ export const patientOwnProfileService = {
   },
 
   async removePhoto(userId: string): Promise<OwnProfile | null> {
-    const record = await requireOwnRecord(userId);
-    await setPhoto(record.id, null);
+    await withOwnRecordLock(userId, async (client, locked) => {
+      await setPhoto(locked.id, null, client);
+    });
     return getOwnProfile(userId);
   },
 };

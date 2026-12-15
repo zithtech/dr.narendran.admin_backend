@@ -1,13 +1,14 @@
 import type { Request, Response } from 'express';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
-const { query, uploadImage, deleteImage } = vi.hoisted(() => ({
+const { query, connect, uploadImage, deleteImage } = vi.hoisted(() => ({
   query: vi.fn(),
+  connect: vi.fn(),
   uploadImage: vi.fn(),
   deleteImage: vi.fn(),
 }));
 
-vi.mock('@/db/pool.js', () => ({ pool: { query, connect: vi.fn() } }));
+vi.mock('@/db/pool.js', () => ({ pool: { query, connect } }));
 vi.mock('@/modules/patients/patients.service.js', () => ({
   signProfileUrl: (url: string) => Promise.resolve(`${url}?signed`),
 }));
@@ -54,9 +55,16 @@ function serve(rows: unknown[]) {
   query.mockImplementation((sql: string) =>
     Promise.resolve({ rows: sql.trimStart().startsWith('SELECT') ? rows : [] }),
   );
+  connect.mockImplementation(async () => ({
+    query: (sql: string, params?: unknown[]) => query(sql, params),
+    release: vi.fn(),
+  }));
 }
-const updateParams = () =>
-  query.mock.calls.find(([sql]) => String(sql).startsWith('UPDATE'))?.[1] as unknown[] | undefined;
+const updateCall = () =>
+  query.mock.calls.find(([sql]) => String(sql).trimStart().startsWith('UPDATE')) as
+    | [string, unknown[]?]
+    | undefined;
+const updateParams = () => updateCall()?.[1];
 
 describe('patient own profile', () => {
   beforeEach(() => {
@@ -103,23 +111,14 @@ describe('patient own profile', () => {
     expect(updateParams()).toBeUndefined();
   });
 
-  it('changes only the fields sent', async () => {
+  it('changes only the fields sent without overwriting untouched columns', async () => {
     await patientOwnProfileService.updateOwnProfile(USER, { occupation: null });
-    expect(updateParams()).toEqual([
-      'p1',
-      'Asha',
-      '1990-05-15',
-      'FEMALE',
-      null,
-      null,
-      '1 Old St, Chennai',
-      '1 Old St',
-      null,
-      'Chennai',
-      null,
-      null,
-      JSON.stringify(record.emergency_contacts),
-    ]);
+    const [sql, params] = updateCall() ?? [];
+    expect(sql).toContain('occupation = $2');
+    expect(sql).not.toContain('name =');
+    expect(sql).not.toContain('address =');
+    expect(sql).not.toContain('emergency_contacts =');
+    expect(params).toEqual(['p1', null]);
   });
 
   it('keeps the combined address in step and the other emergency contacts', async () => {
@@ -129,12 +128,89 @@ describe('patient own profile', () => {
       pincode: '600040',
       emergency_contact: contact,
     });
-    const params = updateParams() ?? [];
-    expect(params[6]).toBe('9 New St, Chennai, 600040');
-    expect(JSON.parse(params[12] as string)).toEqual([
+    const [sql, params = []] = updateCall() ?? [];
+    expect(query.mock.calls.some(([s]) => String(s).includes('FOR UPDATE OF p'))).toBe(true);
+    expect(sql).toContain('address_line_1 = $2');
+    expect(sql).toContain('pincode = $3');
+    expect(sql).toContain('address = $4');
+    expect(sql).toContain('emergency_contacts = $5::jsonb');
+    expect(sql).not.toContain('occupation =');
+    expect(params[1]).toBe('9 New St');
+    expect(params[2]).toBe('600040');
+    expect(params[3]).toBe('9 New St, Chennai, 600040');
+    expect(JSON.parse(params[4] as string)).toEqual([
       contact,
       { name: 'Second', relation: 'Aunt', phone: '9000000002' },
     ]);
+  });
+
+  it('serializes concurrent partial updates so neither occupation nor address edits are lost', async () => {
+    const dbRow: Record<string, unknown> = { ...record };
+    let lockChain = Promise.resolve();
+    let releaseRowLock: (() => void) | null = null;
+    let firstUpdateDelayed = false;
+
+    const applyUpdate = (sql: string, params: unknown[]) => {
+      const setMatch = sql.match(/SET\s+([\s\S]+?)\s+WHERE\s+id = \$1/i);
+      if (!setMatch) return;
+      for (const part of setMatch[1].split(',').map((s) => s.trim())) {
+        const colMatch = part.match(/^([a-z0-9_]+)\s*=\s*\$(\d+)(?:::jsonb)?$/i);
+        if (!colMatch) continue;
+        const [, col, idx] = colMatch;
+        const raw = params[Number(idx) - 1];
+        dbRow[col] = col === 'emergency_contacts' && typeof raw === 'string' ? JSON.parse(raw) : raw;
+      }
+    };
+
+    const runSql = async (sql: string, params: unknown[] = []) => {
+      const trimmed = sql.trimStart();
+      if (trimmed.startsWith('SELECT')) {
+        if (trimmed.includes('FOR UPDATE OF p')) {
+          const prev = lockChain;
+          let unlock!: () => void;
+          lockChain = new Promise<void>((resolve) => {
+            unlock = resolve;
+          });
+          await prev;
+          releaseRowLock = unlock;
+        }
+        return { rows: [{ ...dbRow }] };
+      }
+      if (trimmed.startsWith('UPDATE')) {
+        if (!firstUpdateDelayed) {
+          firstUpdateDelayed = true;
+          await new Promise((r) => setTimeout(r, 15));
+        }
+        applyUpdate(trimmed, params);
+        return { rows: [] };
+      }
+      if (trimmed === 'COMMIT' || trimmed === 'ROLLBACK') {
+        releaseRowLock?.();
+        releaseRowLock = null;
+      }
+      return { rows: [] };
+    };
+
+    query.mockImplementation((sql: string, params?: unknown[]) => runSql(sql, params));
+    connect.mockImplementation(async () => ({
+      query: (sql: string, params?: unknown[]) => runSql(sql, params),
+      release: vi.fn(),
+    }));
+
+    await Promise.all([
+      patientOwnProfileService.updateOwnProfile(USER, { occupation: 'Surgeon', city: 'Madurai' }),
+      patientOwnProfileService.updateOwnProfile(USER, {
+        address_line_1: '9 New St',
+        pincode: '625001',
+      }),
+    ]);
+
+    const final = await patientOwnProfileService.getOwnProfile(USER);
+    expect(final?.occupation).toBe('Surgeon');
+    expect(final?.city).toBe('Madurai');
+    expect(final?.address_line_1).toBe('9 New St');
+    expect(final?.pincode).toBe('625001');
+    expect(final?.address).toBe('9 New St, Madurai, 625001');
   });
 
   it('refuses the patient’s own number as the emergency contact', async () => {
@@ -148,11 +224,15 @@ describe('patient own profile', () => {
 
   it('removes an uploaded photo that could not be saved', async () => {
     uploadImage.mockResolvedValue({ url: 'https://s3/new.jpg', key: 'k1' });
-    query.mockImplementation((sql: string) =>
-      sql.trimStart().startsWith('SELECT')
-        ? Promise.resolve({ rows: [record] })
-        : Promise.reject(new Error('down')),
-    );
+    const failUpdate = (sql: string) =>
+      sql.trimStart().startsWith('UPDATE')
+        ? Promise.reject(new Error('down'))
+        : Promise.resolve({ rows: sql.trimStart().startsWith('SELECT') ? [record] : [] });
+    query.mockImplementation(failUpdate);
+    connect.mockImplementation(async () => ({
+      query: (sql: string) => failUpdate(sql),
+      release: vi.fn(),
+    }));
     const file = { buffer: Buffer.from('x'), mimetype: 'image/png', originalname: 'a.png' };
     await expect(patientOwnProfileService.updatePhoto(USER, file)).rejects.toThrow('down');
     expect(deleteImage).toHaveBeenCalledWith('k1');

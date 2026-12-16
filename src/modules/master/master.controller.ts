@@ -3,9 +3,14 @@
 import type { Request, Response } from 'express';
 import { z } from 'zod';
 import { pool } from '@/db/pool.js';
+import { ConflictError } from '@/http/errors.js';
+import { toAppError } from '@/http/toAppError.js';
+import { MASTER_ADMIN_ROLE } from '@/modules/users/users.types.js';
 import { extractRequestUrlContext } from '@/utils/portalUrl.js';
-import { masterService } from './master.service.js';
+import { masterService, seedDefaultMasterAdmins } from './master.service.js';
 import { env } from '@/config/env.js';
+
+const DATABASE_NAME_REGEX = /^[a-z_][a-z0-9_]{1,62}$/;
 
 const loginSchema = z.object({
   email: z.string().min(1, 'Email or username is required').trim(),
@@ -13,8 +18,14 @@ const loginSchema = z.object({
 });
 
 const createTenantSchema = z.object({
-  tenantName: z.string().min(2),
-  databaseName: z.string().min(2),
+  tenantName: z.string().trim().min(2),
+  databaseName: z
+    .string()
+    .trim()
+    .regex(
+      DATABASE_NAME_REGEX,
+      'Database name must match ^[a-z_][a-z0-9_]{1,62}$',
+    ),
   status: z.enum(['ACTIVE', 'INACTIVE']).default('ACTIVE'),
 });
 
@@ -23,70 +34,6 @@ const updateTenantSchema = z.object({
   status: z.enum(['ACTIVE', 'INACTIVE']).optional(),
 });
 
-let masterTablesEnsured = false;
-
-async function ensureMasterTables(client: any): Promise<void> {
-  if (masterTablesEnsured) return;
-  try {
-    await client.query(`
-      CREATE TABLE IF NOT EXISTS tenants (
-        id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
-        tenant_code varchar(50) NOT NULL UNIQUE,
-        tenant_name varchar(255) NOT NULL,
-        database_name varchar(255) NOT NULL UNIQUE,
-        status varchar(50) NOT NULL DEFAULT 'ACTIVE',
-        created_at timestamp with time zone NOT NULL DEFAULT current_timestamp,
-        updated_at timestamp with time zone NOT NULL DEFAULT current_timestamp
-      );
-
-      CREATE TABLE IF NOT EXISTS tenant_admin_master_login (
-        id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
-        tenant_id uuid REFERENCES tenants(id) ON DELETE CASCADE,
-        name varchar(255) DEFAULT 'Admin',
-        username varchar(255) NOT NULL UNIQUE,
-        password_hash text NOT NULL,
-        phone varchar(50),
-        role varchar(50) NOT NULL DEFAULT 'SUPER_ADMIN',
-        status varchar(50) NOT NULL DEFAULT 'ACTIVE',
-        created_at timestamp with time zone NOT NULL DEFAULT current_timestamp,
-        updated_at timestamp with time zone NOT NULL DEFAULT current_timestamp
-      );
-
-      ALTER TABLE tenant_admin_master_login ADD COLUMN IF NOT EXISTS name varchar(255) DEFAULT 'Admin';
-
-      CREATE TABLE IF NOT EXISTS master_admin_users (
-        id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
-        name varchar(255) NOT NULL,
-        email varchar(255) NOT NULL UNIQUE,
-        password_hash text NOT NULL,
-        role varchar(50) NOT NULL DEFAULT 'Super Admin',
-        status varchar(50) NOT NULL DEFAULT 'ACTIVE',
-        reset_token varchar(255),
-        reset_token_expires_at timestamp with time zone,
-        created_at timestamp with time zone NOT NULL DEFAULT current_timestamp,
-        updated_at timestamp with time zone NOT NULL DEFAULT current_timestamp
-      );
-    `);
-
-    // Check if master_admin_users has any users; if not, seed default admin
-    const countRes = await client.query('SELECT COUNT(*) as count FROM master_admin_users');
-    if (parseInt(countRes.rows[0]?.count || '0', 10) === 0) {
-      const { hash } = await import('argon2');
-      const pwdHash = await hash('admin');
-      await client.query(`
-        INSERT INTO master_admin_users (name, email, password_hash, role, status)
-        VALUES 
-          ('Master Admin', 'master@drnarendran.com', $1, 'Super Admin', 'ACTIVE'),
-          ('Admin', 'admin', $1, 'Super Admin', 'ACTIVE')
-        ON CONFLICT DO NOTHING
-      `, [pwdHash]);
-    }
-    masterTablesEnsured = true;
-  } catch (err) {
-    console.error('Error auto-creating master tables:', err);
-  }
-}
-
 export const MasterController = {
   async login(req: Request, res: Response) {
     try {
@@ -94,7 +41,7 @@ export const MasterController = {
 
       const client = await pool.connect();
       try {
-        await ensureMasterTables(client);
+        await seedDefaultMasterAdmins(client);
 
         let { rows } = await client.query(
           `SELECT id, name, email, role, status, password_hash
@@ -103,35 +50,6 @@ export const MasterController = {
            LIMIT 1`,
           [email],
         );
-
-        // Fallback: if not found in master_admin_users, check user_accounts for admin users
-        if (rows.length === 0) {
-          const fallbackRes = await client.query(
-            `SELECT id, username as name, username as email, role, status, password_hash
-             FROM user_accounts
-             WHERE (LOWER(username) = LOWER($1) OR LOWER(username) = LOWER(REGEXP_REPLACE($1, '\\s+', '', 'g')))
-               AND LOWER(role) IN ('admin', 'super_admin', 'doctor')
-             LIMIT 1`,
-            [email],
-          );
-          if (fallbackRes.rows.length > 0) {
-            rows = fallbackRes.rows;
-          }
-        }
-
-        // Fallback: check admin_users
-        if (rows.length === 0) {
-          const adminUsersRes = await client.query(
-            `SELECT id, username as name, username as email, role, status, password_hash
-             FROM admin_users
-             WHERE LOWER(username) = LOWER($1)
-             LIMIT 1`,
-            [email],
-          );
-          if (adminUsersRes.rows.length > 0) {
-            rows = adminUsersRes.rows;
-          }
-        }
 
         if (rows.length === 0) {
           res.status(401).json({ error: 'Invalid credentials' });
@@ -161,24 +79,19 @@ export const MasterController = {
         }
 
         const { signAccessToken } = await import('@/modules/auth/tokens.js');
-        const rawRole = (user.role || '').toLowerCase();
-        const role = rawRole === 'super_admin' || rawRole === 'admin' ? 'admin' : rawRole;
         const token = signAccessToken({
           sub: String(user.id),
           email: user.email || 'master@drnarendran.com',
-          role: role as any,
+          role: MASTER_ADMIN_ROLE,
           tokenVersion: 0,
-        });
+        }, { expiresIn: env.WEB_SESSION_EXPIRES_IN });
 
         res.json({ token, role: user.role, name: user.name, email: user.email });
       } finally {
         client.release();
       }
-    } catch (err: any) {
-      if (err instanceof z.ZodError) {
-        return void res.status(400).json({ error: err.issues[0]?.message || 'Invalid request data' });
-      }
-      res.status(400).json({ error: err?.message || 'Invalid request data' });
+    } catch (err) {
+      throw toAppError(err, 'Failed to log in');
     }
   },
 
@@ -198,36 +111,18 @@ export const MasterController = {
         message: 'Tenant created successfully',
         data: result,
       });
-    } catch (err: any) {
-      if (err instanceof z.ZodError) {
-        return void res
-          .status(400)
-          .json({ error: err.issues[0]?.message || 'Invalid input data' });
+    } catch (err) {
+      if ((err as { code?: string })?.code === '23505') {
+        throw new ConflictError(`Database name "${req.body?.databaseName}" already exists. Please choose a different database name.`, { cause: err });
       }
-
-      const statusCode = err.statusCode || (err.code === '23505' ? 409 : 500);
-      const errorMessage =
-        err.code === '23505'
-          ? `Database name "${req.body?.databaseName}" already exists. Please choose a different database name.`
-          : err.message || 'Failed to create tenant';
-
-      if (statusCode >= 500) {
-        console.error('Create tenant failed:', err);
-      } else {
-        console.warn(`Create tenant rejected [${statusCode}]:`, errorMessage);
-      }
-
-      res.status(statusCode).json({
-        error: errorMessage,
-        details: err.details || err.message,
-      });
+      throw toAppError(err, 'Failed to create tenant');
     }
   },
 
   async listTenants(req: Request, res: Response) {
     const client = await pool.connect();
     try {
-      await ensureMasterTables(client);
+      await seedDefaultMasterAdmins(client);
       const { rows } = await client.query(
         'SELECT id, tenant_code, tenant_name, database_name, status, created_at FROM tenants ORDER BY created_at DESC',
       );
@@ -243,7 +138,7 @@ export const MasterController = {
     const { id } = req.params;
     const client = await pool.connect();
     try {
-      await ensureMasterTables(client);
+      await seedDefaultMasterAdmins(client);
       const { rows } = await client.query(
         'SELECT id, tenant_code, tenant_name, database_name, status, created_at FROM tenants WHERE id = $1',
         [id],
@@ -267,10 +162,8 @@ export const MasterController = {
 
       const result = await masterService.updateTenant(id as string, updates);
       res.json({ message: 'Tenant updated', data: result });
-    } catch (err: any) {
-      res
-        .status(400)
-        .json({ error: 'Failed to update tenant', details: err.message });
+    } catch (err) {
+      throw toAppError(err, 'Failed to update tenant');
     }
   },
 
@@ -280,10 +173,8 @@ export const MasterController = {
 
       await masterService.deleteTenant(id);
       res.json({ message: 'Tenant deleted successfully' });
-    } catch (err: any) {
-      res
-        .status(500)
-        .json({ error: 'Failed to delete tenant', details: err.message });
+    } catch (err) {
+      throw toAppError(err, 'Failed to delete tenant');
     }
   },
 
@@ -322,12 +213,8 @@ export const MasterController = {
         status,
       );
       res.status(201).json({ message: 'Admin created successfully', data });
-    } catch (err: any) {
-      if (err.message === 'Admin username already exists') {
-        res.status(400).json({ error: err.message });
-      } else {
-        res.status(400).json({ error: `Failed to create admin: ${err.message}` });
-      }
+    } catch (err) {
+      throw toAppError(err, 'Failed to create admin');
     }
   },
 
@@ -382,13 +269,8 @@ export const MasterController = {
         status,
       );
       res.json({ message: 'Admin updated' });
-    } catch (err: any) {
-      console.error('Error in updateTenantAdmin:', err);
-      if (err.message === 'Admin username already exists') {
-        res.status(400).json({ error: err.message });
-      } else {
-        res.status(400).json({ error: `Failed to update admin: ${err.message}` });
-      }
+    } catch (err) {
+      throw toAppError(err, 'Failed to update admin');
     }
   },
 
@@ -431,10 +313,8 @@ export const MasterController = {
         status,
       );
       res.status(201).json(data);
-    } catch (err: any) {
-      if (err.message === 'Email already exists')
-        return void res.status(400).json({ error: err.message });
-      res.status(500).json({ error: 'Failed to create admin user' });
+    } catch (err) {
+      throw toAppError(err, 'Failed to create admin user');
     }
   },
 
@@ -529,12 +409,8 @@ export const MasterController = {
       const { token, password } = schema.parse(req.body);
       await masterService.resetPasswordWithToken(token, password);
       res.json({ message: 'Password has been reset successfully.' });
-    } catch (err: any) {
-      if (err.message === 'Invalid or expired token') {
-        return void res.status(400).json({ error: err.message });
-      }
-      console.error(err);
-      res.status(500).json({ error: 'Failed to reset password' });
+    } catch (err) {
+      throw toAppError(err, 'Failed to reset password');
     }
   },
 };

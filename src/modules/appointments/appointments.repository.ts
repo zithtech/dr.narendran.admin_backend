@@ -51,6 +51,8 @@ export function getKolkataDateAndTime(dateInput: string | Date): { dateStr: stri
 import crypto from 'crypto';
 
 import { pool } from '@/db/pool.js';
+import { toStoredPhone } from '@/lib/phone.js';
+import { BadRequestError, ConflictError, NotFoundError } from '@/http/errors.js';
 import {
   blockCoversTimeSql,
   blockedDateExpr,
@@ -934,13 +936,13 @@ export async function createAppointmentTx(params: {
     );
     if (docCheck.rows.length === 0) {
       await client.query('ROLLBACK');
-      throw new Error('Doctor not found.');
+      throw new NotFoundError('Doctor');
     }
     const docRow = docCheck.rows[0]!;
     const isDocActive = isActiveDoctorStatus(docRow.status);
     if (!isDocActive) {
       await client.query('ROLLBACK');
-      throw new Error('Cannot schedule appointment: This doctor is inactive and cannot be assigned to new appointments.');
+      throw new BadRequestError('Cannot schedule appointment: This doctor is inactive and cannot be assigned to new appointments.');
     }
 
     // Check if appointment falls within doctor's blocked dates or blocked time range
@@ -967,7 +969,7 @@ export async function createAppointmentTx(params: {
     if (blockedCheck.rows.length > 0) {
       await client.query('ROLLBACK');
       const reason = blockedCheck.rows[0]?.reason || 'Doctor unavailable';
-      throw new Error(`Cannot schedule appointment: Doctor has blocked this date (${reason}).`);
+      throw new ConflictError(`Cannot schedule appointment: Doctor has blocked this date (${reason}).`);
     }
 
     // FOR UPDATE below cannot lock a row that does not exist yet, so two
@@ -1026,7 +1028,7 @@ export async function createAppointmentTx(params: {
         params.purpose,
         params.patientNote ?? null,
         patientName,
-        patientPhone ?? null,
+        toStoredPhone(patientPhone),
       ],
     );
 
@@ -1527,7 +1529,7 @@ export async function rescheduleAppointmentTx(params: {
       const isDocActive = isActiveDoctorStatus(docRow.status);
       if (!isDocActive) {
         await client.query('ROLLBACK');
-        throw new Error('Cannot reschedule appointment: This doctor is inactive and cannot be assigned to appointments.');
+        throw new BadRequestError('Cannot reschedule appointment: This doctor is inactive and cannot be assigned to appointments.');
       }
     }
 
@@ -1550,7 +1552,7 @@ export async function rescheduleAppointmentTx(params: {
     if (reschedBlockedCheck.rows.length > 0) {
       await client.query('ROLLBACK');
       const reason = reschedBlockedCheck.rows[0]?.reason || 'Doctor unavailable';
-      throw new Error(`Cannot reschedule appointment: Doctor has blocked this date (${reason}).`);
+      throw new ConflictError(`Cannot reschedule appointment: Doctor has blocked this date (${reason}).`);
     }
 
     // 3. Ensure slot is not booked by ANOTHER active appointment
@@ -1703,7 +1705,7 @@ export async function updateAppointmentTx(params: {
     }
     if (params.patientPhone !== undefined) {
       updates.push(`patient_phone = $${idx++}`);
-      values.push(params.patientPhone);
+      values.push(toStoredPhone(params.patientPhone));
     }
     if (params.rescheduleReason !== undefined) {
       updates.push(`reschedule_reason = $${idx++}`);
@@ -1854,7 +1856,7 @@ export async function getDoctorIdByUserId(userId: string): Promise<string | null
       );
       if (rows[0]?.id) return rows[0].id;
     }
-  } catch (_e) {}
+  } catch (_e) { }
 
   // 2. Try user_accounts table (admin portal / doctor users)
   try {
@@ -1872,7 +1874,7 @@ export async function getDoctorIdByUserId(userId: string): Promise<string | null
       );
       if (rows[0]?.id) return rows[0].id;
     }
-  } catch (_e) {}
+  } catch (_e) { }
 
   // 3. Fallback: try direct user_account_id match on doctors
   const { rows } = await pool.query(

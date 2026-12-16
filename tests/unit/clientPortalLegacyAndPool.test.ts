@@ -14,12 +14,7 @@ vi.mock('nodemailer', () => ({
   default: {createTransport: () => ({sendMail: vi.fn(async () => ({}))})},
 }));
 
-import {
-  clientPortalsService,
-  LEGACY_CLIENT_PORTAL_COPY_SQL,
-} from '@/modules/client_portals/client_portals.service.js';
-
-const LEGACY_SQL = () => LEGACY_CLIENT_PORTAL_COPY_SQL;
+import {clientPortalsService} from '@/modules/client_portals/client_portals.service.js';
 
 beforeEach(() => {
   poolQuery.mockReset();
@@ -60,25 +55,6 @@ describe('client portal resend invite', () => {
   });
 });
 
-describe('legacy client-portal accounts', () => {
-  it('copies admin_users portal accounts into client_portals before verifying a token', async () => {
-    poolQuery.mockResolvedValue({rows: []});
-    poolConnect.mockResolvedValue({
-      query: vi.fn(async () => ({rows: [{id: 'legacy-1', email: 'old@client.com', role: 'Client', status: 'ACTIVE', is_system_role: false}]})),
-      release: vi.fn(),
-    });
-
-    // Fresh module: the one-time copy is memoized per process.
-    vi.resetModules();
-    const fresh = await import('@/modules/client_portals/client_portals.service.js');
-    const result = await fresh.clientPortalsService.verifyPortalToken('tok');
-
-    const sqls = poolQuery.mock.calls.map(([sql]) => String(sql));
-    expect(sqls.some((sql) => sql.includes('INSERT INTO client_portals') && sql.includes('FROM admin_users'))).toBe(true);
-    expect(result).toMatchObject({valid: true, email: 'old@client.com'});
-  });
-});
-
 describe('deleting a legacy client-portal account', () => {
   function fakeClient(deletedRows: Array<{id: string; portal_token: string | null}>) {
     const sqls: Array<[string, unknown[] | undefined]> = [];
@@ -110,8 +86,6 @@ describe('deleting a legacy client-portal account', () => {
     expect(retire).toBeLessThan(commit);
     // Matched by the preserved id and by the preserved invitation token.
     expect(sqls[retire]![1]).toEqual(['legacy-1', 'tok-1']);
-    // The copy only takes rows WITH a portal_token, so a retired source is never re-copied.
-    expect(LEGACY_SQL()).toContain('au.portal_token IS NOT NULL');
   });
 
   it('rolls back and 404s when the account does not exist', async () => {

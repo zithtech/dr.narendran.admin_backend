@@ -13,9 +13,9 @@ import {
 
 export const profileRouter: Router = Router();
 
-profileRouter.get('/media-proxy', profileController.getMediaProxy);
-
 profileRouter.use(requireAuth);
+
+profileRouter.get('/media-proxy', profileController.getMediaProxy);
 
 profileRouter.get('/me', profileController.getProfile);
 

@@ -3,6 +3,7 @@ import type { Readable } from 'node:stream';
 
 import { NotFoundError } from '@/http/errors.js';
 import { s3Service } from '@/modules/s3/s3.service.js';
+import { signStoredUrl } from '@/modules/s3/signStoredUrl.js';
 
 import * as repo from './staff.repository.js';
 import type {
@@ -22,7 +23,7 @@ async function enrichStaffDocuments(staff: StaffMember): Promise<StaffMember> {
       const viewEndpoint = `/api/staff/${staff.id}/documents/${doc.id}/view`;
       if (doc.storageKey) {
         try {
-          const signedUrl = await s3Service.getReadUrl(decodeURIComponent(doc.storageKey), 86400);
+          const signedUrl = await s3Service.getReadUrl(decodeURIComponent(doc.storageKey));
           if (
             signedUrl &&
             signedUrl.startsWith('http') &&
@@ -213,7 +214,7 @@ export async function getStaffDocumentStream(
     !targetDoc.fileUrl.includes('s3.local')
   ) {
     return {
-      redirectUrl: targetDoc.fileUrl,
+      redirectUrl: await signStoredUrl(targetDoc.fileUrl),
       fileName,
       mimeType,
     };
@@ -239,7 +240,7 @@ export async function getDocumentDownloadUrl(
   let downloadUrl = targetDoc.fileUrl;
   if (targetDoc.storageKey) {
     try {
-      downloadUrl = await s3Service.getReadUrl(decodeURIComponent(targetDoc.storageKey), 3600);
+      downloadUrl = await s3Service.getReadUrl(decodeURIComponent(targetDoc.storageKey));
     } catch {
       downloadUrl = `/api/staff/${staff.id}/documents/${docId}/download`;
     }

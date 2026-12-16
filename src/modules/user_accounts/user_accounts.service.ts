@@ -24,45 +24,6 @@ export interface UpdateUserAccountInput {
 
 const BUILTIN_ROLE_NAMES = new Set(['ADMIN', 'SUPER_ADMIN', 'DOCTOR', 'PATIENT']);
 
-let roleColumnFlexibleEnsured = false;
-
-async function ensureCustomRoleColumnSupport(client: any): Promise<void> {
-  if (roleColumnFlexibleEnsured) return;
-  try {
-    await client.query(`
-      DO $$
-      DECLARE
-        c RECORD;
-        col_type text;
-      BEGIN
-        FOR c IN
-          SELECT conname
-          FROM pg_constraint
-          WHERE conrelid = 'public.user_accounts'::regclass
-            AND contype = 'c'
-            AND pg_get_constraintdef(oid) ILIKE '%role%'
-        LOOP
-          EXECUTE format('ALTER TABLE public.user_accounts DROP CONSTRAINT IF EXISTS %I', c.conname);
-        END LOOP;
-
-        SELECT data_type INTO col_type
-        FROM information_schema.columns
-        WHERE table_schema = 'public'
-          AND table_name = 'user_accounts'
-          AND column_name = 'role';
-
-        IF col_type = 'USER-DEFINED' THEN
-          ALTER TABLE public.user_accounts ALTER COLUMN role TYPE varchar(50) USING role::text;
-        END IF;
-      END
-      $$;
-    `);
-    roleColumnFlexibleEnsured = true;
-  } catch {
-    // Do not block queries on restricted DB permissions
-  }
-}
-
 async function resolveCanonicalRole(client: any, rawRole: string): Promise<string> {
   const cleanRole = (rawRole || '').trim();
   if (!cleanRole) {
@@ -133,7 +94,6 @@ export class UserAccountsService {
   async createUserAccount(data: CreateUserAccountInput) {
     const client = await pool.connect();
     try {
-      await ensureCustomRoleColumnSupport(client);
       const canonicalRole = await resolveCanonicalRole(client, data.role);
       const passwordHash = data.password
         ? await argon2.hash(data.password)
@@ -156,7 +116,6 @@ export class UserAccountsService {
   async updateUserAccount(data: UpdateUserAccountInput) {
     const client = await pool.connect();
     try {
-      await ensureCustomRoleColumnSupport(client);
       const canonicalRole = await resolveCanonicalRole(client, data.role);
       if (data.password) {
         const passwordHash = await argon2.hash(data.password);

@@ -58,7 +58,7 @@ export class PatientMedicalHistoryService {
     for (const doc of docs) {
       if (doc.storage_key) {
         try {
-          doc.file_url = await s3Service.getReadUrl(doc.storage_key, 86400);
+          doc.file_url = await s3Service.getReadUrl(doc.storage_key);
         } catch {
           // Keep existing file_url if presigned url fails
         }

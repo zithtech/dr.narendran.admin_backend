@@ -1,59 +1,9 @@
-import type { PoolClient } from 'pg';
 import { pool } from '@/db/pool.js';
 import type {
   AllianceDoctorCategory,
   CreateAllianceCategoryInput,
   UpdateAllianceCategoryInput,
 } from './allianceCategories.types.js';
-
-export async function ensureAllianceCategoriesTable(client: PoolClient): Promise<void> {
-  await client.query(`
-    CREATE TABLE IF NOT EXISTS alliance_doctor_categories (
-      id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-      name VARCHAR(150) NOT NULL UNIQUE,
-      description TEXT,
-      status VARCHAR(50) NOT NULL DEFAULT 'ACTIVE',
-      created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
-      updated_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
-    );
-
-    CREATE INDEX IF NOT EXISTS idx_alliance_doc_cat_name ON alliance_doctor_categories(name);
-    CREATE INDEX IF NOT EXISTS idx_alliance_doc_cat_status ON alliance_doctor_categories(status);
-    CREATE INDEX IF NOT EXISTS idx_alliance_doc_cat_created_at ON alliance_doctor_categories(created_at DESC);
-  `);
-
-  // Seed standard categories if table is empty
-  const countRes = await client.query('SELECT COUNT(*) AS total FROM alliance_doctor_categories');
-  const count = parseInt(countRes.rows[0]?.total ?? '0', 10);
-  if (count === 0) {
-    const defaults = [
-      'Cardiology',
-      'Neurology',
-      'Orthopedics',
-      'Pediatrics',
-      'Oncology',
-      'Dermatology',
-      'General Medicine',
-      'General Surgery',
-      'Obstetrics & Gynecology',
-      'ENT / Otorhinolaryngology',
-      'Ophthalmology',
-      'Nephrology',
-      'Psychiatry',
-      'Gastroenterology',
-      'Pulmonology',
-      'Consultant Specialist',
-    ];
-    for (const cat of defaults) {
-      await client.query(
-        `INSERT INTO alliance_doctor_categories (name, status)
-         VALUES ($1, 'ACTIVE')
-         ON CONFLICT (name) DO NOTHING`,
-        [cat],
-      );
-    }
-  }
-}
 
 export class AllianceCategoriesRepository {
   async getAll(filters?: {
@@ -64,7 +14,6 @@ export class AllianceCategoriesRepository {
   }): Promise<{ categories: AllianceDoctorCategory[]; total: number }> {
     const client = await pool.connect();
     try {
-      await ensureAllianceCategoriesTable(client);
 
       const conditions: string[] = [];
       const values: any[] = [];
@@ -126,7 +75,6 @@ export class AllianceCategoriesRepository {
   async getById(id: string): Promise<AllianceDoctorCategory | null> {
     const client = await pool.connect();
     try {
-      await ensureAllianceCategoriesTable(client);
       const res = await client.query(
         `SELECT
           id,
@@ -148,7 +96,6 @@ export class AllianceCategoriesRepository {
   async getByName(name: string): Promise<AllianceDoctorCategory | null> {
     const client = await pool.connect();
     try {
-      await ensureAllianceCategoriesTable(client);
       const res = await client.query(
         `SELECT
           id,
@@ -170,7 +117,6 @@ export class AllianceCategoriesRepository {
   async create(data: CreateAllianceCategoryInput): Promise<AllianceDoctorCategory> {
     const client = await pool.connect();
     try {
-      await ensureAllianceCategoriesTable(client);
       const cleanName = data.name.trim();
 
       const existing = await this.getByName(cleanName);
@@ -206,7 +152,6 @@ export class AllianceCategoriesRepository {
   async update(id: string, data: UpdateAllianceCategoryInput): Promise<AllianceDoctorCategory | null> {
     const client = await pool.connect();
     try {
-      await ensureAllianceCategoriesTable(client);
 
       const existing = await this.getById(id);
       if (!existing) return null;
@@ -256,7 +201,6 @@ export class AllianceCategoriesRepository {
   async delete(id: string): Promise<boolean> {
     const client = await pool.connect();
     try {
-      await ensureAllianceCategoriesTable(client);
       const res = await client.query(
         'DELETE FROM alliance_doctor_categories WHERE id = $1',
         [id],

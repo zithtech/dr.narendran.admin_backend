@@ -1,0 +1,19 @@
+import { createApiRouter, requirePermission } from '@/shared/index.js';
+
+import { bedBookingsController } from './bed_bookings.controller.js';
+
+export const bedBookingsRouter = createApiRouter();
+
+const canRead = requirePermission('BED_BOOKINGS', 'read');
+const canCreate = requirePermission('BED_BOOKINGS', 'create');
+const canUpdate = requirePermission('BED_BOOKINGS', 'update');
+// Cancelling takes a booking out of use, so like a delete it needs the Delete permission.
+const canCancel = requirePermission('BED_BOOKINGS', 'delete');
+
+bedBookingsRouter.get('/', canRead, bedBookingsController.getAll);
+bedBookingsRouter.get('/patients', canCreate, bedBookingsController.getPatients);
+bedBookingsRouter.get('/:id', canRead, bedBookingsController.getById);
+bedBookingsRouter.post('/', canCreate, bedBookingsController.create);
+bedBookingsRouter.put('/:id', canUpdate, bedBookingsController.update);
+bedBookingsRouter.post('/:id/discharge', canUpdate, bedBookingsController.discharge);
+bedBookingsRouter.post('/:id/cancel', canCancel, bedBookingsController.cancel);

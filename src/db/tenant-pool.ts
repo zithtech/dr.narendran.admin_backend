@@ -4,6 +4,8 @@ import pg from 'pg';
 
 import {env} from '@/config/env.js';
 
+import {installTenantScope} from './pool.js';
+
 const {Pool} = pg;
 
 // Map of database_name -> pg.Pool
@@ -49,6 +51,8 @@ export function getTenantPool(databaseName: string): pg.Pool {
     );
   });
 
+  // Same per-request tenant scope as the main pool (row-level security).
+  installTenantScope(newPool);
   tenantPools.set(databaseName, newPool);
   return newPool;
 }

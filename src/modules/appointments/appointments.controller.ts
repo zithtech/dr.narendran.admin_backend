@@ -3,10 +3,11 @@ import type { Request, Response } from 'express';
 import puppeteer from 'puppeteer';
 
 import { pool } from '@/db/pool.js';
-import { UnauthorizedError } from '@/http/errors.js';
+import { BadRequestError, ConflictError, UnauthorizedError } from '@/http/errors.js';
+import { toAppError } from '@/http/toAppError.js';
 import type { ValidatedData } from '@/http/middleware/validate.js';
 import { logger } from '@/lib/logger.js';
-import { PrescriptionTemplatesService } from '@/modules/prescription_templates/prescription_templates.service.js';
+import { configureSafePdfPage, PrescriptionTemplatesService } from '@/modules/prescription_templates/prescription_templates.service.js';
 import { medicineScheduleService } from '@/modules/prescriptions/medicineSchedule.service.js';
 import { s3Service } from '@/modules/s3/s3.service.js';
 import { notificationService } from '@/modules/notifications/notification.service.js';
@@ -433,6 +434,10 @@ export async function getPatientTimeline(req: Request, res: Response): Promise<v
     [patientId]
   );
 
+  for (const row of [...labRows, ...externalLabRows]) {
+    row.reportUrl = await signStoredUrl(row.reportUrl);
+  }
+
   // 5. Assemble timeline
   const timeline = appts.map(appt => {
     const rx = rxRows.filter(r => r.appointmentId === appt.id);
@@ -807,9 +812,8 @@ export async function savePrescription(req: Request, res: Response): Promise<voi
         const { s3Service } = await import('@/modules/s3/s3.service.js');
         const key = `prescriptions/${doctorId}/presc_${Date.now()}.pdf`;
         const uploadResult = await s3Service.uploadBuffer(key, generatedPdfBuffer, 'application/pdf');
-        // Generate pre-signed URL (7 days = 604800s) so anyone with the link can view without AccessDenied
-        const signedUrl = await s3Service.getReadUrl(key, 604800);
-        finalPrescriptionUrl = signedUrl || uploadResult.fileUrl;
+        // Saved unsigned: every read signs its own short-lived link.
+        finalPrescriptionUrl = uploadResult.fileUrl;
       } catch (uploadErr: any) {
         logger.error({ err: uploadErr }, 'Failed to generate / upload prescription PDF to AWS S3');
         await client.query('ROLLBACK');
@@ -1051,7 +1055,7 @@ export async function savePrescription(req: Request, res: Response): Promise<voi
       status: 'success',
       data: {
         prescriptionId,
-        prescription_url: finalPrescriptionUrl,
+        prescription_url: await signStoredUrl(finalPrescriptionUrl),
         follow_up_date: calculatedFollowUpDate,
         follow_up_days: followUpDaysNum,
       },
@@ -1151,19 +1155,19 @@ export async function getPatientPrescriptions(req: Request, res: Response): Prom
     return acc;
   }, {});
 
-  const formatted = prescriptions.map((p) => ({
+  const formatted = await Promise.all(prescriptions.map(async (p) => ({
     id: p.id,
     date: new Date(p.prescription_date).toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: 'numeric' }),
     diagnosis: p.diagnosis || 'General Consultation',
     status: p.status,
     sentVia: 'SMS & Email',
     prescriptionType: p.prescription_type,
-    imageUrl: p.image_url,
-    prescriptionUrl: p.prescription_url,
-    prescription_url: p.prescription_url,
+    imageUrl: await signStoredUrl(p.image_url),
+    prescriptionUrl: await signStoredUrl(p.prescription_url),
+    prescription_url: await signStoredUrl(p.prescription_url),
     meds: medsByPrescription[p.id] || [],
     labTests: labsByPrescription[p.id] || [],
-  }));
+  })));
 
   res.status(200).json({ status: 'success', data: formatted });
 }
@@ -1265,12 +1269,8 @@ export async function doctorBookAppointment(
       'doctor',
     );
     res.status(201).json({ status: 'success', data: appointment });
-  } catch (err: any) {
-    console.error('Error in doctorBookAppointment:', err);
-    res.status(err.statusCode || 500).json({
-      status: 'error',
-      message: err.message || 'Failed to book appointment',
-    });
+  } catch (err) {
+    throw toAppError(err, 'Failed to book appointment');
   }
 }
 
@@ -1672,6 +1672,8 @@ export async function addBlockedDate(
 }
 
 import type { UpdateBlockedDateSchema } from './appointments.schema.js';
+import { imageExtensionForUpload } from '@/modules/chat/fileValidation.js';
+import { signStoredUrl } from '@/modules/s3/signStoredUrl.js';
 type UpdateBlockedDateInput = ValidatedData<{ body: typeof UpdateBlockedDateSchema }>;
 
 export async function updateBlockedDate(
@@ -1736,8 +1738,8 @@ export async function getUploadUrl(
   }
 
   const { s3Service } = await import('@/modules/s3/s3.service.js');
-  const ext = contentType.split('/')[1] || 'jpeg';
-  const name = fileName || `presc_${Date.now()}`;
+  const ext = imageExtensionForUpload(String(contentType));
+  const name = String(fileName || `presc_${Date.now()}`).replace(/[^a-zA-Z0-9._-]/g, '_');
   const key = `prescriptions/${req.user.id}/${name}.${ext}`;
   const result = await s3Service.getUploadUrl(key, contentType);
 
@@ -1817,11 +1819,11 @@ export async function doctorBulkReschedule(
         [apptId, doctorId, req.user.id],
       );
       if (checkRes.rowCount === 0) {
-        throw new Error(`Appointment ${apptId} not found or does not belong to you`);
+        throw new BadRequestError(`Appointment ${apptId} not found or does not belong to you`);
       }
       const appt = checkRes.rows[0]!;
       if (appt.status === 'cancelled') {
-        throw new Error(`Appointment ${apptId} is already cancelled`);
+        throw new ConflictError(`Appointment ${apptId} is already cancelled`);
       }
 
       const newEnd = new Date(newStart.getTime() + 25 * 60 * 1000);
@@ -1884,9 +1886,9 @@ export async function doctorBulkReschedule(
     }
 
     res.status(200).json({ status: 'success', message: 'Appointments rescheduled successfully' });
-  } catch (err: any) {
+  } catch (err) {
     await client.query('ROLLBACK');
-    res.status(500).json({ error: err.message || 'Failed to reschedule appointments' });
+    throw toAppError(err, 'Failed to reschedule appointments');
   } finally {
     client.release();
   }
@@ -1953,7 +1955,7 @@ export async function downloadPrescriptionPdf(req: Request, res: Response): Prom
       }
     }
 
-    const signedUrl = await s3Service.getReadUrl(imageKey, 3600);
+    const signedUrl = await s3Service.getReadUrl(imageKey);
     let imgSrc = signedUrl;
     try {
       const response = await fetch(signedUrl);
@@ -2058,15 +2060,20 @@ export async function downloadPrescriptionPdf(req: Request, res: Response): Prom
 
   try {
     const browser = await puppeteer.launch({ headless: true, args: ['--no-sandbox', '--disable-setuid-sandbox'] });
-    const page = await browser.newPage();
-    await page.setContent(html, { waitUntil: 'load' });
-    const pdf = await page.pdf({ format: 'A4', printBackground: true });
-    await browser.close();
-
-    res.setHeader('Content-Type', 'application/pdf');
-    const pIdStr = typeof prescriptionId === 'string' ? prescriptionId : String(prescriptionId ?? '');
-    res.setHeader('Content-Disposition', `attachment; filename="prescription_${pIdStr}.pdf"`);
-    res.send(pdf);
+    try {
+      const page = await browser.newPage();
+      await configureSafePdfPage(page);
+      // The page blocks every network request, so logos and signatures are
+      // embedded first (own storage / allowed buckets only) or they print blank.
+      await page.setContent(await PrescriptionTemplatesService.inlineImagesForPdf(html), { waitUntil: 'load' });
+      const pdf = await page.pdf({ format: 'A4', printBackground: true });
+      res.setHeader('Content-Type', 'application/pdf');
+      const pIdStr = typeof prescriptionId === 'string' ? prescriptionId : String(prescriptionId ?? '');
+      res.setHeader('Content-Disposition', `attachment; filename="prescription_${pIdStr}.pdf"`);
+      res.send(pdf);
+    } finally {
+      await browser.close();
+    }
   } catch (error) {
     logger.error({ err: error }, 'PDF Generation Error');
     res.status(500).send('Failed to generate PDF');
@@ -2111,7 +2118,7 @@ export async function downloadPrescriptionHtml(req: Request, res: Response): Pro
       } catch (e) { }
     }
 
-    const signedUrl = await s3Service.getReadUrl(imageKey, 3600);
+    const signedUrl = await s3Service.getReadUrl(imageKey);
 
     html = `
       <html>
@@ -2555,15 +2562,20 @@ export async function downloadPatientHistoryPdf(req: Request, res: Response): Pr
   try {
 
     const browser = await puppeteer.launch({ headless: true, args: ['--no-sandbox', '--disable-setuid-sandbox'] });
-    const page = await browser.newPage();
-    await page.setContent(html, { waitUntil: 'load' });
-    const pdf = await page.pdf({ format: 'A4', printBackground: true, margin: { top: '20px', bottom: '20px' } });
-    await browser.close();
-
-    res.setHeader('Content-Type', 'application/pdf');
-    const safePatName = (pat.name || pat.user_username || 'patient').replace(/[^a-z0-9]/gi, '_').toLowerCase();
-    res.setHeader('Content-Disposition', `attachment; filename="${safePatName}_history.pdf"`);
-    res.send(pdf);
+    try {
+      const page = await browser.newPage();
+      await configureSafePdfPage(page);
+      // The page blocks every network request, so logos and signatures are
+      // embedded first (own storage / allowed buckets only) or they print blank.
+      await page.setContent(await PrescriptionTemplatesService.inlineImagesForPdf(html), { waitUntil: 'load' });
+      const pdf = await page.pdf({ format: 'A4', printBackground: true, margin: { top: '20px', bottom: '20px' } });
+      res.setHeader('Content-Type', 'application/pdf');
+      const safePatName = (pat.name || pat.user_username || 'patient').replace(/[^a-z0-9]/gi, '_').toLowerCase();
+      res.setHeader('Content-Disposition', `attachment; filename="${safePatName}_history.pdf"`);
+      res.send(pdf);
+    } finally {
+      await browser.close();
+    }
   } catch (error) {
     console.error('Failed to generate history PDF:', error);
     res.status(500).json({ error: 'Failed to generate PDF' });

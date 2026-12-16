@@ -1,26 +1,11 @@
 import { pool } from '@/db/pool.js';
-import { ConflictError } from '@/http/errors.js';
-import { s3Service } from '@/modules/s3/s3.service.js';
+import { BadRequestError, ConflictError } from '@/http/errors.js';
+import { signPhotoUrl } from '@/modules/s3/signStoredUrl.js';
 import { validateEntityUserAccountLink } from '@/modules/user_accounts/userAccountLink.js';
 import { isActiveDoctorStatus } from './doctorStatus.js';
 
 export async function signProfileUrl(url?: string | null): Promise<string | null> {
-  if (!url || typeof url !== 'string' || !url.trim()) return null;
-  const trimmed = url.trim();
-  if (trimmed.includes('amazonaws.com') && !trimmed.includes('X-Amz-Signature')) {
-    try {
-      const parts = trimmed.split('.amazonaws.com/');
-      if (parts[1]) {
-        const key = parts[1].split('?')[0];
-        if (key) {
-          return await s3Service.getReadUrl(decodeURIComponent(key), 86400);
-        }
-      }
-    } catch {
-      return trimmed;
-    }
-  }
-  return trimmed;
+  return signPhotoUrl(url);
 }
 
 export interface CreateDoctorInput {
@@ -203,41 +188,6 @@ export function formatDoctorInfo(row: any, hospitals: DoctorHospitalInfo[] = [])
   };
 }
 
-let columnsEnsured = false;
-async function ensureDoctorColumns(client: any): Promise<void> {
-  if (columnsEnsured) return;
-  try {
-    await client.query(`
-      CREATE TABLE IF NOT EXISTS hospital_doctor_settings (
-        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-        hospital_id UUID NOT NULL REFERENCES hospitals(id) ON DELETE CASCADE,
-        prefix VARCHAR(3) NOT NULL DEFAULT 'DOC',
-        next_sequence INTEGER NOT NULL DEFAULT 1,
-        numeric_length INTEGER NOT NULL DEFAULT 6,
-        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-        CONSTRAINT uq_hospital_doctor_settings_hospital UNIQUE (hospital_id)
-      );
-
-      ALTER TABLE doctors 
-        ADD COLUMN IF NOT EXISTS address_line_1 VARCHAR(255),
-        ADD COLUMN IF NOT EXISTS address_line_2 VARCHAR(255),
-        ADD COLUMN IF NOT EXISTS city VARCHAR(100),
-        ADD COLUMN IF NOT EXISTS state VARCHAR(100),
-        ADD COLUMN IF NOT EXISTS pincode VARCHAR(20),
-        ADD COLUMN IF NOT EXISTS profile_image_url TEXT,
-        ADD COLUMN IF NOT EXISTS podcast_url TEXT,
-        ADD COLUMN IF NOT EXISTS gender VARCHAR(20),
-        ADD COLUMN IF NOT EXISTS doctor_code VARCHAR(50);
-
-      CREATE UNIQUE INDEX IF NOT EXISTS idx_doctors_doctor_code ON doctors(doctor_code);
-    `);
-    columnsEnsured = true;
-  } catch (err) {
-    console.error('Failed to ensure doctor address columns and settings:', err);
-  }
-}
-
 export class DoctorsService {
   private async fetchHospitalsForDoctors(client: any, doctorIds: string[]): Promise<Map<string, DoctorHospitalInfo[]>> {
     const resultMap = new Map<string, DoctorHospitalInfo[]>();
@@ -296,7 +246,6 @@ export class DoctorsService {
   async getAllDoctors(filters?: { speciality?: string; search?: string; clinic?: string; status?: string }): Promise<FormattedDoctorInfo[]> {
     const client = await pool.connect();
     try {
-      await ensureDoctorColumns(client);
       let query = `
         SELECT 
           d.id,
@@ -398,7 +347,6 @@ export class DoctorsService {
   async getDoctorById(id: string): Promise<FormattedDoctorInfo | null> {
     const client = await pool.connect();
     try {
-      await ensureDoctorColumns(client);
       const { rows } = await client.query(`
         SELECT 
           d.id,
@@ -477,7 +425,6 @@ export class DoctorsService {
   async getDoctorSettings(requestedHospitalId?: string): Promise<HospitalDoctorSettingsResponse> {
     const client = await pool.connect();
     try {
-      await ensureDoctorColumns(client);
 
       const hospitalsRes = await client.query(`
         SELECT id, name FROM hospitals ORDER BY created_at ASC
@@ -558,12 +505,11 @@ export class DoctorsService {
   async updateDoctorSettings(hospitalId: string, prefix: string): Promise<HospitalDoctorSettingsResponse> {
     const cleanPrefix = (prefix || '').trim().toUpperCase();
     if (!/^[A-Z]{3}$/.test(cleanPrefix)) {
-      throw new Error('Doctor Code prefix must contain exactly three alphabetic characters');
+      throw new BadRequestError('Doctor Code prefix must contain exactly three alphabetic characters');
     }
 
     const client = await pool.connect();
     try {
-      await ensureDoctorColumns(client);
 
       const countRes = await client.query(`
         SELECT COUNT(*)::int AS count
@@ -573,7 +519,7 @@ export class DoctorsService {
 
       const doctorCount = Number(countRes.rows[0]?.count || 0);
       if (doctorCount > 0) {
-        throw new Error(
+        throw new BadRequestError(
           'Doctor records already exist. The Doctor Code prefix cannot be changed because it may affect existing doctor identification and references.',
         );
       }
@@ -594,7 +540,6 @@ export class DoctorsService {
   async createDoctor(data: CreateDoctorInput) {
     const client = await pool.connect();
     try {
-      await ensureDoctorColumns(client);
       await client.query('BEGIN');
 
       await validateEntityUserAccountLink(client, {
@@ -612,7 +557,7 @@ export class DoctorsService {
       }
 
       if (!targetHospitalId) {
-        throw new Error('A valid hospital assignment is required to generate a doctor code.');
+        throw new BadRequestError('A valid hospital assignment is required to generate a doctor code.');
       }
 
       await client.query(`
@@ -634,7 +579,7 @@ export class DoctorsService {
       let seq = Number(setting.next_sequence) || 1;
 
       if (seq > 999999) {
-        throw new Error('Doctor code sequence exhausted: maximum 999999 reached for this hospital.');
+        throw new BadRequestError('Doctor code sequence exhausted: maximum 999999 reached for this hospital.');
       }
 
       let generatedCode = `${prefix}${String(seq).padStart(numLength, '0')}`;
@@ -652,7 +597,7 @@ export class DoctorsService {
 
         seq++;
         if (seq > 999999) {
-          throw new Error('Doctor code sequence exhausted: maximum 999999 reached for this hospital.');
+          throw new BadRequestError('Doctor code sequence exhausted: maximum 999999 reached for this hospital.');
         }
         generatedCode = `${prefix}${String(seq).padStart(numLength, '0')}`;
       }
@@ -741,7 +686,6 @@ export class DoctorsService {
   async updateDoctor(data: UpdateDoctorInput) {
     const client = await pool.connect();
     try {
-      await ensureDoctorColumns(client);
       await validateEntityUserAccountLink(client, {
         userAccountId: data.user_account_id,
         required: false,
@@ -754,8 +698,8 @@ export class DoctorsService {
         data.clinic_address !== undefined
           ? data.clinic_address
           : [data.address_line_1, data.address_line_2, data.city, data.state, data.pincode]
-              .filter(Boolean)
-              .join(', ') || null;
+            .filter(Boolean)
+            .join(', ') || null;
 
       const cleanEmail = data.email?.trim().toLowerCase() || null;
       if (cleanEmail) {

@@ -1,9 +1,19 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
+/** The settings env.ts requires in production; irrelevant to these tests. */
+const PRODUCTION_SETTINGS = {
+  AWS_ACCESS_KEY_ID: 'key',
+  AWS_SECRET_ACCESS_KEY: 'secret',
+  SYSTEM_EMAIL: 'mail@clinic.test',
+  SYSTEM_APP_PASSWORD: 'password',
+  SYSTEM_HOST: 'smtp.clinic.test',
+  INTERNAL_SERVICE_SECRET: 'y'.repeat(48),
+};
+
 async function loadPortalUrlWith(envOverrides: Record<string, string>) {
   vi.resetModules();
   const saved = { ...process.env };
-  Object.assign(process.env, envOverrides);
+  Object.assign(process.env, PRODUCTION_SETTINGS, envOverrides);
   try {
     return await import('@/utils/portalUrl.js');
   } finally {

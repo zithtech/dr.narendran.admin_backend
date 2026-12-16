@@ -2,41 +2,31 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 /**
  * The My Patients / My Doctors endpoints read chat_conversations and
- * chat_messages directly, so they must create the chat tables first, like
- * every other chat query. The pool is replaced by a small in-memory database
- * that rejects queries on chat tables until the initializer has created them.
+ * chat_messages directly. Those tables come from migrations
+ * (1803700000002_create_chat_tables), so the endpoints must not run any DDL,
+ * and a failed query (including a missing table on an unmigrated database)
+ * must reach the caller instead of becoming an empty list.
  */
 
 const db = vi.hoisted(() => ({
-  tablesExist: false,
-  ddlRuns: 0,
-  ddlError: null as Error | null,
+  tablesExist: true,
   queryError: null as Error | null,
   contactRows: [] as Record<string, unknown>[],
   contactQueries: 0,
+  ddlQueries: 0,
 }));
 
 vi.mock('@/db/pool.js', () => {
-  const isChatDdl = (sql: string) => sql.includes('CREATE TABLE IF NOT EXISTS chat_conversations');
-  const client = {
-    query: vi.fn(async (sql: string) => {
-      if (isChatDdl(sql)) {
-        db.ddlRuns += 1;
-        await Promise.resolve();
-        if (db.ddlError) throw db.ddlError;
-        db.tablesExist = true;
-        return { rows: [] };
-      }
-      if (sql.includes('to_regclass')) return { rows: [{ ready: db.tablesExist }] };
-      throw new Error(`Unexpected client query: ${sql.slice(0, 60)}`);
-    }),
-    release: vi.fn(),
-  };
+  const isDdl = (sql: string) => /\b(CREATE|ALTER|DROP)\s+(TABLE|INDEX)\b/i.test(sql);
   return {
     pool: {
-      connect: vi.fn(() => Promise.resolve(client)),
+      connect: vi.fn(() => Promise.reject(new Error('Contact endpoints should not check out a client'))),
       query: vi.fn(async (sql: string) => {
         await Promise.resolve();
+        if (isDdl(sql)) {
+          db.ddlQueries += 1;
+          return { rows: [] };
+        }
         if (/chat_conversations|chat_messages/.test(sql)) {
           if (!db.tablesExist) {
             throw Object.assign(new Error('relation "chat_conversations" does not exist'), { code: '42P01' });
@@ -77,93 +67,56 @@ const CONTACT_ROW = {
   unread_count: 0,
 };
 
-/**
- * A fresh copy of the service and repository modules, so the "tables
- * initialized" flag starts unset as on a newly started server.
- */
-async function freshService(as: 'DOCTOR' | 'PATIENT') {
+async function serviceAs(as: 'DOCTOR' | 'PATIENT') {
   vi.resetModules();
   const { chatService } = await import('@/modules/chat/chat.service.js');
-  const { logger } = await import('@/lib/logger.js');
   vi.spyOn(chatService, 'resolveUserIdentity').mockResolvedValue(
     as === 'DOCTOR'
       ? { senderType: 'DOCTOR', doctorId: DOCTOR_RECORD, userAccountId: DOCTOR_LOGIN, name: 'Priyan' }
       : { senderType: 'PATIENT', patientId: PATIENT_RECORD, userAccountId: PATIENT_LOGIN, name: 'Priya' },
   );
-  return { chatService, logger };
+  return chatService;
 }
 
-describe('Chat contact endpoints initialize the chat tables', () => {
+describe('Chat contact endpoints', () => {
   beforeEach(() => {
-    db.tablesExist = false;
-    db.ddlRuns = 0;
-    db.ddlError = null;
+    db.tablesExist = true;
     db.queryError = null;
     db.contactRows = [CONTACT_ROW];
     db.contactQueries = 0;
+    db.ddlQueries = 0;
   });
 
-  it('My Patients works as the first chat call on a fresh database', async () => {
-    const { chatService } = await freshService('DOCTOR');
+  it('My Patients lists the doctor’s patients without running DDL', async () => {
+    const chatService = await serviceAs('DOCTOR');
 
     const patients = await chatService.getMyPatients(DOCTOR_LOGIN, 'DOCTOR');
 
-    expect(db.ddlRuns).toBe(1);
     expect(patients).toEqual([expect.objectContaining({ id: PATIENT_RECORD, name: 'Priya' })]);
+    expect(db.ddlQueries).toBe(0);
   });
 
-  it('My Doctors works as the first chat call on a fresh database', async () => {
+  it('My Doctors lists the patient’s doctors without running DDL', async () => {
     db.contactRows = [{ ...CONTACT_ROW, id: DOCTOR_RECORD, name: 'Priyan', patient_code: null }];
-    const { chatService } = await freshService('PATIENT');
+    const chatService = await serviceAs('PATIENT');
 
     const doctors = await chatService.getMyDoctors(PATIENT_LOGIN, 'PATIENT');
 
-    expect(db.ddlRuns).toBe(1);
     expect(doctors).toEqual([expect.objectContaining({ id: DOCTOR_RECORD, name: 'Dr. Priyan' })]);
+    expect(db.ddlQueries).toBe(0);
   });
 
-  it('still works on an initialized database, creating the tables only once', async () => {
-    db.tablesExist = true;
-    const { chatService } = await freshService('DOCTOR');
+  it('reports a missing chat table instead of returning an empty list', async () => {
+    db.tablesExist = false;
+    const chatService = await serviceAs('PATIENT');
 
-    await Promise.all([
-      chatService.getMyPatients(DOCTOR_LOGIN, 'DOCTOR'),
-      chatService.getMyPatients(DOCTOR_LOGIN, 'DOCTOR'),
-    ]);
-    await chatService.getMyPatients(DOCTOR_LOGIN, 'DOCTOR');
-
-    expect(db.ddlRuns).toBe(1);
-    expect(db.contactQueries).toBe(3);
-  });
-
-  it('carries on when the DDL is refused but the tables exist', async () => {
-    db.tablesExist = true;
-    db.ddlError = Object.assign(new Error('must be owner of table chat_messages'), { code: '42501' });
-    const { chatService, logger } = await freshService('DOCTOR');
-
-    await expect(chatService.getMyPatients(DOCTOR_LOGIN, 'DOCTOR')).resolves.toHaveLength(1);
-    expect(logger.warn).toHaveBeenCalledWith(
-      { err: db.ddlError },
-      expect.stringContaining('Table initialization failed'),
-    );
-  });
-
-  it('propagates a failed initialization instead of returning an empty list, and retries', async () => {
-    db.ddlError = Object.assign(new Error('permission denied for schema public'), { code: '42501' });
-    const { chatService } = await freshService('PATIENT');
-
-    await expect(chatService.getMyDoctors(PATIENT_LOGIN, 'PATIENT')).rejects.toBe(db.ddlError);
-    expect(db.contactQueries).toBe(0);
-
-    // Not remembered as initialized: the next call tries again.
-    db.ddlError = null;
-    await expect(chatService.getMyDoctors(PATIENT_LOGIN, 'PATIENT')).resolves.toHaveLength(1);
-    expect(db.ddlRuns).toBe(2);
+    await expect(chatService.getMyDoctors(PATIENT_LOGIN, 'PATIENT')).rejects.toMatchObject({ code: '42P01' });
+    expect(db.ddlQueries).toBe(0);
   });
 
   it('propagates a failed contact query', async () => {
     db.queryError = new Error('canceling statement due to statement timeout');
-    const { chatService } = await freshService('DOCTOR');
+    const chatService = await serviceAs('DOCTOR');
 
     await expect(chatService.getMyPatients(DOCTOR_LOGIN, 'DOCTOR')).rejects.toBe(db.queryError);
   });

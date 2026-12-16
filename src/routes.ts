@@ -1,13 +1,13 @@
 import { Router } from 'express';
 
-import { requireAuth } from '@/http/middleware/authenticate.js';
-import { requirePermission } from '@/http/middleware/rbac.middleware.js';
 import { allianceCategoriesRouter } from '@/modules/alliances/allianceCategories.routes.js';
 import { allianceDoctorsRouter } from '@/modules/alliances/allianceDoctors.routes.js';
 import { allianceSpecializationsRouter } from '@/modules/alliances/allianceSpecializations.routes.js';
 import { appointmentsRouter } from '@/modules/appointments/appointments.routes.js';
 import { attendanceRouter } from '@/modules/attendance/attendance.routes.js';
 import { authRouter } from '@/modules/auth/auth.routes.js';
+import { bedBookingsRouter } from '@/modules/bed_bookings/bed_bookings.routes.js';
+import { bedsRouter } from '@/modules/beds/beds.routes.js';
 import { chatRouter } from '@/modules/chat/chat.routes.js';
 import { clientPortalsRouter } from '@/modules/client_portals/client_portals.routes.js';
 import { doctorAvailabilityRouter } from '@/modules/doctor_availability/doctor_availability.routes.js';
@@ -37,11 +37,11 @@ import { pharmacyOrdersRouter } from '@/modules/pharmacy_orders/pharmacy_orders.
 import { prescriptionTemplatesRouter } from '@/modules/prescription_templates/prescription_templates.routes.js';
 import { prescriptionsRouter } from '@/modules/prescriptions/prescriptions.routes.js';
 import { profileRouter } from '@/modules/profile/profile.routes.js';
-import { proxyImage } from '@/modules/proxy/proxy.controller.js';
 import { proxyRouter } from '@/modules/proxy/proxy.routes.js';
 import { rbacRouter } from '@/modules/rbac/rbac.routes.js';
 import { referralsRouter } from '@/modules/referrals/referrals.routes.js';
 import { reviewsRouter } from '@/modules/reviews/reviews.routes.js';
+import { roomsRouter } from '@/modules/rooms/rooms.routes.js';
 import { settingsRouter } from '@/modules/settings/settings.routes.js';
 import { shiftsRouter } from '@/modules/shifts/shifts.routes.js';
 import { staffRouter } from '@/modules/staff/staff.routes.js';
@@ -64,6 +64,9 @@ apiRouter.use('/master', masterRouter);
 apiRouter.use('/tenant', tenantRouter);
 apiRouter.use('/hospitals', hospitalsRouter);
 apiRouter.use('/branches', hospitalBranchesRouter);
+apiRouter.use('/rooms', roomsRouter);
+apiRouter.use('/beds', bedsRouter);
+apiRouter.use('/bed-bookings', bedBookingsRouter);
 apiRouter.use('/doctors', doctorsRouter);
 apiRouter.use('/alliances/doctors', allianceDoctorsRouter);
 apiRouter.use('/alliance-doctors', allianceDoctorsRouter);
@@ -114,18 +117,3 @@ apiRouter.use('/patient-timelines', patientTimelinesRouter);
 apiRouter.use('/admin/medical-records', medicalRecordsRouter);
 apiRouter.use('/medical-records', medicalRecordsRouter);
 apiRouter.use('/upload', uploadRouter);
-
-// Fallback storage routes ensuring legacy storage URLs stream cleanly
-// Medical documents: the same login + Medical Records read permission as /:id/file.
-apiRouter.use('/medical-records/storage', requireAuth, requirePermission('MEDICAL_RECORDS', 'read'), (req, res) => {
-  const rawKey = (req.url || '').replace(/^\//, '').split('?')[0] || '';
-  req.query['key'] = decodeURIComponent(rawKey);
-  return proxyImage(req, res);
-});
-apiRouter.use('/staff/storage', (req, res) => {
-  const rawKey = (req.url || '').replace(/^\//, '').split('?')[0] || '';
-  req.query['key'] = decodeURIComponent(rawKey);
-  return proxyImage(req, res);
-});
-
-

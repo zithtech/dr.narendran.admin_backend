@@ -11,8 +11,23 @@ import {
 
 import { rbacService } from './rbac.service.js';
 
+/**
+ * Names reserved for platform (master) accounts. A tenant role may not take
+ * one: the name grants nothing by itself, but it must not look like it does.
+ */
+const RESERVED_ROLE_NAMES = new Set(['master-admin', 'master admin', 'master_admin', 'masteradmin']);
+
+export function isReservedRoleName(name: string): boolean {
+  return RESERVED_ROLE_NAMES.has(name.trim().toLowerCase().replace(/\s+/g, ' '));
+}
+
 const roleSchema = z.object({
-  name: z.string().min(1, 'Name is required'),
+  name: z
+    .string()
+    .min(1, 'Name is required')
+    .refine((name) => !isReservedRoleName(name), {
+      message: 'This role name is reserved for platform accounts. Choose another name.',
+    }),
   description: z.string().optional().default(''),
   permissions: z
     .array(

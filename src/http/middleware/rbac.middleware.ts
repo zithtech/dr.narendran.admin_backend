@@ -1,19 +1,21 @@
-import type { Request, RequestHandler } from 'express';
+import type {Request, RequestHandler} from 'express';
 import jwt from 'jsonwebtoken';
 
-import { env } from '@/config/env.js';
-import { ForbiddenError, UnauthorizedError } from '@/http/errors.js';
-import { verifyAccessToken } from '@/modules/auth/tokens.js';
-import { rbacService, type RbacAction } from '@/modules/rbac/rbac.service.js';
+import {env} from '@/config/env.js';
+import {
+  getTenantScope,
+  runWithTenantScope,
+  tenantScopeFromToken,
+  type TenantScope,
+} from '@/db/tenantContext.js';
+import {ForbiddenError, UnauthorizedError} from '@/http/errors.js';
+import {verifyAccessToken} from '@/modules/auth/tokens.js';
+import {rbacService, type RbacAction} from '@/modules/rbac/rbac.service.js';
 import * as usersRepository from '@/modules/users/users.repository.js';
 
+/** Authorization header only - see extractBearerToken in authenticate.ts. */
 function extractToken(req: Request): string {
   const header = req.headers.authorization;
-  const queryToken = req.query['token'];
-
-  if (typeof queryToken === 'string' && queryToken.length > 0) {
-    return queryToken;
-  }
 
   if (typeof header !== 'string' || header.length === 0) {
     throw new UnauthorizedError('Authentication required.');
@@ -27,7 +29,17 @@ function extractToken(req: Request): string {
   return token;
 }
 
-async function resolveAuthenticatedUser(req: Request): Promise<NonNullable<Request['user']>> {
+/** The request's RLS scope: set by the auth middleware from the verified token. */
+function scopeOf(req: Request): TenantScope {
+  return (
+    req.tenantScope ??
+    getTenantScope() ?? {tenantId: null, isMasterAdmin: false}
+  );
+}
+
+async function resolveAuthenticatedUser(
+  req: Request,
+): Promise<NonNullable<Request['user']>> {
   if (req.user) {
     return req.user;
   }
@@ -36,20 +48,26 @@ async function resolveAuthenticatedUser(req: Request): Promise<NonNullable<Reque
 
   try {
     const payload = verifyAccessToken(token);
-    const current = await usersRepository.findAuthContextById(payload.sub);
+    const scope = tenantScopeFromToken(payload);
+    const current = await runWithTenantScope(scope, () =>
+      usersRepository.findAuthContextById(payload.sub),
+    );
     if (current === null) {
       throw new UnauthorizedError('Your session is no longer valid.');
     }
     if (current.tokenVersion !== payload.tokenVersion) {
-      throw new UnauthorizedError('Your session has been revoked. Please log in again.');
+      throw new UnauthorizedError(
+        'Your session has been revoked. Please log in again.',
+      );
     }
     const resolved: NonNullable<Request['user']> = {
       id: current.id,
       email: current.email,
       role: current.role,
-      ...(current.rbacRole ? { rbacRole: current.rbacRole } : {}),
+      ...(current.rbacRole ? {rbacRole: current.rbacRole} : {}),
     };
     req.user = resolved;
+    req.tenantScope = scope;
     return resolved;
   } catch (err) {
     // Support Client Portal JWT tokens issued by client_portals.service.ts
@@ -70,10 +88,19 @@ async function resolveAuthenticatedUser(req: Request): Promise<NonNullable<Reque
         typeof decoded.id === 'string' &&
         typeof decoded.role === 'string'
       ) {
-        const current = await usersRepository.findClientPortalAuthContextById(decoded.id);
+        // Client-portal tokens carry no tenant: confine them to the home tenant
+        // and resolve ONLY against client_portals (restricted identity, never admin).
+        const portalScope = tenantScopeFromToken({
+          tenantId: null,
+          role: 'client-portal',
+        });
+        const current = await runWithTenantScope(portalScope, () =>
+          usersRepository.findClientPortalAuthContextById(decoded.id as string),
+        );
         if (!current) {
           throw new UnauthorizedError('Your session is no longer valid.');
         }
+        req.tenantScope = portalScope;
         const resolved: NonNullable<Request['user']> = {
           id: current.id,
           email: current.email,
@@ -99,27 +126,29 @@ async function resolveAuthenticatedUser(req: Request): Promise<NonNullable<Reque
 export function requirePermission(
   moduleSlug: string,
   action: RbacAction,
-  alternateSlugs?: string[]
+  alternateSlugs?: string[],
 ): RequestHandler {
   return (req, _res, next) => {
     void (async () => {
       try {
         const user = await resolveAuthenticatedUser(req);
         const roleName = user.rbacRole || user.role;
-        const allowed = await rbacService.hasPermission(
-          roleName,
-          moduleSlug,
-          action,
-          alternateSlugs
+        const allowed = await runWithTenantScope(scopeOf(req), () =>
+          rbacService.hasPermission(
+            roleName,
+            moduleSlug,
+            action,
+            alternateSlugs,
+          ),
         );
 
         if (!allowed) {
           throw new ForbiddenError(
-            `You do not have ${action} permission for ${moduleSlug}.`
+            `You do not have ${action} permission for ${moduleSlug}.`,
           );
         }
 
-        next();
+        runWithTenantScope(scopeOf(req), () => next());
       } catch (error) {
         next(error);
       }
@@ -133,7 +162,7 @@ export function requirePermission(
 export function requirePermissionOrPatient(
   moduleSlug: string,
   action: RbacAction,
-  alternateSlugs?: string[]
+  alternateSlugs?: string[],
 ): RequestHandler {
   return requirePermission(moduleSlug, action, alternateSlugs);
 }
@@ -155,11 +184,17 @@ export function requireAnyPermission(
       try {
         const user = await resolveAuthenticatedUser(req);
         const roleName = user.rbacRole || user.role;
-        for (const [moduleSlug, action] of grants) {
-          if (await rbacService.hasPermission(roleName, moduleSlug, action)) {
-            next();
-            return;
+        const allowed = await runWithTenantScope(scopeOf(req), async () => {
+          for (const [moduleSlug, action] of grants) {
+            if (await rbacService.hasPermission(roleName, moduleSlug, action)) {
+              return true;
+            }
           }
+          return false;
+        });
+        if (allowed) {
+          runWithTenantScope(scopeOf(req), () => next());
+          return;
         }
         const wanted = grants.map(([m, a]) => `${a} on ${m}`).join(' or ');
         throw new ForbiddenError(`You need ${wanted} permission.`);

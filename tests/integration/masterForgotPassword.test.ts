@@ -2,7 +2,7 @@ import request from 'supertest';
 import {beforeEach, describe, expect, it, vi} from 'vitest';
 
 vi.mock('@/modules/master/master.service.js', () => ({
-  ensureMasterTables: vi.fn(),
+  seedDefaultMasterAdmins: vi.fn(),
   masterService: {generatePasswordResetToken: vi.fn()},
 }));
 

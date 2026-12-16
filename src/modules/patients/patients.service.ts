@@ -1,8 +1,10 @@
 import { pool } from '@/db/pool.js';
+import { normalizeContactPhones, toStoredPhone } from '@/lib/phone.js';
+import { BadRequestError, ConflictError, ValidationError } from '@/http/errors.js';
 import { isActiveDoctorStatus } from '@/modules/doctors/doctorStatus.js';
-import { s3Service } from '@/modules/s3/s3.service.js';
+import { signPhotoUrl } from '@/modules/s3/signStoredUrl.js';
+
 import { normalizeProfileImageReference } from './patientProfileImage.service.js';
-import { ConflictError, ValidationError } from '@/http/errors.js';
 import { validateEntityUserAccountLink } from '@/modules/user_accounts/userAccountLink.js';
 import {
   findPatientByPhoneNumber,
@@ -10,64 +12,17 @@ import {
   validatePatientAndEmergencyPhones,
 } from './phoneValidation.utils.js';
 
-async function signProfileUrl(url?: string | null): Promise<string | null> {
+export async function signProfileUrl(url?: string | null): Promise<string | null> {
   if (!url || typeof url !== 'string' || !url.trim()) return null;
   const trimmed = url.trim();
   if (trimmed === 'null' || trimmed === 'undefined') return null;
 
-  // 1. Unsigned or expired AWS S3 URLs
-  if (trimmed.includes('amazonaws.com') && !trimmed.includes('X-Amz-Signature')) {
-    try {
-      const parts = trimmed.split('.amazonaws.com/');
-      if (parts[1]) {
-        let key = parts[1].split('?')[0];
-        if (key) {
-          const bucket = s3Service.getBucketName();
-          if (bucket && key.startsWith(`${bucket}/`)) {
-            key = key.slice(bucket.length + 1);
-          }
-          return await s3Service.getReadUrl(decodeURIComponent(key), 86400);
-        }
-      }
-    } catch {
-      return trimmed;
-    }
-  }
-
-  // 2. Cloudflare R2 storage URLs
-  if (trimmed.includes('r2.cloudflarestorage.com') && !trimmed.includes('X-Amz-Signature')) {
-    try {
-      const parts = trimmed.split('.r2.cloudflarestorage.com/');
-      if (parts[1]) {
-        let key = parts[1].split('?')[0];
-        if (key) {
-          return await s3Service.getReadUrl(decodeURIComponent(key), 86400);
-        }
-      }
-    } catch {
-      return trimmed;
-    }
-  }
-
-  // 3. Stored as direct storage key (e.g. uploads/patient-profiles/... or avatars/...)
-  if (
-    trimmed.startsWith('uploads/') ||
-    trimmed.startsWith('patient-profiles/') ||
-    trimmed.startsWith('avatars/')
-  ) {
-    try {
-      return await s3Service.getReadUrl(trimmed, 86400);
-    } catch {
-      return `/api/proxy/image?key=${encodeURIComponent(trimmed)}`;
-    }
-  }
-
-  // 4. Google Drive / Google Share links
+  // Google Drive / Google Share links
   if (trimmed.includes('share.google') || trimmed.includes('drive.google.com')) {
     return `/api/patients/proxy-image?url=${encodeURIComponent(trimmed)}`;
   }
 
-  return trimmed;
+  return signPhotoUrl(trimmed);
 }
 
 export interface CreatePatientInput {
@@ -123,68 +78,10 @@ export interface HospitalPatientSettingsResponse {
   message: string | null;
 }
 
-let patientColumnsEnsured = false;
-async function ensurePatientColumns(client: any): Promise<void> {
-  if (patientColumnsEnsured) return;
-  try {
-    await client.query(`
-      CREATE SEQUENCE IF NOT EXISTS patient_id_seq START WITH 1;
-
-      CREATE TABLE IF NOT EXISTS hospital_patient_settings (
-        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-        hospital_id UUID NOT NULL REFERENCES hospitals(id) ON DELETE CASCADE,
-        prefix VARCHAR(3) NOT NULL DEFAULT 'PAT',
-        next_sequence INTEGER NOT NULL DEFAULT 1,
-        numeric_length INTEGER NOT NULL DEFAULT 6,
-        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-        CONSTRAINT uq_hospital_patient_settings_hospital UNIQUE (hospital_id)
-      );
-
-      ALTER TABLE patients 
-        ADD COLUMN IF NOT EXISTS patient_id VARCHAR(50),
-        ADD COLUMN IF NOT EXISTS patient_code VARCHAR(50),
-        ADD COLUMN IF NOT EXISTS legacy_patient_code VARCHAR(50),
-        ADD COLUMN IF NOT EXISTS occupation VARCHAR(150),
-        ADD COLUMN IF NOT EXISTS address_line_1 VARCHAR(255),
-        ADD COLUMN IF NOT EXISTS address_line_2 VARCHAR(255),
-        ADD COLUMN IF NOT EXISTS city VARCHAR(100),
-        ADD COLUMN IF NOT EXISTS state VARCHAR(100),
-        ADD COLUMN IF NOT EXISTS pincode VARCHAR(20),
-        ADD COLUMN IF NOT EXISTS blood_pressure VARCHAR(50),
-        ADD COLUMN IF NOT EXISTS blood_sugar VARCHAR(50),
-        ADD COLUMN IF NOT EXISTS body_temperature VARCHAR(50),
-        ADD COLUMN IF NOT EXISTS custom_vitals JSONB DEFAULT '[]'::jsonb;
-         ADD COLUMN IF NOT EXISTS referred_by VARCHAR(50),
-        ADD COLUMN IF NOT EXISTS referral_id VARCHAR(100),
-        ADD COLUMN IF NOT EXISTS referral_doctor_id VARCHAR(100),
-        ADD COLUMN IF NOT EXISTS alliance_doctor_id VARCHAR(100);
-
-      CREATE INDEX IF NOT EXISTS idx_patients_legacy_patient_code ON patients(legacy_patient_code);
-
-      UPDATE patients
-        SET patient_code = patient_id
-        WHERE patient_code IS NULL AND patient_id IS NOT NULL;
-
-      CREATE UNIQUE INDEX IF NOT EXISTS idx_patients_patient_id ON patients(patient_id);
-      CREATE UNIQUE INDEX IF NOT EXISTS idx_patients_patient_code ON patients(patient_code);
-
-      INSERT INTO hospital_patient_settings (hospital_id, prefix, next_sequence, numeric_length)
-      SELECT h.id, 'PAT', 19, 6
-      FROM hospitals h
-      ON CONFLICT (hospital_id) DO NOTHING;
-    `);
-    patientColumnsEnsured = true;
-  } catch (err) {
-    console.error('Failed to ensure patient address, vitals, patient_id, and patient_code settings:', err);
-  }
-}
-
 export class PatientsService {
   async getAllPatients(search?: string) {
     const client = await pool.connect();
     try {
-      await ensurePatientColumns(client);
       let query = `
         SELECT p.*, 
                COALESCE(p.patient_code, p.patient_id) as patient_code,
@@ -217,7 +114,6 @@ export class PatientsService {
   async getPatientById(id: string) {
     const client = await pool.connect();
     try {
-      await ensurePatientColumns(client);
       const { rows } = await client.query(
         `SELECT p.*, 
                 COALESCE(p.patient_code, p.patient_id) as patient_code,
@@ -228,7 +124,9 @@ export class PatientsService {
          FROM patients p
          LEFT JOIN hospitals h ON p.hospital_id = h.id
          LEFT JOIN hospital_branches b ON p.branch_id = b.id
-         WHERE p.id = $1`,
+         WHERE (p.id::text = $1 OR p.user_account_id::text = $1 OR p.user_id::text = $1)
+         ORDER BY (p.id::text = $1) DESC
+         LIMIT 1`,
         [id],
       );
       if (rows[0]?.profile_image_url) {
@@ -243,7 +141,6 @@ export class PatientsService {
   async getPatientSettings(requestedHospitalId?: string): Promise<HospitalPatientSettingsResponse> {
     const client = await pool.connect();
     try {
-      await ensurePatientColumns(client);
 
       const hospitalsRes = await client.query(`
         SELECT id, name FROM hospitals ORDER BY created_at ASC
@@ -324,12 +221,11 @@ export class PatientsService {
   async updatePatientSettings(hospitalId: string, prefix: string): Promise<HospitalPatientSettingsResponse> {
     const cleanPrefix = (prefix || '').trim().toUpperCase();
     if (!/^[A-Z]{3}$/.test(cleanPrefix)) {
-      throw new Error('Patient Code prefix must contain exactly three alphabetic characters');
+      throw new BadRequestError('Patient Code prefix must contain exactly three alphabetic characters');
     }
 
     const client = await pool.connect();
     try {
-      await ensurePatientColumns(client);
 
       const countRes = await client.query(`
         SELECT COUNT(*)::int AS count
@@ -339,7 +235,7 @@ export class PatientsService {
 
       const patientCount = Number(countRes.rows[0]?.count || 0);
       if (patientCount > 0) {
-        throw new Error(
+        throw new BadRequestError(
           'Patient Code configuration cannot be changed because patient records have already been created. This restriction helps maintain patient identification consistency and prevents data loss.',
         );
       }
@@ -383,7 +279,6 @@ export class PatientsService {
 
     const client = await pool.connect();
     try {
-      await ensurePatientColumns(client);
       await client.query('BEGIN');
 
       await validateEntityUserAccountLink(client, {
@@ -416,7 +311,7 @@ export class PatientsService {
       }
 
       if (!targetHospitalId) {
-        throw new Error('A valid hospital assignment is required to generate a patient code.');
+        throw new BadRequestError('A valid hospital assignment is required to generate a patient code.');
       }
 
       await client.query(`
@@ -438,7 +333,7 @@ export class PatientsService {
       let seq = Number(setting.next_sequence) || 1;
 
       if (seq > 999999) {
-        throw new Error('Patient code sequence exhausted: maximum 999999 reached for this hospital.');
+        throw new BadRequestError('Patient code sequence exhausted: maximum 999999 reached for this hospital.');
       }
 
       let generatedCode = `${prefix}${String(seq).padStart(numLength, '0')}`;
@@ -456,7 +351,7 @@ export class PatientsService {
 
         seq++;
         if (seq > 999999) {
-          throw new Error('Patient code sequence exhausted: maximum 999999 reached for this hospital.');
+          throw new BadRequestError('Patient code sequence exhausted: maximum 999999 reached for this hospital.');
         }
         generatedCode = `${prefix}${String(seq).padStart(numLength, '0')}`;
       }
@@ -477,7 +372,7 @@ export class PatientsService {
           const doc = docCheck.rows[0]!;
           const isDocActive = isActiveDoctorStatus(doc.status);
           if (!isDocActive) {
-            throw new Error('Selected referring doctor is inactive and cannot be assigned.');
+            throw new BadRequestError('Selected referring doctor is inactive and cannot be assigned.');
           }
         }
       }
@@ -502,7 +397,7 @@ export class PatientsService {
           targetHospitalId,
           data.branch_id || null,
           data.name,
-          data.phone || null,
+          toStoredPhone(data.phone),
           data.email || null,
           data.date_of_birth || null,
           data.gender || null,
@@ -518,7 +413,7 @@ export class PatientsService {
           data.weight_kg || null,
           data.blood_group || null,
           data.marital_status || null,
-          data.emergency_contacts ? JSON.stringify(data.emergency_contacts) : null,
+          data.emergency_contacts ? JSON.stringify(normalizeContactPhones(data.emergency_contacts)) : null,
           normalizeProfileImageReference(data.profile_image_url),
           data.is_active !== undefined ? data.is_active : true,
           data.blood_pressure || null,
@@ -564,7 +459,6 @@ export class PatientsService {
 
     const client = await pool.connect();
     try {
-      await ensurePatientColumns(client);
       await validateEntityUserAccountLink(client, {
         userAccountId: data.user_account_id,
         required: false,
@@ -619,7 +513,7 @@ export class PatientsService {
               String(prev?.referred_by ?? '').toUpperCase() !== 'ALLIANCE' &&
               [String(doc.id), String(doc.user_account_id ?? ''), data.referral_doctor_id].includes(prevDoctorId);
             if (!unchangedReferrer) {
-              throw new Error('Selected referring doctor is inactive and cannot be assigned.');
+              throw new BadRequestError('Selected referring doctor is inactive and cannot be assigned.');
             }
           }
         }
@@ -640,7 +534,7 @@ export class PatientsService {
           data.hospital_id,
           data.branch_id || null,
           data.name,
-          data.phone || null,
+          toStoredPhone(data.phone),
           data.email || null,
           data.date_of_birth || null,
           data.gender || null,
@@ -656,7 +550,7 @@ export class PatientsService {
           data.weight_kg || null,
           data.blood_group || null,
           data.marital_status || null,
-          data.emergency_contacts ? JSON.stringify(data.emergency_contacts) : null,
+          data.emergency_contacts ? JSON.stringify(normalizeContactPhones(data.emergency_contacts)) : null,
           normalizeProfileImageReference(data.profile_image_url),
           data.is_active !== undefined ? data.is_active : true,
           data.blood_pressure || null,

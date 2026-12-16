@@ -245,7 +245,8 @@ export async function findConversationByPatientDoctor(
     const { rows: countRows } = await client.query(
       `SELECT COUNT(*)::int as unread_count
        FROM chat_messages
-       WHERE conversation_id = $1 AND sender_type = 'DOCTOR' AND status != 'READ'`,
+       WHERE conversation_id = $1 AND sender_type = 'DOCTOR' AND status != 'READ'
+         AND is_deleted IS NOT TRUE`,
       [conv.id],
     );
     return {
@@ -309,6 +310,7 @@ export async function getConversationsForPatient(
                   WHERE unread_m.conversation_id = c.id
                     AND unread_m.sender_type = 'DOCTOR'
                     AND unread_m.status != 'READ'
+                    AND unread_m.is_deleted IS NOT TRUE
                 ),
                 0
               ) as unread_count
@@ -364,6 +366,7 @@ export async function getConversationsForDoctor(
                   WHERE unread_m.conversation_id = c.id
                     AND unread_m.sender_type = 'PATIENT'
                     AND unread_m.status != 'READ'
+                    AND unread_m.is_deleted IS NOT TRUE
                 ),
                 0
               ) as unread_count
@@ -1129,6 +1132,8 @@ export async function getAllConversationsForUser(
                   WHERE unread_m.conversation_id = c.id
                     AND unread_m.sender_id != ALL($1::uuid[])
                     AND unread_m.status != 'READ'
+                    AND unread_m.is_deleted IS NOT TRUE
+                    AND ${notDeletedFor('unread_m', 2)}
                 ),
                 0
               ) as unread_count
@@ -1405,6 +1410,8 @@ export async function getLastMessageAndUnread(
                   WHERE unread_m.conversation_id = c.id
                     AND unread_m.sender_id != ALL($1::uuid[])
                     AND unread_m.status != 'READ'
+                    AND unread_m.is_deleted IS NOT TRUE
+                    AND ${notDeletedFor('unread_m', 3)}
                 ),
                 0
               ) as unread_count

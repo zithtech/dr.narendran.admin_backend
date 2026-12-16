@@ -1,11 +1,12 @@
 import type { Request, Response } from 'express';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
-const { query, connect, uploadImage, deleteImage } = vi.hoisted(() => ({
+const { query, connect, uploadImage, deleteImage, resolveIds } = vi.hoisted(() => ({
   query: vi.fn(),
   connect: vi.fn(),
   uploadImage: vi.fn(),
   deleteImage: vi.fn(),
+  resolveIds: vi.fn((id: string) => Promise.resolve([id, 'p1'])),
 }));
 
 vi.mock('@/db/pool.js', () => ({ pool: { query, connect } }));
@@ -18,7 +19,7 @@ vi.mock('@/modules/patients/patientProfileImage.service.js', () => ({
 }));
 vi.mock('@/modules/patient_portal/patient_portal.service.js', () => ({
   patientPortalService: {
-    resolveAllPatientIdentityIds: (id: string) => Promise.resolve([id, 'p1']),
+    resolveAllPatientIdentityIds: resolveIds,
   },
 }));
 
@@ -69,6 +70,7 @@ const updateParams = () => updateCall()?.[1];
 describe('patient own profile', () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    resolveIds.mockImplementation((id: string) => Promise.resolve([id, 'p1']));
     serve([record]);
   });
 
@@ -211,6 +213,84 @@ describe('patient own profile', () => {
     expect(final?.address_line_1).toBe('9 New St');
     expect(final?.pincode).toBe('625001');
     expect(final?.address).toBe('9 New St, Madurai, 625001');
+  });
+
+  it('resolves identity before checking out a pool client so concurrent saves do not stall on a full 1-connection pool', async () => {
+    const trace: string[] = [];
+    let poolInUse = false;
+    const waiters: Array<() => void> = [];
+    const acquireSlot = async () => {
+      while (poolInUse) {
+        await new Promise<void>((resolve) => waiters.push(resolve));
+      }
+      poolInUse = true;
+    };
+    const releaseSlot = () => {
+      poolInUse = false;
+      waiters.shift()?.();
+    };
+
+    resolveIds.mockImplementation(async (id: string) => {
+      trace.push('resolveIds:start');
+      await query('SELECT id FROM patients WHERE user_account_id = $1', [id]);
+      trace.push('resolveIds:end');
+      return [id, 'p1'];
+    });
+
+    query.mockImplementation(async (sql: string) => {
+      await acquireSlot();
+      try {
+        return { rows: sql.trimStart().startsWith('SELECT') ? [record] : [] };
+      } finally {
+        releaseSlot();
+      }
+    });
+
+    connect.mockImplementation(async () => {
+      await acquireSlot();
+      trace.push('connect');
+      let released = false;
+      return {
+        query: async (sql: string) => ({
+          rows: sql.trimStart().startsWith('SELECT') ? [record] : [],
+        }),
+        release: () => {
+          if (!released) {
+            released = true;
+            trace.push('release');
+            releaseSlot();
+          }
+        },
+      };
+    });
+
+    // Single save proves identity resolution finishes before pool checkout.
+    await patientOwnProfileService.updateOwnProfile(USER, { occupation: 'Nurse' });
+    expect(trace).toEqual([
+      'resolveIds:start',
+      'resolveIds:end',
+      'connect',
+      'release',
+      'resolveIds:start',
+      'resolveIds:end',
+    ]);
+
+    // Concurrent saves under a 1-slot pool must both settle without deadlocking.
+    await Promise.all([
+      patientOwnProfileService.updateOwnProfile(USER, { occupation: 'Surgeon' }),
+      patientOwnProfileService.updateOwnProfile(USER, { city: 'Coimbatore' }),
+    ]);
+    expect(poolInUse).toBe(false);
+
+    // Ownership is still revalidated under lock if it changes between pre-resolution and lock.
+    resolveIds.mockResolvedValueOnce([USER, 'p1']);
+    connect.mockResolvedValueOnce({
+      query: async () => ({ rows: [] }),
+      release: vi.fn(),
+    });
+    await expect(
+      patientOwnProfileService.updateOwnProfile(USER, { occupation: 'Physician' }),
+    ).rejects.toBeInstanceOf(NotFoundError);
   });
 
   it('refuses the patient’s own number as the emergency contact', async () => {

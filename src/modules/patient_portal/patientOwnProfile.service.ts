@@ -100,8 +100,9 @@ async function findOwnRecord(
   userId: string,
   db: QueryExecutor = pool,
   lock = false,
+  preResolvedIds?: string[],
 ): Promise<PatientRow | null> {
-  const ids = await patientPortalService.resolveAllPatientIdentityIds(userId);
+  const ids = preResolvedIds ?? (await patientPortalService.resolveAllPatientIdentityIds(userId));
   const { rows } = await db.query<PatientRow>(
     `SELECT p.id, p.user_account_id, COALESCE(p.patient_code, p.patient_id) AS patient_code,
             p.name, p.phone, p.email, p.date_of_birth::text AS date_of_birth, p.gender,
@@ -127,8 +128,9 @@ async function requireOwnRecord(
   userId: string,
   db: QueryExecutor = pool,
   lock = false,
+  preResolvedIds?: string[],
 ): Promise<PatientRow> {
-  const record = await findOwnRecord(userId, db, lock);
+  const record = await findOwnRecord(userId, db, lock, preResolvedIds);
   if (!record) {
     throw new NotFoundError('Your login is not linked to a patient record yet.');
   }
@@ -138,16 +140,18 @@ async function requireOwnRecord(
 /**
  * Serializes concurrent own-profile mutations against the patient row with FOR UPDATE
  * so partial updates and composite merges (address, emergency_contacts, photo) cannot
- * overwrite each other.
+ * overwrite each other. Identity IDs are resolved before checkout so nested reads
+ * cannot request another pool connection while holding the transaction client.
  */
 async function withOwnRecordLock<T>(
   userId: string,
   work: (client: QueryExecutor, record: PatientRow) => Promise<T>,
 ): Promise<T> {
+  const ids = await patientPortalService.resolveAllPatientIdentityIds(userId);
   const client = await pool.connect();
   try {
     await client.query('BEGIN');
-    const record = await requireOwnRecord(userId, client, true);
+    const record = await requireOwnRecord(userId, client, true, ids);
     const result = await work(client, record);
     await client.query('COMMIT');
     return result;

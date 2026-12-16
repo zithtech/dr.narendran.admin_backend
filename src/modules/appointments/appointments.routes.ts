@@ -27,6 +27,12 @@ import {
   UpdateCustomAvailabilitySchema,
   withdrawRescheduleRequestSchema,
 } from './appointments.schema.js';
+import {
+  recordVisitStep,
+  saveStaffNote,
+  staffNoteSchema,
+  visitStepSchema,
+} from './visitProgress.js';
 
 export const appointmentsRouter: Router = Router();
 
@@ -151,6 +157,16 @@ appointmentsRouter.patch(
   '/:id/complete',
   requirePermission('APPOINTMENTS', 'update', ['TODAYS_SCHEDULE']),
   controller.markComplete,
+);
+appointmentsRouter.post(
+  '/:id/visit-step',
+  requirePermission('APPOINTMENTS', 'update', ['TODAYS_SCHEDULE']),
+  ...handler({ body: visitStepSchema }, recordVisitStep),
+);
+appointmentsRouter.put(
+  '/:id/staff-note',
+  requirePermission('APPOINTMENTS', 'update', ['TODAYS_SCHEDULE']),
+  ...handler({ body: staffNoteSchema }, saveStaffNote),
 );
 appointmentsRouter.post(
   '/:id/prescription',

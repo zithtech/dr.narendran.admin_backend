@@ -7,6 +7,30 @@ import type {
   SenderType,
 } from './chat.types.js';
 
+/**
+ * SQL condition: message `alias` was not deleted "for me" by the user in
+ * parameter `param`. Same table as dr.narendran.backend, so a message hidden
+ * in the mobile app is hidden here too, and the other way round.
+ */
+export function notDeletedFor(alias: string, param: number): string {
+  return `NOT EXISTS (
+    SELECT 1 FROM chat_message_user_deletions del
+    WHERE del.message_id = ${alias}.id AND del.user_id = $${param}::uuid
+  )`;
+}
+
+/** Joins as `m` the latest message of conversation `c` that the user can still see. */
+export function lastVisibleMessageJoin(param: number): string {
+  return `LEFT JOIN LATERAL (
+    SELECT lm.message, lm.sent_at,
+           CASE WHEN lm.is_deleted THEN 'TEXT' ELSE lm.message_type END AS message_type
+    FROM chat_messages lm
+    WHERE lm.conversation_id = c.id AND ${notDeletedFor('lm', param)}
+    ORDER BY lm.created_at DESC, lm.id DESC
+    LIMIT 1
+  ) m ON TRUE`;
+}
+
 export async function findConversationById(
   id: string,
 ): Promise<ChatConversation | null> {
@@ -120,7 +144,8 @@ export async function findConversationByPatientDoctor(
     const { rows: countRows } = await client.query(
       `SELECT COUNT(*)::int as unread_count
        FROM chat_messages
-       WHERE conversation_id = $1 AND sender_type = 'DOCTOR' AND status != 'READ'`,
+       WHERE conversation_id = $1 AND sender_type = 'DOCTOR' AND status != 'READ'
+         AND is_deleted IS NOT TRUE`,
       [conv.id],
     );
     return {
@@ -182,6 +207,7 @@ export async function getConversationsForPatient(
                   WHERE unread_m.conversation_id = c.id
                     AND unread_m.sender_type = 'DOCTOR'
                     AND unread_m.status != 'READ'
+                    AND unread_m.is_deleted IS NOT TRUE
                 ),
                 0
               ) as unread_count
@@ -236,6 +262,7 @@ export async function getConversationsForDoctor(
                   WHERE unread_m.conversation_id = c.id
                     AND unread_m.sender_type = 'PATIENT'
                     AND unread_m.status != 'READ'
+                    AND unread_m.is_deleted IS NOT TRUE
                 ),
                 0
               ) as unread_count
@@ -454,15 +481,46 @@ export async function findMessageById(
   }
 }
 
+/**
+ * The newest `limit` messages, or the newest `limit` older than message
+ * `beforeId`, oldest first. The id breaks ties between messages saved in the
+ * same instant, so paging never skips or repeats one. Messages that `viewerId`
+ * deleted for themselves are left out.
+ */
 export async function getMessagesByConversation(
   conversationId: string,
   limit = 30,
   beforeId?: string,
+  viewerId?: string,
 ): Promise<ChatMessage[]> {
   const client = await pool.connect();
   try {
-    let query = `
-      SELECT 
+    const params: any[] = [conversationId];
+    let olderThan = '';
+    if (beforeId) {
+      params.push(beforeId);
+      olderThan = `
+          AND (created_at, id) < (
+            SELECT created_at, id FROM chat_messages WHERE id = $2 AND conversation_id = $1
+          )`;
+    }
+    let visible = '';
+    if (viewerId) {
+      params.push(viewerId);
+      visible = ` AND ${notDeletedFor('chat_messages', params.length)}`;
+    }
+    params.push(limit);
+
+    // The page is picked before the name joins: they can match one message to
+    // several rows, and only this page's messages need them.
+    const query = `
+      WITH page AS (
+        SELECT * FROM chat_messages
+        WHERE conversation_id = $1${olderThan}${visible}
+        ORDER BY created_at DESC, id DESC
+        LIMIT $${params.length}
+      )
+      SELECT
         m.*,
         COALESCE(sm_p.name, sm_pp.full_name, sm_d.name, sm_dp.full_name, sm_au.name, sm_au.username, sm_ua.username, m.sender_type) as sender_name,
         COALESCE(sm_au.role, sm_ua.role, CASE WHEN sm_d.id IS NOT NULL THEN 'DOCTOR' WHEN sm_p.id IS NOT NULL THEN 'PATIENT' ELSE m.sender_type END) as sender_role,
@@ -485,7 +543,7 @@ export async function getMessagesByConversation(
         parent_m.attachment_name as parent_attachment_name,
         parent_m.attachment_type as parent_attachment_type,
         COALESCE(p.name, pp.full_name, d.name, dp.full_name, parent_au.name, parent_au.username, parent_ua.username) as parent_sender_name
-      FROM chat_messages m
+      FROM page m
       LEFT JOIN chat_conversations c ON m.conversation_id = c.id
       LEFT JOIN chat_messages parent_m ON m.reply_to_message_id = parent_m.id
       LEFT JOIN patients p ON (parent_m.sender_id = p.id OR parent_m.sender_id = p.user_account_id)
@@ -500,19 +558,11 @@ export async function getMessagesByConversation(
       LEFT JOIN doctor_profiles sm_dp ON (sm_d.user_account_id IS NOT NULL AND sm_dp.user_id = sm_d.user_account_id) OR (m.sender_id = sm_dp.user_id)
       LEFT JOIN admin_users sm_au ON (m.sender_id = sm_au.id)
       LEFT JOIN user_accounts sm_ua ON (m.sender_id = sm_ua.id)
-      WHERE m.conversation_id = $1
+      ORDER BY m.created_at DESC, m.id DESC
     `;
-    const params: any[] = [conversationId];
 
-    if (beforeId) {
-      params.push(beforeId);
-      query += ` AND m.created_at < (SELECT created_at FROM chat_messages WHERE id = $${params.length})`;
-    }
-
-    params.push(limit);
-    query += ` ORDER BY m.created_at DESC LIMIT $${params.length}`;
-
-    const { rows } = await client.query(query, params);
+    const { rows: joined } = await client.query(query, params);
+    const rows = [...new Map(joined.map((r: any) => [r.id, r])).values()];
     const mapped: ChatMessage[] = rows.map((r: any) => {
       let replyToPreview: QuotedMessagePreview | null = null;
       if (r.reply_to_message_id) {
@@ -584,6 +634,7 @@ export async function searchMessagesInConversation(
   query: string,
   limit = 30,
   offset = 0,
+  viewerId?: string,
 ): Promise<ChatMessage[]> {
   const client = await pool.connect();
   try {
@@ -635,6 +686,7 @@ export async function searchMessagesInConversation(
       LEFT JOIN user_accounts sm_ua ON (m.sender_id = sm_ua.id)
       WHERE m.conversation_id = $1
         AND (m.is_deleted IS NOT TRUE)
+        ${viewerId ? `AND ${notDeletedFor('m', 5)}` : ''}
         AND (
           m.message ILIKE $2
           OR (m.attachment_name IS NOT NULL AND m.attachment_name ILIKE $2)
@@ -648,6 +700,7 @@ export async function searchMessagesInConversation(
       searchPattern,
       limit,
       offset,
+      ...(viewerId ? [viewerId] : []),
     ]);
 
     return rows.map((r: any) => {
@@ -855,6 +908,16 @@ export async function markPendingMessagesDeliveredForRecipient(
   }
 }
 
+/** Hides a message from one user only; everyone else still sees it. */
+export async function deleteMessageForUser(messageId: string, userId: string): Promise<void> {
+  await pool.query(
+    `INSERT INTO chat_message_user_deletions (message_id, user_id)
+     VALUES ($1, $2)
+     ON CONFLICT (message_id, user_id) DO NOTHING`,
+    [messageId, userId],
+  );
+}
+
 export async function deleteMessage(
   messageId: string,
   conversationId: string,
@@ -918,6 +981,7 @@ export async function deleteMessage(
 
 export async function getAllConversationsForUser(
   userIds: string[],
+  viewerId: string,
 ): Promise<ChatConversation[]> {
   const client = await pool.connect();
 
@@ -954,11 +1018,13 @@ export async function getAllConversationsForUser(
                   WHERE unread_m.conversation_id = c.id
                     AND unread_m.sender_id != ALL($1::uuid[])
                     AND unread_m.status != 'READ'
+                    AND unread_m.is_deleted IS NOT TRUE
+                    AND ${notDeletedFor('unread_m', 2)}
                 ),
                 0
               ) as unread_count
        FROM chat_conversations c
-       LEFT JOIN chat_messages m ON c.last_message_id = m.id
+       ${lastVisibleMessageJoin(2)}
        LEFT JOIN patients p ON (c.patient_id = p.id OR c.patient_id = p.user_account_id OR (p.user_id IS NOT NULL AND c.patient_id = p.user_id))
        LEFT JOIN patient_profiles pp ON (p.user_account_id IS NOT NULL AND pp.user_id = p.user_account_id) OR (c.patient_id = pp.user_id)
        LEFT JOIN user_accounts u_p ON (p.user_account_id = u_p.id OR c.patient_id = u_p.id)
@@ -989,7 +1055,7 @@ export async function getAllConversationsForUser(
             SELECT dp.user_id FROM doctor_profiles dp WHERE dp.user_id = ANY($1::uuid[])
           )
        ORDER BY COALESCE(c.last_message_at, c.created_at) DESC`,
-      [userIds],
+      [userIds, viewerId],
     );
     return rows;
   } finally {
@@ -1192,9 +1258,30 @@ export async function getChatOtherUsers(
   }
 }
 
+/** The latest message of each conversation that the user can still see. */
+export async function getLastVisibleMessages(
+  conversationIds: string[],
+  viewerId: string,
+): Promise<Map<string, { message: string | null; message_type: string | null }>> {
+  if (conversationIds.length === 0) return new Map();
+  const { rows } = await pool.query<{
+    id: string;
+    message: string | null;
+    message_type: string | null;
+  }>(
+    `SELECT c.id, m.message, m.message_type
+     FROM chat_conversations c
+     ${lastVisibleMessageJoin(2)}
+     WHERE c.id = ANY($1::uuid[])`,
+    [conversationIds, viewerId],
+  );
+  return new Map(rows.map((r) => [r.id, r]));
+}
+
 export async function getLastMessageAndUnread(
   callerIds: string[],
   peerId: string,
+  viewerId: string,
 ): Promise<{ lastMessage?: string; lastMessageAt?: string; unreadCount: number }> {
   const client = await pool.connect();
   try {
@@ -1207,11 +1294,13 @@ export async function getLastMessageAndUnread(
                   WHERE unread_m.conversation_id = c.id
                     AND unread_m.sender_id != ALL($1::uuid[])
                     AND unread_m.status != 'READ'
+                    AND unread_m.is_deleted IS NOT TRUE
+                    AND ${notDeletedFor('unread_m', 3)}
                 ),
                 0
               ) as unread_count
        FROM chat_conversations c
-       LEFT JOIN chat_messages m ON c.last_message_id = m.id
+       ${lastVisibleMessageJoin(3)}
        WHERE (
          (
            c.patient_id = ANY($1::uuid[])
@@ -1226,7 +1315,7 @@ export async function getLastMessageAndUnread(
          )
        )
        LIMIT 1`,
-      [callerIds, peerId],
+      [callerIds, peerId, viewerId],
     );
     if (rows.length === 0) {
       return { unreadCount: 0 };

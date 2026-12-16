@@ -3,6 +3,7 @@ import type { Request, Response } from "express";
 import { pool } from "@/db/pool.js";
 import { ForbiddenError, UnauthorizedError, ValidationError } from "@/http/errors.js";
 import { toAppError } from "@/http/toAppError.js";
+import { scopedDoctorId } from "@/modules/appointments/appointmentAccess.js";
 import { patientTimelinesService } from "@/modules/patient_timelines/patientTimelines.service.js";
 
 import { prescriptionsService } from "./prescriptions.service.js";
@@ -22,7 +23,9 @@ export const PrescriptionsController = {
       const user = (req as any).user;
       const patient_id = typeof req.query["patient_id"] === "string" ? req.query["patient_id"] : undefined;
       const appointment_id = typeof req.query["appointment_id"] === "string" ? req.query["appointment_id"] : undefined;
-      const doctor_id = typeof req.query["doctor_id"] === "string" ? req.query["doctor_id"] : undefined;
+      const requestedDoctorId = typeof req.query["doctor_id"] === "string" ? req.query["doctor_id"] : undefined;
+      // A doctor only ever gets their own prescriptions, whatever doctor_id was sent.
+      const doctor_id = user ? await scopedDoctorId(user, requestedDoctorId) : requestedDoctorId;
       const status = req.query["status"] as string;
       const tab = req.query["tab"] as string;
       const search = req.query["search"] as string;
@@ -61,7 +64,8 @@ export const PrescriptionsController = {
       const userRole = (user?.role || '').toLowerCase();
       const user_id = userRole === 'patient' && user?.id ? String(user.id) : (typeof req.query["user_id"] === "string" ? req.query["user_id"] : undefined);
       const patient_id = typeof req.query["patient_id"] === "string" ? req.query["patient_id"] : undefined;
-      const prescriptions = await prescriptionsService.getPrescriptions({ user_id, patient_id, tab: "history" });
+      const doctor_id = user ? await scopedDoctorId(user, undefined) : undefined;
+      const prescriptions = await prescriptionsService.getPrescriptions({ user_id, patient_id, doctor_id, tab: "history" });
       res.json({ status: "success", data: prescriptions });
     } catch (err) {
       throw toAppError(err, "Failed to fetch prescription history");

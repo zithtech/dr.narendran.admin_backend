@@ -46,6 +46,7 @@ import { settingsRouter } from '@/modules/settings/settings.routes.js';
 import { shiftsRouter } from '@/modules/shifts/shifts.routes.js';
 import { staffRouter } from '@/modules/staff/staff.routes.js';
 import supportRouter, { adminSupportRouter } from '@/modules/support/support.routes.js';
+import { tablePreferencesRouter } from '@/modules/table_preferences/table_preferences.routes.js';
 import { tenantRouter } from '@/modules/tenant/tenant.routes.js';
 import { uploadRouter } from '@/modules/upload/upload.routes.js';
 import { userAccountsRouter } from '@/modules/user_accounts/user_accounts.routes.js';
@@ -103,6 +104,7 @@ apiRouter.use('/admin/orders', ordersRouter);
 apiRouter.use('/patient/feedback', feedbackRouter);
 
 apiRouter.use('/settings', settingsRouter);
+apiRouter.use('/table-preferences', tablePreferencesRouter);
 apiRouter.use('/rbac', rbacRouter);
 apiRouter.use('/roles', rbacRouter);
 apiRouter.use('/client-portals', clientPortalsRouter);

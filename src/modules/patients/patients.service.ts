@@ -11,7 +11,7 @@ import {
   validatePatientAndEmergencyPhones,
 } from './phoneValidation.utils.js';
 
-async function signProfileUrl(url?: string | null): Promise<string | null> {
+export async function signProfileUrl(url?: string | null): Promise<string | null> {
   if (!url || typeof url !== 'string' || !url.trim()) return null;
   const trimmed = url.trim();
   if (trimmed === 'null' || trimmed === 'undefined') return null;

@@ -1,6 +1,7 @@
 import type { NextFunction, Request, Response } from 'express';
+import { z } from 'zod';
 
-import { UnauthorizedError, ValidationError } from '@/http/errors.js';
+import { BadRequestError, UnauthorizedError, ValidationError } from '@/http/errors.js';
 
 import { chatService } from './chat.service.js';
 
@@ -8,6 +9,44 @@ import { chatService } from './chat.service.js';
 function searchParam(req: Request): string | undefined {
   const value = req.query['search'] ?? req.query['q'];
   return typeof value === 'string' ? value : undefined;
+}
+
+const MAX_MESSAGES_PER_PAGE = 100;
+
+const messagesQuerySchema = z.object({
+  limit: z.coerce
+    .number()
+    .int()
+    .min(1)
+    .default(30)
+    .transform((n) => Math.min(n, MAX_MESSAGES_PER_PAGE)),
+  before: z.uuid().optional(),
+});
+
+/** Paging of the message history; a blank value counts as not sent. */
+export function parseMessagesQuery(query: Request['query']) {
+  const parsed = messagesQuerySchema.safeParse({
+    limit: query['limit'] || undefined,
+    before: query['before'] || undefined,
+  });
+  if (!parsed.success) {
+    throw new BadRequestError('limit must be a whole number of 1 or more, and before a message id');
+  }
+  return parsed.data;
+}
+
+/**
+ * Whether to delete for this user only. Reads the mobile backend's
+ * `deleteType=FOR_ME` and the patient app's `deleteForEveryone=false`.
+ */
+export function parseDeleteType(
+  input: Record<string, unknown> | undefined,
+): 'FOR_ME' | 'FOR_EVERYONE' {
+  const type = input?.['deleteType'] ?? input?.['delete_type'];
+  const forMe =
+    (typeof type === 'string' && type.toUpperCase() === 'FOR_ME') ||
+    String(input?.['deleteForEveryone']) === 'false';
+  return forMe ? 'FOR_ME' : 'FOR_EVERYONE';
 }
 
 export class ChatController {
@@ -180,19 +219,20 @@ export class ChatController {
     }
   }
 
+  /**
+   * GET /conversations/:conversationId/messages?limit=30&before=<message id>
+   * The newest page without `before`. `pagination.next_cursor` is the `before`
+   * of the next older page, or null when there is none.
+   */
   async getMessages(req: Request, res: Response, next: NextFunction) {
     try {
-      const userId = req.user!.id;
-      const role = req.user!.role;
       const conversationId = req.params['conversationId'] as string;
-      const limitQuery = req.query['limit'];
-      const limit = limitQuery ? parseInt(limitQuery as string, 10) : 30;
-      const before = req.query['before'] as string | undefined;
+      const { limit, before } = parseMessagesQuery(req.query);
 
-      const messages = await chatService.getMessages(
+      const { messages, hasMore } = await chatService.getMessagesPage(
         conversationId,
-        userId,
-        role,
+        req.user!.id,
+        req.user!.role,
         limit,
         before,
       );
@@ -200,6 +240,11 @@ export class ChatController {
       res.status(200).json({
         success: true,
         data: messages,
+        pagination: {
+          limit,
+          has_more: hasMore,
+          next_cursor: hasMore ? (messages[0]?.id ?? null) : null,
+        },
       });
     } catch (error) {
       next(error);
@@ -380,6 +425,7 @@ export class ChatController {
         messageId,
         userId,
         role,
+        parseDeleteType({ ...(req.body as Record<string, unknown> | undefined), ...req.query }),
       );
 
       res.status(200).json({

@@ -46,7 +46,8 @@ export function searchPattern(search?: string): string | null {
 /**
  * The pair's conversation for one list row: the one with the latest message,
  * so both apps open the same one. The unread count is of messages the viewer
- * received ($3 is the sender type of the other side).
+ * received ($3 is the sender type of the other side) and has not deleted
+ * ($1 holds the viewer's ids).
  */
 const CONVERSATION_FOR_ROW = `
   SELECT c.id,
@@ -60,6 +61,11 @@ const CONVERSATION_FOR_ROW = `
            WHERE um.conversation_id = c.id
              AND um.sender_type = $3
              AND um.status <> 'READ'
+             AND um.is_deleted IS NOT TRUE
+             AND NOT EXISTS (
+               SELECT 1 FROM chat_message_user_deletions del
+               WHERE del.message_id = um.id AND del.user_id = ANY($1::uuid[])
+             )
          ) AS unread_count
   FROM chat_conversations c
   LEFT JOIN chat_messages m ON m.id = c.last_message_id`;

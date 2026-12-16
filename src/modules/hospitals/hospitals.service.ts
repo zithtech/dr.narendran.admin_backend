@@ -12,6 +12,8 @@ export interface CreateHospitalInput {
   pincode?: string | null;
   phone?: string | null;
   email?: string | null;
+  /** Undefined on an update keeps the stored link. */
+  map_link?: string | null | undefined;
   status: 'ACTIVE' | 'INACTIVE';
 }
 
@@ -191,9 +193,9 @@ export class HospitalsService {
       const { rows } = await client.query(
         `INSERT INTO hospitals (
           name, hospital_code, address, address_line_1, address_line_2, city, state, pincode, 
-          phone, email, status, created_at, updated_at
+          phone, email, status, map_link, created_at, updated_at
         ) 
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, NOW(), NOW()) RETURNING *`,
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, NOW(), NOW()) RETURNING *`,
         [
           data.name,
           hospitalCode,
@@ -206,6 +208,7 @@ export class HospitalsService {
           data.phone || null,
           data.email || null,
           data.status,
+          data.map_link || null,
         ],
       );
       return rows[0];
@@ -224,7 +227,8 @@ export class HospitalsService {
       const { rows } = await client.query(
         `UPDATE hospitals 
          SET name = $1, address = $2, address_line_1 = $3, address_line_2 = $4, city = $5, state = $6, pincode = $7, 
-             phone = $8, email = $9, status = $10, updated_at = NOW() 
+             phone = $8, email = $9, status = $10,
+             map_link = CASE WHEN $12::boolean THEN $13::text ELSE map_link END, updated_at = NOW() 
          WHERE id = $11 RETURNING *`,
         [
           data.name,
@@ -238,6 +242,8 @@ export class HospitalsService {
           data.email || null,
           data.status,
           data.id,
+          data.map_link !== undefined,
+          data.map_link || null,
         ],
       );
       return rows[0] || null;

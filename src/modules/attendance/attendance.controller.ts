@@ -124,8 +124,12 @@ export async function getAdminDashboardSummary(req: Request, res: Response): Pro
     throw new UnauthorizedError('Authentication required.');
   }
 
-  const { date } = req.query as { date?: string };
-  const summary = await service.getAdminDashboardSummary(date);
+  // One day (`date`) or a range (`startDate` to `endDate`).
+  const { date, startDate, endDate } = req.query as Record<string, string | undefined>;
+  const summary =
+    !date && startDate && endDate
+      ? await service.getAdminDashboardSummary(startDate, undefined, endDate)
+      : await service.getAdminDashboardSummary(date);
   res.status(200).json({ status: 'success', data: summary });
 }
 
@@ -327,15 +331,12 @@ export function buildAttendanceCsv(records: AttendanceFilterParams extends never
 
 export async function exportAttendanceReport(req: Request, res: Response): Promise<void> {
   const { startDate, endDate, userType } = req.query as Record<string, string>;
-  const filters: AttendanceFilterParams = {
-    limit: 1000,
-  };
+  const filters: AttendanceFilterParams = {};
   if (startDate) filters.startDate = startDate;
   if (endDate) filters.endDate = endDate;
   if (userType) filters.userType = userType as any;
 
-  const result = await service.getAdminRecords(filters);
-  const csvContent = buildAttendanceCsv(result.records);
+  const csvContent = buildAttendanceCsv(await service.getAllAdminRecords(filters));
 
   res.setHeader('Content-Type', 'text/csv; charset=utf-8');
   res.setHeader('Content-Disposition', `attachment; filename=attendance_report_${Date.now()}.csv`);

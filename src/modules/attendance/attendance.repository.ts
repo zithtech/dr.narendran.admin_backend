@@ -673,7 +673,9 @@ export async function getUserAttendanceHistory(
 
 export async function getAdminDashboardStats(
   dateStr: string,
-  tenantId = DEFAULT_TENANT_ID
+  tenantId = DEFAULT_TENANT_ID,
+  /** Last day of a range starting on `dateStr`; the same day by default. */
+  endDateStr = dateStr
 ): Promise<AttendanceDashboardSummary> {
 
   // 1. Total counts of Doctors and Staff
@@ -701,7 +703,8 @@ export async function getAdminDashboardStats(
   );
   const totalStaff = parseInt(totalStaffRes.rows[0]?.count || '0', 10);
 
-  // 2. Active status metrics for specified date
+  // 2. Active status metrics for the day or range: records per status, and the members
+  // who attended at least once (over one day the two are the same).
   const statusCountsRes = await pool.query(
     `
     SELECT 
@@ -709,25 +712,36 @@ export async function getAdminDashboardStats(
       status,
       COUNT(*) as count
     FROM attendance_records
-    WHERE tenant_id = $1 AND date = $2
+    WHERE tenant_id = $1 AND date BETWEEN $2 AND $3
     GROUP BY user_type, status
   `,
-    [tenantId, dateStr]
+    [tenantId, dateStr, endDateStr]
   );
+  const activeMembersRes = await pool.query(
+    `
+    SELECT user_type, COUNT(DISTINCT user_id) as members
+    FROM attendance_records
+    WHERE tenant_id = $1 AND date BETWEEN $2 AND $3
+      AND status IN ('PRESENT', 'LATE', 'HALF_DAY')
+    GROUP BY user_type
+  `,
+    [tenantId, dateStr, endDateStr]
+  );
+  const activeMembers = (userType: UserType) =>
+    parseInt(activeMembersRes.rows.find((r) => r.user_type === userType)?.members || '0', 10);
 
-  let activeDoctors = 0;
-  let activeStaff = 0;
+  let attendedDays = 0;
   let lateToday = 0;
   let absentToday = 0;
   let onLeaveToday = 0;
 
   for (const row of statusCountsRes.rows) {
     const count = parseInt(row.count, 10);
-    if (row.user_type === 'DOCTOR' && (row.status === 'PRESENT' || row.status === 'LATE' || row.status === 'HALF_DAY')) {
-      activeDoctors += count;
-    }
-    if (row.user_type === 'STAFF' && (row.status === 'PRESENT' || row.status === 'LATE' || row.status === 'HALF_DAY')) {
-      activeStaff += count;
+    if (
+      (row.user_type === 'DOCTOR' || row.user_type === 'STAFF') &&
+      (row.status === 'PRESENT' || row.status === 'LATE' || row.status === 'HALF_DAY')
+    ) {
+      attendedDays += count;
     }
     if (row.status === 'LATE') lateToday += count;
     if (row.status === 'ABSENT') absentToday += count;
@@ -759,9 +773,9 @@ export async function getAdminDashboardStats(
       COUNT(DISTINCT CASE WHEN a.status IN ('PRESENT', 'LATE', 'HALF_DAY') THEN m.id END) as present
     FROM all_members m
     LEFT JOIN users u ON u.email = m.email
-    LEFT JOIN attendance_records a ON (a.user_id = m.id OR a.user_id = u.id) AND a.date = $1
+    LEFT JOIN attendance_records a ON (a.user_id = m.id OR a.user_id = u.id) AND a.date BETWEEN $1 AND $2
     GROUP BY m.department
-  `, [dateStr]);
+  `, [dateStr, endDateStr]);
 
   const departmentBreakdown = deptRes.rows.map((r) => {
     const total = parseInt(r.total, 10);
@@ -813,10 +827,10 @@ export async function getAdminDashboardStats(
     LEFT JOIN hospital_staff hs ON hs.id = r.user_id OR hs.email = u.email OR hs.email = ua.username
     LEFT JOIN doctors d ON d.id = r.user_id OR d.user_account_id = r.user_id OR d.email = u.email OR d.email = ua.username
     LEFT JOIN attendance_shifts sh ON r.shift_id = sh.id
-    WHERE r.date = $1
+    WHERE r.date BETWEEN $1 AND $2
     ORDER BY p.punched_at DESC
     LIMIT 8
-  `, [dateStr]);
+  `, [dateStr, endDateStr]);
 
   const recentPunches = recentPunchesRes.rows.map((r) => ({
     user_id: r.user_id,
@@ -831,10 +845,12 @@ export async function getAdminDashboardStats(
 
   return {
     date: dateStr,
+    end_date: endDateStr,
+    attended_days: attendedDays,
     total_doctors: totalDoctors,
-    active_doctors_on_duty: activeDoctors,
+    active_doctors_on_duty: activeMembers('DOCTOR'),
     total_staff: totalStaff,
-    active_staff_on_duty: activeStaff,
+    active_staff_on_duty: activeMembers('STAFF'),
     late_arrivals_today: lateToday,
     absent_today: absentToday,
     on_leave_today: onLeaveToday,
@@ -963,7 +979,7 @@ export async function getAdminAttendanceRecords(
     LEFT JOIN user_accounts apprua ON r.approved_by = apprua.id
     LEFT JOIN admin_users apprau ON r.approved_by = apprau.id
     ${whereStr}
-    ORDER BY r.date DESC, r.check_in_time DESC NULLS LAST
+    ORDER BY r.date DESC, r.check_in_time DESC NULLS LAST, r.id
     LIMIT $${paramIdx++} OFFSET $${paramIdx++}
   `;
   values.push(limit, offset);

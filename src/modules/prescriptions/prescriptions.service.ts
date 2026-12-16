@@ -454,7 +454,7 @@ export class PrescriptionsService {
         LEFT JOIN hospitals h ON d.hospital_id = h.id
         LEFT JOIN hospital_branches b ON d.branch_id = b.id
         ${whereClause}
-        ORDER BY p.prescription_date DESC, p.created_at DESC
+        ORDER BY p.prescription_date DESC, p.created_at DESC, p.id
         LIMIT $${paramIdx} OFFSET $${paramIdx + 1}
       `;
       params.push(limit, offset);

@@ -142,6 +142,10 @@ export interface AttendanceRegularization {
 
 export interface AttendanceDashboardSummary {
   date: string;
+  /** The last day of the range; equal to `date` for one day. */
+  end_date: string;
+  /** Doctor and staff records with attendance, over every day of the range. */
+  attended_days: number;
   total_doctors: number;
   active_doctors_on_duty: number;
   total_staff: number;

@@ -877,11 +877,31 @@ export async function getMyHistory(
 
 export async function getAdminDashboardSummary(
   date?: string,
-  tenantId = repository.DEFAULT_TENANT_ID
+  tenantId = repository.DEFAULT_TENANT_ID,
+  endDate?: string
 ): Promise<AttendanceDashboardSummary> {
   const targetDate = date || getTodayDateStr();
   await ensureStaleSessionsClosed();
-  return repository.getAdminDashboardStats(targetDate, tenantId);
+  return repository.getAdminDashboardStats(targetDate, tenantId, endDate || targetDate);
+}
+
+const EXPORT_PAGE_SIZE = 1000;
+
+/** Every record matching the filters, read page by page so that a long range is never cut off. */
+export async function getAllAdminRecords(
+  filters: AttendanceFilterParams,
+  tenantId = repository.DEFAULT_TENANT_ID
+): Promise<AttendanceRecord[]> {
+  await ensureStaleSessionsClosed();
+  const all: AttendanceRecord[] = [];
+  for (let page = 1; ; page += 1) {
+    const { records, total } = await repository.getAdminAttendanceRecords(
+      { ...filters, page, limit: EXPORT_PAGE_SIZE },
+      tenantId
+    );
+    all.push(...records);
+    if (records.length < EXPORT_PAGE_SIZE || all.length >= total) return all;
+  }
 }
 
 export async function getAdminRecords(

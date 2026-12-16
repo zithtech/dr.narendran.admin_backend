@@ -1,7 +1,5 @@
 import { pool } from '@/db/pool.js';
 
-import { ensureChatTables } from './chat.repository.js';
-
 /**
  * Doctor–patient relationships for chat: the "My Patients" (doctor) and
  * "My Doctors" (patient) lists, and the check made before a doctor starts a
@@ -82,7 +80,6 @@ export async function getRelatedPatients(
   search?: string,
 ): Promise<ChatContactRow[]> {
   if (doctorKeys.length === 0) return [];
-  await ensureChatTables();
   const { rows } = await pool.query<ChatContactRow>(
     `WITH links AS (
        SELECT patient_id AS key FROM appointments WHERE doctor_id = ANY($1::uuid[])
@@ -144,7 +141,6 @@ export async function getRelatedDoctors(
   search?: string,
 ): Promise<ChatContactRow[]> {
   if (patientKeys.length === 0) return [];
-  await ensureChatTables();
   const { rows } = await pool.query<ChatContactRow>(
     `WITH links AS (
        SELECT doctor_id AS key FROM appointments WHERE patient_id = ANY($1::uuid[])
@@ -209,7 +205,6 @@ export async function isDoctorPatientRelated(
   patientKeys: string[],
 ): Promise<boolean> {
   if (doctorKeys.length === 0 || patientKeys.length === 0) return false;
-  await ensureChatTables();
   const { rows } = await pool.query<{ related: boolean }>(
     `SELECT (
        EXISTS (SELECT 1 FROM appointments

@@ -116,7 +116,7 @@ export default tseslint.config(
 
   /* Config files run outside the app's runtime and are not part of a layer. */
   {
-    files: ['*.config.ts', 'migrations/*.ts', 'migrations/**/*.ts', 'src/scripts/**/*.ts', 'scripts/**/*.ts'],
+    files: ['*.config.ts', 'migrations/*.ts', 'migrations/**/*.ts', 'scripts/**/*.ts'],
     rules: {
       'import-x/no-default-export': 'off',
       '@typescript-eslint/naming-convention': 'off',

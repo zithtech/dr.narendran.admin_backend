@@ -17,28 +17,9 @@ export interface UpdateBranchInput extends CreateBranchInput {
   id: string;
 }
 
-let branchColumnsEnsured = false;
-async function ensureBranchColumns(client: any): Promise<void> {
-  if (branchColumnsEnsured) return;
-  try {
-    await client.query(`
-      ALTER TABLE hospital_branches 
-        ADD COLUMN IF NOT EXISTS address_line_1 VARCHAR(255),
-        ADD COLUMN IF NOT EXISTS address_line_2 VARCHAR(255),
-        ADD COLUMN IF NOT EXISTS city VARCHAR(100),
-        ADD COLUMN IF NOT EXISTS state VARCHAR(100),
-        ADD COLUMN IF NOT EXISTS pincode VARCHAR(20);
-    `);
-    branchColumnsEnsured = true;
-  } catch (err) {
-    console.error('Failed to ensure hospital_branches address columns:', err);
-  }
-}
-
 export class HospitalBranchesService {
   async getAllBranches(_hospitalId?: string) {
     return withClient(async client => {
-      await ensureBranchColumns(client);
       const { rows } = await client.query(`
         SELECT b.*, h.name as hospital_name 
         FROM hospital_branches b
@@ -51,7 +32,6 @@ export class HospitalBranchesService {
 
   async getBranchById(id: string) {
     return withClient(async client => {
-      await ensureBranchColumns(client);
       const { rows } = await client.query(
         'SELECT * FROM hospital_branches WHERE id = $1',
         [id],
@@ -62,7 +42,6 @@ export class HospitalBranchesService {
 
   async createBranch(data: CreateBranchInput) {
     return withClient(async client => {
-      await ensureBranchColumns(client);
       const branchCode = generateReferenceCode('BRN', 3);
       const address =
         data.address ||
@@ -96,7 +75,6 @@ export class HospitalBranchesService {
 
   async updateBranch(data: UpdateBranchInput) {
     return withClient(async client => {
-      await ensureBranchColumns(client);
       const address =
         data.address !== undefined
           ? data.address

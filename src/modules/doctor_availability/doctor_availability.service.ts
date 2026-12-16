@@ -425,84 +425,7 @@ export class DoctorAvailabilityService {
     }
   }
 
-  async ensureBlockedDatesTable() {
-    const client = await pool.connect();
-    try {
-      // 1. Create table if not present
-      await client.query(`
-        CREATE TABLE IF NOT EXISTS doctor_blocked_dates (
-          id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-          doctor_id UUID NOT NULL,
-          blocked_date DATE,
-          start_time TIME NOT NULL DEFAULT '00:00:00',
-          end_time TIME NOT NULL DEFAULT '23:59:59',
-          reason TEXT,
-          created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-          updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-        )
-      `);
-
-      // 2. Ensure all expected columns exist (handles preexisting table from earlier migrations)
-      await client.query(`
-        ALTER TABLE doctor_blocked_dates ADD COLUMN IF NOT EXISTS blocked_date DATE;
-        ALTER TABLE doctor_blocked_dates ADD COLUMN IF NOT EXISTS start_time TIME NOT NULL DEFAULT '00:00:00';
-        ALTER TABLE doctor_blocked_dates ADD COLUMN IF NOT EXISTS end_time TIME NOT NULL DEFAULT '23:59:59';
-        ALTER TABLE doctor_blocked_dates ADD COLUMN IF NOT EXISTS reason TEXT;
-        ALTER TABLE doctor_blocked_dates ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ DEFAULT NOW();
-        ALTER TABLE doctor_blocked_dates ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ DEFAULT NOW();
-      `);
-
-      // 3. Relax older constraints if legacy columns (start_date, end_date) exist
-      await client.query(`
-        DO $$
-        BEGIN
-          IF EXISTS (
-            SELECT 1 FROM information_schema.columns 
-            WHERE table_name = 'doctor_blocked_dates' AND column_name = 'start_date'
-          ) THEN
-            ALTER TABLE doctor_blocked_dates ALTER COLUMN start_date DROP NOT NULL;
-            UPDATE doctor_blocked_dates SET blocked_date = start_date WHERE blocked_date IS NULL;
-          END IF;
-
-          IF EXISTS (
-            SELECT 1 FROM information_schema.columns 
-            WHERE table_name = 'doctor_blocked_dates' AND column_name = 'end_date'
-          ) THEN
-            ALTER TABLE doctor_blocked_dates ALTER COLUMN end_date DROP NOT NULL;
-          END IF;
-        END $$;
-      `);
-
-      // 4. Safely drop foreign key constraint on doctor_id if it references users(id)
-      // which fails when referencing doctors table IDs.
-      await client.query(`
-        DO $$
-        DECLARE
-          fk_rec RECORD;
-        BEGIN
-          FOR fk_rec IN (
-            SELECT conname 
-            FROM pg_constraint 
-            WHERE conrelid = 'doctor_blocked_dates'::regclass 
-              AND contype = 'f'
-          ) LOOP
-            BEGIN
-              EXECUTE format('ALTER TABLE doctor_blocked_dates DROP CONSTRAINT IF EXISTS %I', fk_rec.conname);
-            EXCEPTION WHEN OTHERS THEN
-              NULL;
-            END;
-          END LOOP;
-        END $$;
-      `);
-    } catch (err) {
-      console.error('[DoctorAvailabilityService] Schema setup error on doctor_blocked_dates:', err);
-    } finally {
-      client.release();
-    }
-  }
-
   async getBlockedDatesByDoctor(doctorId: string) {
-    await this.ensureBlockedDatesTable();
     const client = await pool.connect();
     try {
       let hasLegacyCols = false;
@@ -561,7 +484,6 @@ export class DoctorAvailabilityService {
     end_time: string;
     reason?: string | null | undefined;
   }) {
-    await this.ensureBlockedDatesTable();
     const client = await pool.connect();
     try {
       let startTime = data.start_time || '00:00:00';
@@ -662,7 +584,6 @@ export class DoctorAvailabilityService {
       reason?: string | null | undefined;
     }
   ) {
-    await this.ensureBlockedDatesTable();
     const client = await pool.connect();
     try {
       let startTime = data.start_time;
@@ -748,7 +669,6 @@ export class DoctorAvailabilityService {
   }
 
   async deleteBlockedDate(id: string) {
-    await this.ensureBlockedDatesTable();
     const client = await pool.connect();
     try {
       const { rowCount } = await client.query(

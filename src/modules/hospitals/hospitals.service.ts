@@ -19,24 +19,6 @@ export interface UpdateHospitalInput extends CreateHospitalInput {
   id: string;
 }
 
-let hospitalColumnsEnsured = false;
-async function ensureHospitalColumns(client: any): Promise<void> {
-  if (hospitalColumnsEnsured) return;
-  try {
-    await client.query(`
-      ALTER TABLE hospitals 
-        ADD COLUMN IF NOT EXISTS address_line_1 VARCHAR(255),
-        ADD COLUMN IF NOT EXISTS address_line_2 VARCHAR(255),
-        ADD COLUMN IF NOT EXISTS city VARCHAR(100),
-        ADD COLUMN IF NOT EXISTS state VARCHAR(100),
-        ADD COLUMN IF NOT EXISTS pincode VARCHAR(20);
-    `);
-    hospitalColumnsEnsured = true;
-  } catch (err) {
-    console.error('Failed to ensure hospital address columns:', err);
-  }
-}
-
 /** SQL for "has an email" and "has a phone": a blank value counts as none. */
 const HAS_EMAIL = "COALESCE(h.email, '') <> ''";
 const HAS_PHONE = "COALESCE(h.phone, '') <> ''";
@@ -83,7 +65,6 @@ export interface HospitalFacetCounts {
 export class HospitalsService {
   async getAllHospitals() {
     return withClient(async client => {
-      await ensureHospitalColumns(client);
       const { rows: hospitals } = await client.query(
         'SELECT * FROM hospitals ORDER BY created_at DESC',
       );
@@ -115,7 +96,6 @@ export class HospitalsService {
    */
   async listHospitals(query: HospitalListOptions) {
     return withClient(async client => {
-      await ensureHospitalColumns(client);
       // Escape LIKE wildcards so a search for "50%" or "a_b" matches literally.
       const pattern = query.search ? `%${query.search.replace(/[\\%_]/g, '\\$&')}%` : null;
       const filters = [
@@ -182,7 +162,6 @@ export class HospitalsService {
 
   async getHospitalById(id: string) {
     return withClient(async client => {
-      await ensureHospitalColumns(client);
       const { rows: hospitals } = await client.query(
         'SELECT * FROM hospitals WHERE id = $1',
         [id],
@@ -201,7 +180,6 @@ export class HospitalsService {
 
   async createHospital(data: CreateHospitalInput) {
     return withClient(async client => {
-      await ensureHospitalColumns(client);
       const hospitalCode = generateReferenceCode('HSP', 3);
       const address =
         data.address ||
@@ -236,7 +214,6 @@ export class HospitalsService {
 
   async updateHospital(data: UpdateHospitalInput) {
     return withClient(async client => {
-      await ensureHospitalColumns(client);
       const address =
         data.address !== undefined
           ? data.address

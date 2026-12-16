@@ -1,65 +1,10 @@
 import { pool } from '@/db/pool.js';
 
-import { ensurePreviousVisitsSchema } from './previousVisitsSchema.js';
 import type {
   PatientMedicalDocument,
   PatientMedicalHistoryRecord,
 } from './patientMedicalHistory.types.js';
 
-let tablesEnsured = false;
-
-export async function ensureMedicalHistoryTables(client: any): Promise<void> {
-  if (tablesEnsured) return;
-  try {
-    await client.query(`
-      ALTER TABLE patients ADD COLUMN IF NOT EXISTS occupation VARCHAR(150);
-
-      CREATE TABLE IF NOT EXISTS patient_medical_histories (
-        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-        patient_id UUID NOT NULL REFERENCES patients(id) ON DELETE CASCADE,
-        recorded_date DATE NOT NULL DEFAULT CURRENT_DATE,
-        recorded_by_id UUID,
-        recorded_by_name VARCHAR(255),
-        notes TEXT,
-        previous_medical_history JSONB NOT NULL DEFAULT '{}'::jsonb,
-        family_medical_history JSONB NOT NULL DEFAULT '{}'::jsonb,
-        reproductive_history JSONB NOT NULL DEFAULT '{}'::jsonb,
-        lifestyle_history JSONB NOT NULL DEFAULT '{}'::jsonb,
-        current_medical_info JSONB NOT NULL DEFAULT '{}'::jsonb,
-        created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
-        updated_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
-      );
-
-      CREATE INDEX IF NOT EXISTS idx_pmh_patient_id ON patient_medical_histories(patient_id);
-      CREATE INDEX IF NOT EXISTS idx_pmh_recorded_date ON patient_medical_histories(recorded_date DESC);
-
-      CREATE TABLE IF NOT EXISTS patient_medical_documents (
-        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-        patient_id UUID NOT NULL REFERENCES patients(id) ON DELETE CASCADE,
-        medical_history_id UUID REFERENCES patient_medical_histories(id) ON DELETE SET NULL,
-        document_type VARCHAR(100) NOT NULL,
-        title VARCHAR(255) NOT NULL,
-        file_name VARCHAR(255) NOT NULL,
-        file_url TEXT NOT NULL,
-        storage_key TEXT,
-        file_type VARCHAR(100),
-        file_size BIGINT,
-        document_date DATE DEFAULT CURRENT_DATE,
-        notes TEXT,
-        uploaded_by_id UUID,
-        uploaded_by_name VARCHAR(255),
-        created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
-        updated_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
-      );
-
-      CREATE INDEX IF NOT EXISTS idx_pmd_patient_id ON patient_medical_documents(patient_id);
-      CREATE INDEX IF NOT EXISTS idx_pmd_type ON patient_medical_documents(document_type);
-    `);
-    tablesEnsured = true;
-  } catch (err) {
-    console.error('Failed to ensure patient medical history tables:', err);
-  }
-}
 
 async function resolvePatientUuid(client: any, patientIdOrCode: string): Promise<string> {
   if (!patientIdOrCode) return patientIdOrCode;
@@ -84,7 +29,6 @@ export class PatientMedicalHistoryRepository {
   async getHistoriesByPatientId(patientId: string): Promise<PatientMedicalHistoryRecord[]> {
     const client = await pool.connect();
     try {
-      await ensureMedicalHistoryTables(client);
       const resolvedPatientId = await resolvePatientUuid(client, patientId);
       const { rows } = await client.query(
         `SELECT * FROM patient_medical_histories 
@@ -101,7 +45,6 @@ export class PatientMedicalHistoryRepository {
   async getHistoryById(id: string): Promise<PatientMedicalHistoryRecord | null> {
     const client = await pool.connect();
     try {
-      await ensureMedicalHistoryTables(client);
       const { rows } = await client.query(
         `SELECT * FROM patient_medical_histories WHERE id = $1`,
         [id],
@@ -115,7 +58,6 @@ export class PatientMedicalHistoryRepository {
   async getLatestHistory(patientId: string): Promise<PatientMedicalHistoryRecord | null> {
     const client = await pool.connect();
     try {
-      await ensureMedicalHistoryTables(client);
       const resolvedPatientId = await resolvePatientUuid(client, patientId);
       const { rows } = await client.query(
         `SELECT * FROM patient_medical_histories 
@@ -137,7 +79,6 @@ export class PatientMedicalHistoryRepository {
   ): Promise<PatientMedicalHistoryRecord> {
     const client = await pool.connect();
     try {
-      await ensureMedicalHistoryTables(client);
       const resolvedPatientId = await resolvePatientUuid(client, patientId);
       const recordedDate = data.recorded_date || new Date().toISOString().split('T')[0];
       const recordedByName =
@@ -225,7 +166,6 @@ export class PatientMedicalHistoryRepository {
   ): Promise<PatientMedicalHistoryRecord> {
     const client = await pool.connect();
     try {
-      await ensureMedicalHistoryTables(client);
       const current = await this.getHistoryById(id);
       if (!current) {
         throw new Error('Medical history record not found');
@@ -332,7 +272,6 @@ export class PatientMedicalHistoryRepository {
   async deleteHistory(id: string): Promise<boolean> {
     const client = await pool.connect();
     try {
-      await ensureMedicalHistoryTables(client);
       const { rowCount } = await client.query(
         `DELETE FROM patient_medical_histories WHERE id = $1`,
         [id],
@@ -349,7 +288,6 @@ export class PatientMedicalHistoryRepository {
   ): Promise<PatientMedicalDocument[]> {
     const client = await pool.connect();
     try {
-      await ensureMedicalHistoryTables(client);
       const resolvedPatientId = await resolvePatientUuid(client, patientId);
       let sql = `SELECT * FROM patient_medical_documents WHERE patient_id = $1`;
       const params: any[] = [resolvedPatientId];
@@ -368,7 +306,6 @@ export class PatientMedicalHistoryRepository {
   async getDocumentById(id: string): Promise<PatientMedicalDocument | null> {
     const client = await pool.connect();
     try {
-      await ensureMedicalHistoryTables(client);
       const { rows } = await client.query(
         `SELECT * FROM patient_medical_documents WHERE id = $1`,
         [id],
@@ -386,8 +323,6 @@ export class PatientMedicalHistoryRepository {
   ): Promise<PatientMedicalDocument> {
     const client = await pool.connect();
     try {
-      await ensureMedicalHistoryTables(client);
-      await ensurePreviousVisitsSchema(client);
       const resolvedPatientId = await resolvePatientUuid(client, patientId);
       const { rows } = await client.query(
         `INSERT INTO patient_medical_documents (
@@ -423,7 +358,6 @@ export class PatientMedicalHistoryRepository {
   async previousVisitBelongsToPatient(visitId: string, patientId: string): Promise<boolean> {
     const client = await pool.connect();
     try {
-      await ensurePreviousVisitsSchema(client);
       const resolvedPatientId = await resolvePatientUuid(client, patientId);
       const { rowCount } = await client.query(
         // Visits live in patients.previous_visits (JSONB), not in a table.
@@ -441,7 +375,6 @@ export class PatientMedicalHistoryRepository {
   async deleteDocument(id: string): Promise<boolean> {
     const client = await pool.connect();
     try {
-      await ensureMedicalHistoryTables(client);
       const { rowCount } = await client.query(
         `DELETE FROM patient_medical_documents WHERE id = $1`,
         [id],

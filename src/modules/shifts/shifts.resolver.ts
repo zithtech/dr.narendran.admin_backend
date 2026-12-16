@@ -4,7 +4,7 @@
  * calendar) all call this; no module keeps its own shift logic or defaults.
  */
 import { pool } from '@/db/pool.js';
-import { DEFAULT_TENANT_ID, ensureAttendanceTables } from '@/modules/attendance/attendance.repository.js';
+import { DEFAULT_TENANT_ID } from '@/modules/attendance/attendance.repository.js';
 
 import type {
   AssignmentType,
@@ -227,7 +227,6 @@ export function resolveFromAssignments(
 // ----------------------------------------------------
 
 export async function loadShifts(tenantId: string, ids?: string[]): Promise<Map<string, Shift>> {
-  await ensureAttendanceTables();
   const { rows } = await pool.query<Shift>(
     `SELECT * FROM attendance_shifts
      WHERE tenant_id::text = $1 AND ($2::text[] IS NULL OR id::text = ANY($2::text[]))`,
@@ -243,7 +242,6 @@ export async function loadActiveAssignments(
   from: string,
   to: string
 ): Promise<ShiftAssignment[]> {
-  await ensureAttendanceTables();
   const { rows } = await pool.query(
     `SELECT * FROM user_shift_assignments
      WHERE tenant_id::text = $1

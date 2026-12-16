@@ -41,9 +41,8 @@ describe('PatientsService.getPatientById', () => {
       profile_image_url: null,
     };
 
-    mockQuery
-      .mockResolvedValueOnce({ rows: [] }) // ensurePatientColumns DDL
-      .mockResolvedValueOnce({ rows: [patientRow] });
+    // Patient columns come from migrations now: the lookup is the only query.
+    mockQuery.mockResolvedValueOnce({ rows: [patientRow] });
 
     const result = await patientsService.getPatientById('5dbecaab-6b4f-4500-0000-000000000001');
 

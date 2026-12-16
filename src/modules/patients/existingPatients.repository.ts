@@ -4,7 +4,6 @@ import { pool } from '@/db/pool.js';
 import { toStoredPhone } from '@/lib/phone.js';
 import { ValidationError } from '@/http/errors.js';
 
-import { ensurePreviousVisitsSchema } from './previousVisitsSchema.js';
 import type {
   CreateExistingPatientInput,
   CreatePreviousVisitInput,
@@ -158,7 +157,6 @@ export class ExistingPatientsRepository {
   ): Promise<{ items: ExistingPatientListingItem[]; total: number }> {
     const client = await pool.connect();
     try {
-      await ensurePreviousVisitsSchema(client);
       const page = Math.max(1, Number(options.page) || 1);
       const limit = Math.max(1, Math.min(100, Number(options.limit) || 20));
       const offset = (page - 1) * limit;
@@ -252,7 +250,6 @@ export class ExistingPatientsRepository {
   } | null> {
     const client = await pool.connect();
     try {
-      await ensurePreviousVisitsSchema(client);
       const resolvedId = await resolvePatientUuid(client, patientId);
       const { rows: patientRows } = await client.query(
         `SELECT * FROM patients WHERE id = $1 LIMIT 1`,
@@ -317,7 +314,6 @@ export class ExistingPatientsRepository {
 
     const client = await pool.connect();
     try {
-      await ensurePreviousVisitsSchema(client);
       await client.query('BEGIN');
 
       // 1. Resolve default hospital ID if not provided
@@ -384,7 +380,6 @@ export class ExistingPatientsRepository {
   ): Promise<any> {
     const client = await pool.connect();
     try {
-      await ensurePreviousVisitsSchema(client);
       const resolvedId = await resolvePatientUuid(client, patientId);
       const updates: string[] = ['is_existing_patient = TRUE', 'updated_at = NOW()'];
       const params: any[] = [];
@@ -466,7 +461,6 @@ export class ExistingPatientsRepository {
   ): Promise<T | null> {
     const client = await pool.connect();
     try {
-      await ensurePreviousVisitsSchema(client);
       await client.query('BEGIN');
       const resolvedId = await resolvePatientUuid(client, patientId);
       const { rows } = await client.query(
@@ -555,7 +549,6 @@ export class ExistingPatientsRepository {
   async getPreviousVisits(patientId: string): Promise<PatientPreviousVisit[]> {
     const client = await pool.connect();
     try {
-      await ensurePreviousVisitsSchema(client);
       const resolvedId = await resolvePatientUuid(client, patientId);
       const { rows } = await client.query(
         `SELECT id, tenant_id, previous_visits FROM patients WHERE id = $1 LIMIT 1`,

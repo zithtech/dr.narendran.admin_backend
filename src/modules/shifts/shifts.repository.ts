@@ -1,7 +1,6 @@
 import type { PoolClient } from 'pg';
 
 import { pool } from '@/db/pool.js';
-import { ensureAttendanceTables } from '@/modules/attendance/attendance.repository.js';
 
 import { normalizeAssignment, withTiming } from './shifts.resolver.js';
 import type { AssignmentType, DirectoryUser, RotationPattern, Shift, ShiftAssignment } from './shifts.types.js';
@@ -31,13 +30,11 @@ function mapShift(row: Record<string, unknown>): Shift {
 }
 
 export async function listShifts(tenantId: string): Promise<Shift[]> {
-  await ensureAttendanceTables();
   const { rows } = await pool.query(`${SHIFT_SELECT} WHERE s.tenant_id::text = $1 ORDER BY s.is_active DESC, s.start_time ASC, s.name ASC`, [tenantId]);
   return rows.map((r) => mapShift(r as Record<string, unknown>));
 }
 
 export async function getShift(tenantId: string, id: string): Promise<Shift | null> {
-  await ensureAttendanceTables();
   const { rows } = await pool.query(`${SHIFT_SELECT} WHERE s.tenant_id::text = $1 AND s.id::text = $2`, [tenantId, id]);
   return rows[0] ? mapShift(rows[0] as Record<string, unknown>) : null;
 }
@@ -167,7 +164,6 @@ export async function deleteShift(tenantId: string, id: string): Promise<boolean
  * id attendance records use.
  */
 export async function listDirectoryUsers(tenantId: string): Promise<DirectoryUser[]> {
-  await ensureAttendanceTables();
   const { rows } = await pool.query<DirectoryUser>(
     `WITH people AS (
        SELECT COALESCE(d.user_account_id::text, d.id::text) AS user_id, d.id::text AS doctor_id, NULL::text AS staff_id,
@@ -369,7 +365,6 @@ export async function listAssignments(
   tenantId: string,
   f: AssignmentListFilters
 ): Promise<(ShiftAssignment & { shift_name: string | null; shift_code: string | null; color_code: string | null })[]> {
-  await ensureAttendanceTables();
   const { rows } = await pool.query(
     `SELECT a.*, s.name AS shift_name, s.code AS shift_code, s.color_code
      FROM user_shift_assignments a

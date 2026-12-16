@@ -1,7 +1,4 @@
-import type { PoolClient } from 'pg';
-
 import { pool } from '@/db/pool.js';
-import { logger } from '@/lib/logger.js';
 
 import type {
   ChatConversation,
@@ -34,108 +31,9 @@ export function lastVisibleMessageJoin(param: number): string {
   ) m ON TRUE`;
 }
 
-let tablesInitialized = false;
-/** The initialization in progress, shared by concurrent first callers. */
-let tablesInitializing: Promise<void> | null = null;
-
-/**
- * Creates the chat tables if needed. Deployments get them from migration
- * 1804200000000_create-chat-tables; keep the two in step. Every query on them must await this
- * first. Rejects when the tables could not be created and do not exist.
- */
-export async function ensureChatTables(): Promise<void> {
-  if (tablesInitialized) return;
-  tablesInitializing ??= initializeChatTables().finally(() => {
-    tablesInitializing = null;
-  });
-  return tablesInitializing;
-}
-
-async function chatTablesExist(client: PoolClient): Promise<boolean> {
-  const { rows } = await client.query<{ ready: boolean }>(
-    `SELECT to_regclass('chat_conversations') IS NOT NULL
-        AND to_regclass('chat_messages') IS NOT NULL
-        AND to_regclass('chat_message_user_deletions') IS NOT NULL AS ready`,
-  );
-  return rows[0]?.ready === true;
-}
-
-async function initializeChatTables(): Promise<void> {
-  const client = await pool.connect();
-  try {
-    try {
-      await client.query(`
-      CREATE TABLE IF NOT EXISTS chat_conversations (
-        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-        patient_id UUID NOT NULL,
-        doctor_id UUID NOT NULL,
-        status VARCHAR(32) NOT NULL DEFAULT 'ACTIVE',
-        last_message_id UUID,
-        last_message_at TIMESTAMPTZ,
-        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-        CONSTRAINT uq_chat_conversation_patient_doctor UNIQUE (patient_id, doctor_id)
-      );
-
-      CREATE TABLE IF NOT EXISTS chat_messages (
-        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-        conversation_id UUID NOT NULL REFERENCES chat_conversations(id) ON DELETE CASCADE,
-        sender_id UUID NOT NULL,
-        sender_type VARCHAR(16) NOT NULL CHECK (sender_type IN ('PATIENT', 'DOCTOR')),
-        message_type VARCHAR(32) NOT NULL DEFAULT 'TEXT',
-        message TEXT NOT NULL,
-        status VARCHAR(16) NOT NULL DEFAULT 'SENT' CHECK (status IN ('SENT', 'DELIVERED', 'READ')),
-        sent_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-        delivered_at TIMESTAMPTZ,
-        read_at TIMESTAMPTZ,
-        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-      );
-
-      CREATE INDEX IF NOT EXISTS idx_chat_conversations_patient_id ON chat_conversations(patient_id);
-      CREATE INDEX IF NOT EXISTS idx_chat_conversations_doctor_id ON chat_conversations(doctor_id);
-      CREATE INDEX IF NOT EXISTS idx_chat_messages_conv_created ON chat_messages(conversation_id, created_at DESC);
-      CREATE INDEX IF NOT EXISTS idx_chat_messages_sender_id ON chat_messages(sender_id);
-
-      ALTER TABLE chat_messages
-        ADD COLUMN IF NOT EXISTS attachment_url TEXT,
-        ADD COLUMN IF NOT EXISTS attachment_name VARCHAR(255),
-        ADD COLUMN IF NOT EXISTS attachment_type VARCHAR(64),
-        ADD COLUMN IF NOT EXISTS attachment_size BIGINT,
-        ADD COLUMN IF NOT EXISTS storage_key TEXT,
-        ADD COLUMN IF NOT EXISTS duration NUMERIC,
-        ADD COLUMN IF NOT EXISTS reply_to_message_id UUID REFERENCES chat_messages(id) ON DELETE SET NULL,
-        ADD COLUMN IF NOT EXISTS is_deleted BOOLEAN DEFAULT FALSE,
-        ADD COLUMN IF NOT EXISTS deleted_at TIMESTAMPTZ;
-
-      CREATE INDEX IF NOT EXISTS idx_chat_messages_reply_to_id ON chat_messages(reply_to_message_id);
-
-      CREATE TABLE IF NOT EXISTS chat_message_user_deletions (
-        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-        message_id UUID NOT NULL REFERENCES chat_messages(id) ON DELETE CASCADE,
-        user_id UUID NOT NULL,
-        deleted_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-        CONSTRAINT uq_chat_message_user_deletions UNIQUE (message_id, user_id)
-      );
-      CREATE INDEX IF NOT EXISTS idx_chat_msg_user_del_user ON chat_message_user_deletions(user_id, message_id);
-    `);
-    } catch (err) {
-      // The DDL can fail although the tables are there (a database role
-      // without CREATE/ALTER rights, or another process creating them at the
-      // same moment). Carry on only if all of them really exist.
-      if (!(await chatTablesExist(client))) throw err;
-      logger.warn({ err }, '[Chat] Table initialization failed; using the existing chat tables');
-    }
-    tablesInitialized = true;
-  } finally {
-    client.release();
-  }
-}
-
 export async function findConversationById(
   id: string,
 ): Promise<ChatConversation | null> {
-  await ensureChatTables();
   const client = await pool.connect();
   try {
     const { rows } = await client.query(
@@ -181,7 +79,6 @@ export async function findConversationByParticipants(
   participantA: string | string[],
   participantB: string | string[],
 ): Promise<ChatConversation | null> {
-  await ensureChatTables();
   const client = await pool.connect();
   const idsA = Array.isArray(participantA) ? participantA : [participantA];
   const idsB = Array.isArray(participantB) ? participantB : [participantB];
@@ -264,7 +161,6 @@ export async function createConversation(
   patientId: string,
   doctorId: string,
 ): Promise<ChatConversation> {
-  await ensureChatTables();
   const client = await pool.connect();
   try {
     const { rows } = await client.query(
@@ -284,7 +180,6 @@ export async function createConversation(
 export async function getConversationsForPatient(
   patientIdOrIds: string | string[],
 ): Promise<ChatConversation[]> {
-  await ensureChatTables();
   const client = await pool.connect();
   const patientIds = Array.isArray(patientIdOrIds) ? patientIdOrIds : [patientIdOrIds];
 
@@ -340,7 +235,6 @@ export async function getConversationsForPatient(
 export async function getConversationsForDoctor(
   doctorIdOrIds: string | string[],
 ): Promise<ChatConversation[]> {
-  await ensureChatTables();
   const client = await pool.connect();
   const doctorIds = Array.isArray(doctorIdOrIds) ? doctorIdOrIds : [doctorIdOrIds];
 
@@ -411,7 +305,6 @@ export async function saveMessage(
   },
   replyToMessageId?: string | null,
 ): Promise<ChatMessage> {
-  await ensureChatTables();
   const client = await pool.connect();
   try {
     await client.query('BEGIN');
@@ -515,7 +408,6 @@ export async function saveMessage(
 export async function findMessageById(
   messageId: string,
 ): Promise<ChatMessage | null> {
-  await ensureChatTables();
   const client = await pool.connect();
   try {
     const { rows } = await client.query(
@@ -601,7 +493,6 @@ export async function getMessagesByConversation(
   beforeId?: string,
   viewerId?: string,
 ): Promise<ChatMessage[]> {
-  await ensureChatTables();
   const client = await pool.connect();
   try {
     const params: any[] = [conversationId];
@@ -745,7 +636,6 @@ export async function searchMessagesInConversation(
   offset = 0,
   viewerId?: string,
 ): Promise<ChatMessage[]> {
-  await ensureChatTables();
   const client = await pool.connect();
   try {
     const escapedQuery = query.replace(/[%_\\]/g, '\\$&');
@@ -883,7 +773,6 @@ export async function markMessagesAsRead(
   readerSenderType: SenderType,
   messageIds?: string[],
 ): Promise<string[]> {
-  await ensureChatTables();
   const client = await pool.connect();
   try {
     const targetSenderType = readerSenderType === 'PATIENT' ? 'DOCTOR' : 'PATIENT';
@@ -918,7 +807,6 @@ export async function markMessagesAsDelivered(
   recipientSenderType: SenderType,
   messageIds?: string[],
 ): Promise<string[]> {
-  await ensureChatTables();
   const client = await pool.connect();
   try {
     const targetSenderType = recipientSenderType === 'PATIENT' ? 'DOCTOR' : 'PATIENT';
@@ -957,7 +845,6 @@ export async function markPendingMessagesDeliveredForRecipient(
   recipientIds: string | string[],
   recipientSenderType: SenderType,
 ): Promise<PendingDeliveryResult[]> {
-  await ensureChatTables();
   const client = await pool.connect();
   const ids = Array.isArray(recipientIds) ? recipientIds : [recipientIds];
   const targetSenderType = recipientSenderType === 'PATIENT' ? 'DOCTOR' : 'PATIENT';
@@ -1023,7 +910,6 @@ export async function markPendingMessagesDeliveredForRecipient(
 
 /** Hides a message from one user only; everyone else still sees it. */
 export async function deleteMessageForUser(messageId: string, userId: string): Promise<void> {
-  await ensureChatTables();
   await pool.query(
     `INSERT INTO chat_message_user_deletions (message_id, user_id)
      VALUES ($1, $2)
@@ -1036,7 +922,6 @@ export async function deleteMessage(
   messageId: string,
   conversationId: string,
 ): Promise<ChatMessage | null> {
-  await ensureChatTables();
   const client = await pool.connect();
   try {
     const { rows } = await client.query(
@@ -1098,7 +983,6 @@ export async function getAllConversationsForUser(
   userIds: string[],
   viewerId: string,
 ): Promise<ChatConversation[]> {
-  await ensureChatTables();
   const client = await pool.connect();
 
   try {
@@ -1380,7 +1264,6 @@ export async function getLastVisibleMessages(
   viewerId: string,
 ): Promise<Map<string, { message: string | null; message_type: string | null }>> {
   if (conversationIds.length === 0) return new Map();
-  await ensureChatTables();
   const { rows } = await pool.query<{
     id: string;
     message: string | null;
@@ -1400,7 +1283,6 @@ export async function getLastMessageAndUnread(
   peerId: string,
   viewerId: string,
 ): Promise<{ lastMessage?: string; lastMessageAt?: string; unreadCount: number }> {
-  await ensureChatTables();
   const client = await pool.connect();
   try {
     const { rows } = await client.query(

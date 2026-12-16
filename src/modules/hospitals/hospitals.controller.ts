@@ -1,6 +1,7 @@
 import type { Request, Response } from 'express';
 import { z } from 'zod';
 
+import { wardDeleteBlockedMessage } from '@/modules/rooms/wardAccess.js';
 import {
   getParamId,
   handleControllerError,
@@ -123,6 +124,11 @@ export const HospitalsController = {
       }
       sendSuccess(res, { status: 'success', message: 'Hospital deleted successfully', id });
     } catch (err: unknown) {
+      const blocked = wardDeleteBlockedMessage(err);
+      if (blocked) {
+        res.status(409).json({ error: blocked, message: blocked });
+        return;
+      }
       handleControllerError(res, err, 'Failed to delete hospital');
     }
   },

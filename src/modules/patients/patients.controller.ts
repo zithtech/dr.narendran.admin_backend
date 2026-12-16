@@ -2,6 +2,7 @@ import type {Request, Response} from 'express';
 
 import { BadRequestError } from '@/http/errors.js';
 import { toAppError } from '@/http/toAppError.js';
+import { wardDeleteBlockedMessage } from '@/modules/rooms/wardAccess.js';
 
 import {patientSchema, patientSettingsUpdateSchema} from './patients.schema.js';
 import {patientsService} from './patients.service.js';
@@ -174,6 +175,11 @@ export const PatientsController = {
       }
       res.status(204).send();
     } catch (err: unknown) {
+      const blocked = wardDeleteBlockedMessage(err);
+      if (blocked) {
+        res.status(409).json({ error: blocked, message: blocked });
+        return;
+      }
       res.status(500).json({error: 'Failed to delete patient'});
     }
   },

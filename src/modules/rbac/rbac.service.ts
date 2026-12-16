@@ -39,6 +39,24 @@ export const AVAILABLE_MODULES: ModuleDefinition[] = [
     category: 'Facility Management',
     description: 'Manage hospital branch locations, clinics, and contact details',
   },
+  {
+    slug: 'ROOMS',
+    name: 'Room Management',
+    category: 'Facility Management',
+    description: 'Manage hospital rooms, room types, floors and availability',
+  },
+  {
+    slug: 'BEDS',
+    name: 'Bed Management',
+    category: 'Facility Management',
+    description: 'Manage beds in each room and their current status',
+  },
+  {
+    slug: 'BED_BOOKINGS',
+    name: 'Bed Booking',
+    category: 'Facility Management',
+    description: 'Assign beds to patients, discharge patients and cancel bookings',
+  },
 
   // Clinical & Consultations
   {
@@ -303,27 +321,6 @@ function satisfiesPermissionAction(perm: PermissionInput, action: RbacAction): b
       return Boolean(norm.can_write || norm.can_create || norm.can_update || norm.can_manage);
     default:
       return false;
-  }
-}
-
-let granularColumnsEnsured = false;
-
-async function ensureGranularPermissionColumns(client: {
-  query: (sql: string, params?: unknown[]) => Promise<unknown>;
-}): Promise<void> {
-  if (granularColumnsEnsured || process.env['NODE_ENV'] === 'test' || process.env['VITEST']) {
-    return;
-  }
-  try {
-    await client.query(`
-      ALTER TABLE rbac_role_permissions
-        ADD COLUMN IF NOT EXISTS can_create boolean DEFAULT false,
-        ADD COLUMN IF NOT EXISTS can_update boolean DEFAULT false,
-        ADD COLUMN IF NOT EXISTS can_manage boolean DEFAULT false
-    `);
-    granularColumnsEnsured = true;
-  } catch {
-    // Non-fatal if migration hasn't run yet or restricted DDL
   }
 }
 
@@ -610,7 +607,6 @@ export const rbacService = {
   async getRoles() {
     const client = await pool.connect();
     try {
-      await ensureGranularPermissionColumns(client);
       const { rows: roles } = await client.query(
         `SELECT name, description, is_system_role, created_at FROM rbac_roles ORDER BY created_at ASC`
       );
@@ -744,7 +740,6 @@ export const rbacService = {
   async getRoleByName(name: string) {
     const client = await pool.connect();
     try {
-      await ensureGranularPermissionColumns(client);
       const cleanName = (name || '').trim();
       const upper = cleanName.toUpperCase();
       const isSysAdmin =
@@ -937,7 +932,6 @@ export const rbacService = {
 
     const explicit = new Map<string, PermissionInput>();
     if (rbacRole) {
-      await ensureGranularPermissionColumns(pool);
       let rows: Array<Partial<PermissionInput> & { module_slug: string }>;
       try {
         const res = await pool.query(
@@ -1106,7 +1100,6 @@ export const rbacService = {
   async createRole(data: RoleInput) {
     const client = await pool.connect();
     try {
-      await ensureGranularPermissionColumns(client);
       await client.query('BEGIN');
 
       await client.query(
@@ -1131,7 +1124,6 @@ export const rbacService = {
   async updateRole(name: string, data: RoleInput) {
     const client = await pool.connect();
     try {
-      await ensureGranularPermissionColumns(client);
       await client.query('BEGIN');
 
       const cleanName = (name || '').trim();
@@ -1208,18 +1200,8 @@ export const rbacService = {
     }
   },
 
+  /** Fills portal_module_configs (table from migration 1803700000023) for every registered module. */
   async ensurePortalModuleConfigs() {
-    await pool.query(`
-      CREATE TABLE IF NOT EXISTS portal_module_configs (
-        portal_type TEXT NOT NULL,
-        module_slug TEXT NOT NULL,
-        is_mandatory BOOLEAN NOT NULL DEFAULT false,
-        is_enabled BOOLEAN NOT NULL DEFAULT true,
-        updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
-        PRIMARY KEY (portal_type, module_slug)
-      )
-    `);
-
     const requiredModules: Array<[string, string, string]> = [
       ['DASHBOARD', 'Dashboard', 'Overview and quick actions'],
       ['DOCTORS', 'Doctors', 'Browse and view doctors'],

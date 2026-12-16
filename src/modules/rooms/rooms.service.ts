@@ -6,6 +6,7 @@ import { withTransaction } from '@/shared/services/transaction.helper.js';
 
 import type { RoomFilters, RoomInput } from './rooms.schema.js';
 import type { WardScope } from './wardAccess.js';
+import { roomListSpec } from './wards.list.js';
 
 export interface Room {
   id: string;
@@ -74,6 +75,11 @@ async function getRoom(scope: WardScope, id: string) {
 
 export const roomsService = {
   getRoom,
+
+  /** Every row of the scope, for the paged table. */
+  listSpec(scope: WardScope) {
+    return roomListSpec(ROOM_SELECT, [scope.tenantId, scope.branchId, null, null, null, null, null]);
+  },
 
   async listRooms(scope: WardScope, filters: RoomFilters) {
     const { rows } = await pool.query(ROOM_SELECT, [

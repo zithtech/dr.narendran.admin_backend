@@ -5,7 +5,9 @@ import { ForbiddenError, UnauthorizedError, ValidationError } from "@/http/error
 import { toAppError } from "@/http/toAppError.js";
 import { scopedDoctorId } from "@/modules/appointments/appointmentAccess.js";
 import { patientTimelinesService } from "@/modules/patient_timelines/patientTimelines.service.js";
+import { sendPagedList, wantsPagedList } from "@/shared/index.js";
 
+import { prescriptionListSpec } from "./prescriptions.list.js";
 import { prescriptionsService } from "./prescriptions.service.js";
 
 /**
@@ -39,6 +41,14 @@ export const PrescriptionsController = {
       const userRole = (user?.role || '').toLowerCase();
       if (userRole === 'patient') {
         effectiveUserId = String(user.id);
+      }
+
+      // Patients keep the list below, which finds all of their records.
+      if (wantsPagedList(req) && userRole !== 'patient') {
+        await sendPagedList(req, res, prescriptionListSpec(doctor_id ?? null), (rows) =>
+          prescriptionsService.completePrescriptions(pool, rows),
+        );
+        return;
       }
 
       const prescriptions = await prescriptionsService.getPrescriptions({

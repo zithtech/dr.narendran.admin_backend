@@ -110,6 +110,18 @@ export class PatientsService {
     }
   }
 
+  /** The codes and signed photo link the list and detail queries also give. */
+  async completePatient(row: any) {
+    return {
+      ...row,
+      patient_code: row.patient_code ?? row.patient_id,
+      patient_id: row.patient_id ?? row.patient_code,
+      profile_image_url: row.profile_image_url
+        ? await signProfileUrl(row.profile_image_url)
+        : row.profile_image_url,
+    };
+  }
+
   async getPatientById(id: string) {
     const client = await pool.connect();
     try {
@@ -305,48 +317,6 @@ export class PatientsService {
         throw new BadRequestError('A valid hospital assignment is required to generate a patient code.');
       }
 
-      await client.query(`
-        INSERT INTO hospital_patient_settings (hospital_id, prefix, next_sequence, numeric_length)
-        VALUES ($1, 'PAT', 1, 6)
-        ON CONFLICT (hospital_id) DO NOTHING;
-      `, [targetHospitalId]);
-
-      const settingsRes = await client.query(`
-        SELECT prefix, next_sequence, numeric_length
-        FROM hospital_patient_settings
-        WHERE hospital_id = $1
-        FOR UPDATE;
-      `, [targetHospitalId]);
-
-      const setting = settingsRes.rows[0] || { prefix: 'PAT', next_sequence: 1, numeric_length: 6 };
-      const prefix = (setting.prefix || 'PAT').toUpperCase();
-      const numLength = Number(setting.numeric_length) || 6;
-      let seq = Number(setting.next_sequence) || 1;
-
-      if (seq > 999999) {
-        throw new BadRequestError('Patient code sequence exhausted: maximum 999999 reached for this hospital.');
-      }
-
-      let generatedCode = `${prefix}${String(seq).padStart(numLength, '0')}`;
-
-      while (true) {
-        const conflictCheck = await client.query(`
-          SELECT 1 FROM patients 
-          WHERE patient_id = $1 OR patient_code = $1 
-          LIMIT 1
-        `, [generatedCode]);
-
-        if (conflictCheck.rowCount === 0) {
-          break;
-        }
-
-        seq++;
-        if (seq > 999999) {
-          throw new BadRequestError('Patient code sequence exhausted: maximum 999999 reached for this hospital.');
-        }
-        generatedCode = `${prefix}${String(seq).padStart(numLength, '0')}`;
-      }
-
       const address =
         data.address !== undefined
           ? data.address
@@ -368,19 +338,19 @@ export class PatientsService {
         }
       }
 
+      // The database gives the patient code (trigger assign_patient_code), for every app alike.
       const { rows } = await client.query(
         `INSERT INTO patients (
           user_account_id, hospital_id, branch_id, name, phone, email, date_of_birth, gender, occupation, 
           address, address_line_1, address_line_2, city, state, pincode, 
           status, height_cm, weight_kg, blood_group, marital_status, emergency_contacts, profile_image_url, is_active,
           blood_pressure, blood_sugar, body_temperature, custom_vitals,
-          patient_id, patient_code,
           referred_by, referral_id, referral_doctor_id, alliance_doctor_id,
           created_at, updated_at
         ) 
          VALUES (
           $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27,
-          $28, $29, $30, $31, $32, $33,
+          $28, $29, $30, $31,
           NOW(), NOW()
         ) RETURNING *`,
         [
@@ -411,9 +381,6 @@ export class PatientsService {
           data.blood_sugar || null,
           data.body_temperature || null,
           data.custom_vitals ? JSON.stringify(data.custom_vitals) : '[]',
-          // $28 patient_id, $29 patient_code: same order as the column list above.
-          generatedCode,
-          generatedCode,
           data.referred_by || null,
           data.referral_id || null,
           data.referral_doctor_id || null,
@@ -421,20 +388,10 @@ export class PatientsService {
         ],
       );
 
-      await client.query(`
-        UPDATE hospital_patient_settings
-        SET next_sequence = $1, updated_at = NOW()
-        WHERE hospital_id = $2
-      `, [seq + 1, targetHospitalId]);
-
       await client.query('COMMIT');
 
-      if (rows[0]) {
-        rows[0].patient_id = generatedCode;
-        rows[0].patient_code = generatedCode;
-        if (rows[0].profile_image_url) {
-          rows[0].profile_image_url = await signProfileUrl(rows[0].profile_image_url);
-        }
+      if (rows[0]?.profile_image_url) {
+        rows[0].profile_image_url = await signProfileUrl(rows[0].profile_image_url);
       }
       return rows[0];
     } catch (err) {

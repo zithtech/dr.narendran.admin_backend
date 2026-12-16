@@ -115,7 +115,7 @@ export class SecondOpinionPdfService {
         </div>
         <div>
           <div class="patient-field-label">Patient ID</div>
-          <div class="patient-field-value">${escapeHtml(patient.id ? patient.id.slice(0, 8).toUpperCase() : 'N/A')}</div>
+          <div class="patient-field-value">${escapeHtml(patient.patient_code || 'N/A')}</div>
         </div>
         <div>
           <div class="patient-field-label">Age / Gender</div>

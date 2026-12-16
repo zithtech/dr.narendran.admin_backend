@@ -2,7 +2,9 @@ import type { Request, Response } from 'express';
 import type { ZodType } from 'zod';
 
 import { UnauthorizedError, ValidationError } from '@/http/errors.js';
+import { sendPagedArray, wantsPagedList } from '@/shared/index.js';
 
+import { assignmentListSpec, peopleListSpec, shiftListSpec } from './shifts.list.js';
 import {
   assignmentInputSchema,
   assignmentUpdateSchema,
@@ -28,7 +30,11 @@ const q = (req: Request, key: string): string | undefined => {
 const idParam = (req: Request): string => String(req.params['id'] ?? '');
 
 // Shifts
-export async function listShifts(_req: Request, res: Response): Promise<void> {
+export async function listShifts(req: Request, res: Response): Promise<void> {
+  if (wantsPagedList(req)) {
+    await sendPagedArray(req, res, () => service.listShifts(), shiftListSpec);
+    return;
+  }
   res.json({ status: 'success', data: await service.listShifts() });
 }
 
@@ -71,6 +77,11 @@ const peopleFilters = (req: Request): service.PeopleFilters => ({
 });
 
 export async function listPeople(req: Request, res: Response): Promise<void> {
+  if (wantsPagedList(req)) {
+    const load = async () => (await service.listPeople(q(req, 'date'), {})).users;
+    await sendPagedArray(req, res, load, peopleListSpec);
+    return;
+  }
   res.json({ status: 'success', data: await service.listPeople(q(req, 'date'), peopleFilters(req)) });
 }
 
@@ -86,7 +97,15 @@ export async function getMyShift(req: Request, res: Response): Promise<void> {
 }
 
 // Assignments
+/** The paged table counts and filters over every assignment. */
+const ALL_ASSIGNMENTS = 1_000_000;
+
 export async function listAssignments(req: Request, res: Response): Promise<void> {
+  if (wantsPagedList(req)) {
+    const load = () => service.listAssignmentHistory({ limit: ALL_ASSIGNMENTS });
+    await sendPagedArray(req, res, load, assignmentListSpec);
+    return;
+  }
   const limit = Number(q(req, 'limit') ?? 500);
   const data = await service.listAssignmentHistory({
     userId: q(req, 'userId'),

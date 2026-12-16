@@ -49,6 +49,11 @@ export async function getAllStaff(filters?: StaffFilterParams): Promise<StaffMem
   return Promise.all(staffList.map(enrichStaffDocuments));
 }
 
+/** Rows of the paged list as staff members with signed document links. */
+export function completeStaff(rows: unknown[]): Promise<StaffMember[]> {
+  return Promise.all(rows.map((row) => enrichStaffDocuments(repo.mapRowToStaffMember(row))));
+}
+
 export async function getStaffById(id: string): Promise<StaffMember> {
   const staff = await repo.getStaffById(id);
   if (!staff) {

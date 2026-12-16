@@ -4,6 +4,7 @@ import { pool } from '@/db/pool.js';
 import { ConflictError, NotFoundError, ValidationError } from '@/http/errors.js';
 import { lockRoom } from '@/modules/rooms/rooms.service.js';
 import type { WardScope } from '@/modules/rooms/wardAccess.js';
+import { bedListSpec } from '@/modules/rooms/wards.list.js';
 import { withTransaction } from '@/shared/services/transaction.helper.js';
 
 import type { BedFilters, BedInput, BedStatus } from './beds.schema.js';
@@ -65,6 +66,11 @@ async function getBed(scope: WardScope, id: string) {
 
 export const bedsService = {
   getBed,
+
+  /** Every row of the scope, for the paged table. */
+  listSpec(scope: WardScope) {
+    return bedListSpec(BED_SELECT, [scope.tenantId, scope.branchId, null, null, null, null, false, null]);
+  },
 
   async listBeds(scope: WardScope, filters: BedFilters) {
     const { rows } = await pool.query(BED_SELECT, [

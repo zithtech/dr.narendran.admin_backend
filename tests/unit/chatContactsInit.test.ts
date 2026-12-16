@@ -9,6 +9,8 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 const db = vi.hoisted(() => ({
   tablesExist: false,
+  /** Chat tables that are absent even when tablesExist is true. */
+  missingTables: [] as string[],
   ddlRuns: 0,
   ddlError: null as Error | null,
   queryError: null as Error | null,
@@ -27,7 +29,11 @@ vi.mock('@/db/pool.js', () => {
         db.tablesExist = true;
         return { rows: [] };
       }
-      if (sql.includes('to_regclass')) return { rows: [{ ready: db.tablesExist }] };
+      if (sql.includes('to_regclass')) {
+        const checked = [...sql.matchAll(/to_regclass\('(\w+)'\)/g)].map((m) => m[1]!);
+        const ready = db.tablesExist && !checked.some((t) => db.missingTables.includes(t));
+        return { rows: [{ ready }] };
+      }
       throw new Error(`Unexpected client query: ${sql.slice(0, 60)}`);
     }),
     release: vi.fn(),
@@ -96,6 +102,7 @@ async function freshService(as: 'DOCTOR' | 'PATIENT') {
 describe('Chat contact endpoints initialize the chat tables', () => {
   beforeEach(() => {
     db.tablesExist = false;
+    db.missingTables = [];
     db.ddlRuns = 0;
     db.ddlError = null;
     db.queryError = null;
@@ -147,6 +154,19 @@ describe('Chat contact endpoints initialize the chat tables', () => {
       expect.stringContaining('Table initialization failed'),
     );
   });
+
+  it.each(['chat_conversations', 'chat_messages', 'chat_message_user_deletions'])(
+    'fails when the DDL is refused and %s is missing',
+    async (table) => {
+      db.tablesExist = true;
+      db.missingTables = [table];
+      db.ddlError = Object.assign(new Error('permission denied for schema public'), { code: '42501' });
+      const { chatService } = await freshService('DOCTOR');
+
+      await expect(chatService.getMyPatients(DOCTOR_LOGIN, 'DOCTOR')).rejects.toBe(db.ddlError);
+      expect(db.contactQueries).toBe(0);
+    },
+  );
 
   it('propagates a failed initialization instead of returning an empty list, and retries', async () => {
     db.ddlError = Object.assign(new Error('permission denied for schema public'), { code: '42501' });

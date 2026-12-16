@@ -39,7 +39,8 @@ let tablesInitialized = false;
 let tablesInitializing: Promise<void> | null = null;
 
 /**
- * Creates the chat tables if needed. Every query on them must await this
+ * Creates the chat tables if needed. Deployments get them from migration
+ * 1804200000000_create-chat-tables; keep the two in step. Every query on them must await this
  * first. Rejects when the tables could not be created and do not exist.
  */
 export async function ensureChatTables(): Promise<void> {
@@ -53,7 +54,8 @@ export async function ensureChatTables(): Promise<void> {
 async function chatTablesExist(client: PoolClient): Promise<boolean> {
   const { rows } = await client.query<{ ready: boolean }>(
     `SELECT to_regclass('chat_conversations') IS NOT NULL
-        AND to_regclass('chat_messages') IS NOT NULL AS ready`,
+        AND to_regclass('chat_messages') IS NOT NULL
+        AND to_regclass('chat_message_user_deletions') IS NOT NULL AS ready`,
   );
   return rows[0]?.ready === true;
 }
@@ -120,7 +122,7 @@ async function initializeChatTables(): Promise<void> {
     } catch (err) {
       // The DDL can fail although the tables are there (a database role
       // without CREATE/ALTER rights, or another process creating them at the
-      // same moment). Carry on only if they really exist.
+      // same moment). Carry on only if all of them really exist.
       if (!(await chatTablesExist(client))) throw err;
       logger.warn({ err }, '[Chat] Table initialization failed; using the existing chat tables');
     }

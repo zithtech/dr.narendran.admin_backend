@@ -8,29 +8,70 @@ import type { WardScope } from '@/modules/rooms/wardAccess.js';
 import { withTransaction } from '@/shared/services/transaction.helper.js';
 
 import type {
+  AdmitInput,
   BookingFilters,
   BookingStatus,
   CreateBookingInput,
+  DischargeInput,
+  DischargeRequestInput,
+  TransferInput,
   UpdateBookingInput,
 } from './bed_bookings.schema.js';
 
 interface LockedBooking {
-  bed_id: string;
+  id: string;
+  branch_id: string;
+  patient_id: string;
+  room_id: string | null;
+  bed_id: string | null;
   admission_date: Date;
   booking_status: BookingStatus;
+  discharge_planned_date: Date | null;
 }
 
+type EventType =
+  | 'Requested'
+  | 'Admitted'
+  | 'Edited'
+  | 'Transferred'
+  | 'DischargeRequested'
+  | 'DischargeRequestWithdrawn'
+  | 'Discharged'
+  | 'Cancelled';
+
+/** Statuses of an admission that is still open: waiting, in a bed, or waiting for discharge. */
+const OPEN = ['Requested', 'Active', 'DischargeRequested'] as const;
+const IN_BED = ['Active', 'DischargeRequested'] as const;
+
+const STATUS_TEXT: Record<BookingStatus, string> = {
+  Requested: 'waiting for admission',
+  Active: 'admitted',
+  DischargeRequested: 'waiting for discharge',
+  Discharged: 'discharged',
+  Cancelled: 'cancelled',
+};
+
 const BOOKING_SELECT = `
-  SELECT k.id, k.branch_id, b.name AS branch_name, h.name AS hospital_name, k.patient_id, p.name AS patient_name,
-         p.phone AS patient_phone, COALESCE(p.patient_code, p.patient_id) AS patient_code,
-         k.room_id, r.room_number, r.room_name, r.room_type, r.floor, k.bed_id, d.bed_number, d.bed_type,
-         k.admission_date, k.discharge_date, k.booking_status, k.remarks, k.created_at, k.updated_at
+  SELECT k.id, k.branch_id, b.name AS branch_name, b.hospital_id, h.name AS hospital_name,
+         k.patient_id, p.name AS patient_name, p.phone AS patient_phone, p.gender AS patient_gender,
+         p.date_of_birth AS patient_date_of_birth, COALESCE(p.patient_code, p.patient_id) AS patient_code,
+         r.ward_id, w.ward_name, w.ward_code,
+         k.room_id, r.room_number, r.room_name, r.room_type, r.floor,
+         k.bed_id, d.bed_number, d.bed_name, t.name AS bed_type,
+         k.admission_date, k.admitted_at, k.admission_type, k.admission_reason,
+         k.attending_doctor_id, doc.name AS attending_doctor_name, k.department,
+         k.discharge_requested_at, k.discharge_planned_date, k.discharge_reason, k.discharge_requested_by_name,
+         k.discharge_date, k.discharge_notes, k.cancel_reason, k.cancelled_at, k.cancelled_by_name,
+         k.created_by_name, k.booking_status, k.remarks, k.created_at, k.updated_at
     FROM bed_bookings k
     JOIN hospital_branches b ON b.id = k.branch_id
     LEFT JOIN hospitals h ON h.id = b.hospital_id
     JOIN patients p ON p.id = k.patient_id
-    JOIN rooms r ON r.id = k.room_id
-    JOIN beds d ON d.id = k.bed_id
+    LEFT JOIN rooms r ON r.id = k.room_id
+    LEFT JOIN wards w ON w.id = r.ward_id
+    LEFT JOIN beds d ON d.id = k.bed_id
+    LEFT JOIN bed_types t ON t.id = d.bed_type_id
+    LEFT JOIN doctors doc ON doc.id = k.attending_doctor_id
    WHERE k.tenant_id = $1
      AND ($2::uuid IS NULL OR k.branch_id = $2)
      AND ($3::uuid IS NULL OR k.id = $3)
@@ -40,8 +81,34 @@ const BOOKING_SELECT = `
      AND ($7::uuid IS NULL OR k.bed_id = $7)
      AND ($8::text IS NULL OR k.booking_status = $8)
      AND ($9::text IS NULL OR STRPOS(LOWER(CONCAT_WS(' ', p.name, p.phone, p.patient_code, p.patient_id,
-                                                     r.room_number, r.room_name, d.bed_number)), LOWER($9)) > 0)
+                                                     w.ward_name, r.room_number, r.room_name, d.bed_number,
+                                                     doc.name)), LOWER($9)) > 0)
+     AND ($10::uuid IS NULL OR r.ward_id = $10)
    ORDER BY k.created_at DESC`;
+
+const HISTORY_EVENTS = `
+  SELECT e.id, e.event_type, e.reason, e.performed_by_name, e.occurred_at,
+         fb.bed_number AS from_bed_number, fr.room_number AS from_room_number, fw.ward_name AS from_ward_name,
+         tb.bed_number AS to_bed_number, tr.room_number AS to_room_number, tw.ward_name AS to_ward_name
+    FROM bed_booking_events e
+    LEFT JOIN beds fb ON fb.id = e.from_bed_id
+    LEFT JOIN rooms fr ON fr.id = fb.room_id
+    LEFT JOIN wards fw ON fw.id = fr.ward_id
+    LEFT JOIN beds tb ON tb.id = e.to_bed_id
+    LEFT JOIN rooms tr ON tr.id = tb.room_id
+    LEFT JOIN wards tw ON tw.id = tr.ward_id
+   WHERE e.booking_id = $1 AND e.tenant_id = $2
+   ORDER BY e.occurred_at, e.id`;
+
+const HISTORY_ASSIGNMENTS = `
+  SELECT a.id, a.started_at, a.ended_at, a.end_reason, a.transfer_reason, a.created_by_name, a.ended_by_name,
+         d.bed_number, r.room_number, w.ward_name
+    FROM bed_assignments a
+    JOIN beds d ON d.id = a.bed_id
+    JOIN rooms r ON r.id = a.room_id
+    LEFT JOIN wards w ON w.id = r.ward_id
+   WHERE a.booking_id = $1 AND a.tenant_id = $2
+   ORDER BY a.started_at, a.created_at`;
 
 async function getBooking(scope: WardScope, id: string) {
   const { rows } = await pool.query(BOOKING_SELECT, [
@@ -54,43 +121,204 @@ async function getBooking(scope: WardScope, id: string) {
     null,
     null,
     null,
+    null,
   ]);
   if (!rows[0]) throw new NotFoundError('Booking');
   return rows[0];
 }
 
-async function lockActiveBooking(
+/** The booking, locked until the transaction ends; it must be in one of the given statuses. */
+async function lockBooking(
   client: PoolClient,
   scope: WardScope,
   id: string,
+  allowed: readonly BookingStatus[],
   action: string,
 ): Promise<LockedBooking> {
   const { rows } = await client.query<LockedBooking>(
-    `SELECT bed_id, admission_date, booking_status FROM bed_bookings
+    `SELECT id, branch_id, patient_id, room_id, bed_id, admission_date, booking_status, discharge_planned_date
+       FROM bed_bookings
       WHERE id = $1 AND tenant_id = $2 AND ($3::uuid IS NULL OR branch_id = $3)
       FOR UPDATE`,
     [id, scope.tenantId, scope.branchId],
   );
   const booking = rows[0];
   if (!booking) throw new NotFoundError('Booking');
-  if (booking.booking_status !== 'Active') {
+  if (!allowed.includes(booking.booking_status)) {
     throw new ConflictError(
-      `This booking is already ${booking.booking_status.toLowerCase()}, so it cannot be ${action}.`,
+      `This patient is ${STATUS_TEXT[booking.booking_status]}, so the booking cannot be ${action}.`,
     );
   }
   return booking;
 }
 
-/** Frees the bed of a closed booking. A bed or room taken out of use stays out of use. */
-async function releaseBed(client: PoolClient, bedId: string): Promise<void> {
-  await client.query(
-    `UPDATE beds d
-        SET status = CASE WHEN r.status = 'Active' THEN 'Available' ELSE 'Inactive' END,
-            updated_at = NOW()
-       FROM rooms r
-      WHERE d.id = $1 AND r.id = d.room_id AND d.status = 'Occupied'`,
-    [bedId],
+/**
+ * Locks the room and bed (room first, as everywhere) and checks that a new patient
+ * can go in the bed: it is in the branch, it and its room and ward are active, and
+ * nobody is in it. The open-assignment unique index backs this up if two requests
+ * still race past it.
+ */
+async function lockFreeBed(
+  client: PoolClient,
+  scope: WardScope,
+  branchId: string,
+  roomId: string,
+  bedId: string,
+) {
+  const room = await lockRoom(client, scope, roomId);
+  const bed = await lockBed(client, scope, bedId);
+  if (room.branch_id !== branchId) {
+    throw new ValidationError('The selected room does not belong to the selected branch.');
+  }
+  if (bed.room_id !== room.id) {
+    throw new ValidationError('The selected bed does not belong to the selected room.');
+  }
+  if (room.ward_status === 'Inactive') {
+    throw new ConflictError('The ward of this room is inactive, so its beds cannot be booked.');
+  }
+  if (room.status !== 'Active') {
+    throw new ConflictError('This room is inactive, so its beds cannot be booked.');
+  }
+  if (bed.status !== 'Active') {
+    throw new ConflictError('This bed is inactive. Please select another bed.');
+  }
+  if (bed.occupied) {
+    throw new ConflictError('This bed is occupied. Please select another bed.');
+  }
+  return { room, bed };
+}
+
+/** The branch must be an active branch this login may work in. */
+async function assertBranch(client: PoolClient, scope: WardScope, branchId: string) {
+  const { rows } = await client.query(
+    `SELECT 1 FROM hospital_branches
+      WHERE id = $1 AND tenant_id = $2 AND ($3::uuid IS NULL OR id = $3) AND status = 'ACTIVE'`,
+    [branchId, scope.tenantId, scope.branchId],
   );
+  if (rows.length === 0) throw new ValidationError('Please select an active branch.');
+}
+
+/** An active patient of the branch, with no other open admission. */
+async function assertPatient(
+  client: PoolClient,
+  scope: WardScope,
+  patientId: string,
+  branchId: string,
+) {
+  const { rows } = await client.query(
+    `SELECT 1 FROM patients
+      WHERE id = $1 AND tenant_id = $2 AND (branch_id = $3 OR branch_id IS NULL) AND status = 'ACTIVE'`,
+    [patientId, scope.tenantId, branchId],
+  );
+  if (rows.length === 0)
+    throw new ValidationError('Please select an active patient of this branch.');
+
+  const { rows: open } = await client.query<{ booking_status: BookingStatus }>(
+    `SELECT booking_status FROM bed_bookings
+      WHERE tenant_id = $1 AND patient_id = $2 AND booking_status = ANY($3::text[]) LIMIT 1`,
+    [scope.tenantId, patientId, OPEN],
+  );
+  if (open[0]) {
+    throw new ConflictError(
+      `This patient is already ${STATUS_TEXT[open[0].booking_status]}. Open their admission instead.`,
+    );
+  }
+}
+
+/** The attending doctor, when given, must be an active doctor of the branch. */
+async function assertDoctor(
+  client: PoolClient,
+  scope: WardScope,
+  doctorId: string | null,
+  branchId: string,
+) {
+  if (!doctorId) return;
+  const { rows } = await client.query(
+    `SELECT 1 FROM doctors
+      WHERE id = $1 AND tenant_id = $2 AND (branch_id = $3 OR branch_id IS NULL)
+        AND COALESCE(is_active, TRUE) AND UPPER(COALESCE(status, 'ACTIVE')) = 'ACTIVE'`,
+    [doctorId, scope.tenantId, branchId],
+  );
+  if (rows.length === 0)
+    throw new ValidationError('Please select an active doctor of this branch.');
+}
+
+async function addEvent(
+  client: PoolClient,
+  scope: WardScope,
+  booking: { id: string; branch_id: string },
+  type: EventType,
+  details: {
+    from?: string | null;
+    to?: string | null;
+    reason?: string | null;
+  } = {},
+) {
+  await client.query(
+    `INSERT INTO bed_booking_events
+       (tenant_id, branch_id, booking_id, event_type, from_bed_id, to_bed_id, reason, performed_by, performed_by_name)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
+    [
+      scope.tenantId,
+      booking.branch_id,
+      booking.id,
+      type,
+      details.from ?? null,
+      details.to ?? null,
+      details.reason ?? null,
+      scope.userId ?? null,
+      scope.userName ?? null,
+    ],
+  );
+}
+
+async function openAssignment(
+  client: PoolClient,
+  scope: WardScope,
+  booking: { id: string; branch_id: string },
+  bed: { room_id: string; id: string },
+  startedAt: string | null,
+  transferReason: string | null = null,
+) {
+  await client.query(
+    `INSERT INTO bed_assignments
+       (tenant_id, branch_id, booking_id, room_id, bed_id, started_at, transfer_reason, created_by, created_by_name)
+     VALUES ($1, $2, $3, $4, $5, COALESCE($6::timestamptz, NOW()), $7, $8, $9)`,
+    [
+      scope.tenantId,
+      booking.branch_id,
+      booking.id,
+      bed.room_id,
+      bed.id,
+      startedAt,
+      transferReason,
+      scope.userId ?? null,
+      scope.userName ?? null,
+    ],
+  );
+}
+
+/** Ends the booking's bed assignment, which frees the bed. */
+async function closeAssignment(
+  client: PoolClient,
+  scope: WardScope,
+  bookingId: string,
+  reason: 'Transfer' | 'Discharge' | 'Cancel',
+) {
+  await client.query(
+    `UPDATE bed_assignments
+        SET ended_at = GREATEST(NOW(), started_at), end_reason = $2, ended_by_name = $3
+      WHERE booking_id = $1 AND ended_at IS NULL`,
+    [bookingId, reason, scope.userName ?? null],
+  );
+}
+
+function assertAdmittedAlready(booking: LockedBooking, action: string) {
+  if (booking.admission_date.getTime() > Date.now()) {
+    throw new ConflictError(
+      `The admission date is in the future, so the patient cannot be ${action} yet. Correct the admission date first.`,
+    );
+  }
 }
 
 export const bedBookingsService = {
@@ -107,118 +335,384 @@ export const bedBookingsService = {
       filters.bed_id ?? null,
       filters.booking_status ?? null,
       filters.search ?? null,
+      filters.ward_id ?? null,
     ]);
     return rows;
   },
 
-  /** Active patients of the branch, plus patients not assigned to any branch yet. */
+  /** Active patients of the branch (or of no branch yet) who have no open admission. */
   async listPatients(scope: WardScope, branchId: string) {
     const { rows } = await pool.query(
-      `SELECT id, name, phone, COALESCE(patient_code, patient_id) AS patient_code
-         FROM patients
-        WHERE tenant_id = $1
+      `SELECT p.id, p.name, p.phone, p.gender, p.date_of_birth,
+              COALESCE(p.patient_code, p.patient_id) AS patient_code
+         FROM patients p
+        WHERE p.tenant_id = $1
           AND ($2::uuid IS NULL OR $2::uuid = $3::uuid)
-          AND (branch_id = $3 OR branch_id IS NULL)
-          AND status = 'ACTIVE'
-        ORDER BY name`,
+          AND (p.branch_id = $3 OR p.branch_id IS NULL)
+          AND p.status = 'ACTIVE'
+          AND NOT EXISTS (
+            SELECT 1 FROM bed_bookings k
+             WHERE k.patient_id = p.id AND k.booking_status = ANY($4::text[])
+          )
+        ORDER BY p.name`,
+      [scope.tenantId, scope.branchId, branchId, OPEN],
+    );
+    return rows;
+  },
+
+  /** Active doctors of the branch (or of no branch), for the attending doctor. */
+  async listDoctors(scope: WardScope, branchId: string) {
+    const { rows } = await pool.query(
+      `SELECT d.id, d.name, COALESCE(NULLIF(d.specialization, ''), s.name) AS specialization
+         FROM doctors d
+         LEFT JOIN specialties s ON s.id = d.specialty_id
+        WHERE d.tenant_id = $1
+          AND ($2::uuid IS NULL OR $2::uuid = $3::uuid)
+          AND (d.branch_id = $3 OR d.branch_id IS NULL)
+          AND COALESCE(d.is_active, TRUE) AND UPPER(COALESCE(d.status, 'ACTIVE')) = 'ACTIVE'
+        ORDER BY d.name`,
       [scope.tenantId, scope.branchId, branchId],
     );
     return rows;
   },
 
+  /** Admits a patient into a bed now, or adds them to the To Admit list. */
   async createBooking(scope: WardScope, data: CreateBookingInput) {
     const id = await withTransaction(async (client) => {
-      // Locking the room and bed makes a second booking of the same bed wait here,
-      // then fail the status check below.
-      const room = await lockRoom(client, scope, data.room_id);
-      const bed = await lockBed(client, scope, data.bed_id);
-      if (room.branch_id !== data.branch_id) {
-        throw new ValidationError('The selected room does not belong to the selected branch.');
+      const place =
+        data.mode === 'admit'
+          ? await lockFreeBed(client, scope, data.branch_id, data.room_id, data.bed_id)
+          : null;
+      if (!place) await assertBranch(client, scope, data.branch_id);
+      const branchId = place?.room.branch_id ?? data.branch_id;
+      await assertPatient(client, scope, data.patient_id, branchId);
+      await assertDoctor(client, scope, data.attending_doctor_id, branchId);
+
+      const { rows } = await client.query<{ id: string }>(
+        `INSERT INTO bed_bookings
+           (tenant_id, branch_id, patient_id, room_id, bed_id, admission_date, admitted_at, booking_status,
+            admission_type, admission_reason, attending_doctor_id, department, remarks, created_by, created_by_name)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15) RETURNING id`,
+        [
+          scope.tenantId,
+          branchId,
+          data.patient_id,
+          place?.room.id ?? null,
+          place?.bed.id ?? null,
+          data.admission_date,
+          place ? data.admission_date : null,
+          place ? 'Active' : 'Requested',
+          data.admission_type,
+          data.admission_reason,
+          data.attending_doctor_id,
+          data.department,
+          data.remarks,
+          scope.userId ?? null,
+          scope.userName ?? null,
+        ],
+      );
+      const booking = { id: rows[0]!.id, branch_id: branchId };
+      if (place) {
+        await openAssignment(client, scope, booking, place.bed, data.admission_date);
+        await addEvent(client, scope, booking, 'Admitted', {
+          to: place.bed.id,
+          reason: data.admission_reason,
+        });
+      } else {
+        await addEvent(client, scope, booking, 'Requested', {
+          reason: data.admission_reason,
+        });
       }
-      if (bed.room_id !== room.id) {
-        throw new ValidationError('The selected bed does not belong to the selected room.');
-      }
-      if (room.status !== 'Active') {
-        throw new ConflictError('This room is inactive, so its beds cannot be booked.');
-      }
-      if (bed.status !== 'Available') {
-        throw new ConflictError(
-          `This bed is not available (${bed.status}). Please select another bed.`,
+      return booking.id;
+    });
+    return getBooking(scope, id);
+  },
+
+  /**
+   * Corrects an open admission: its details, the patient, and the bed. A waiting patient
+   * given a bed is admitted; an admitted patient's recorded bed is replaced, keeping the
+   * stay's start (a physical move is a transfer).
+   */
+  async updateBooking(scope: WardScope, id: string, data: UpdateBookingInput) {
+    await withTransaction(async (client) => {
+      const booking = await lockBooking(client, scope, id, OPEN, 'edited');
+      await assertDoctor(client, scope, data.attending_doctor_id, booking.branch_id);
+      const waiting = booking.booking_status === 'Requested';
+      const newDate = new Date(data.admission_date);
+
+      const patientChanged =
+        data.patient_id !== undefined && data.patient_id !== booking.patient_id;
+      if (patientChanged) {
+        await assertPatient(client, scope, data.patient_id!, booking.branch_id);
+        await client.query(
+          'UPDATE bed_bookings SET patient_id = $3 WHERE id = $1 AND tenant_id = $2',
+          [id, scope.tenantId, data.patient_id],
         );
       }
 
-      const { rows: patients } = await client.query(
-        `SELECT 1 FROM patients
-          WHERE id = $1 AND tenant_id = $2 AND (branch_id = $3 OR branch_id IS NULL) AND status = 'ACTIVE'`,
-        [data.patient_id, scope.tenantId, room.branch_id],
-      );
-      if (patients.length === 0) {
-        throw new ValidationError('Please select an active patient of this branch.');
+      const bedChanged = data.bed_id !== undefined && data.bed_id !== booking.bed_id;
+      if (bedChanged && !waiting && !data.bed_change_reason) {
+        throw new ValidationError('Please give the reason for the bed change.');
+      }
+      const place = bedChanged
+        ? await lockFreeBed(client, scope, booking.branch_id, data.room_id!, data.bed_id!)
+        : null;
+
+      if (waiting && place) {
+        // Admitted straight from the edit form.
+        await client.query(
+          `UPDATE bed_bookings SET booking_status = 'Active', room_id = $3, bed_id = $4
+            WHERE id = $1 AND tenant_id = $2`,
+          [id, scope.tenantId, place.bed.room_id, place.bed.id],
+        );
+        await openAssignment(client, scope, booking, place.bed, data.admission_date);
+        await addEvent(client, scope, booking, 'Admitted', { to: place.bed.id });
+      } else if (place) {
+        // The wrong bed was recorded: the open stay moves to the right one, same start.
+        await client.query(
+          `UPDATE bed_assignments SET room_id = $2, bed_id = $3
+            WHERE booking_id = $1 AND ended_at IS NULL`,
+          [id, place.bed.room_id, place.bed.id],
+        );
+        await client.query(
+          'UPDATE bed_bookings SET room_id = $3, bed_id = $4 WHERE id = $1 AND tenant_id = $2',
+          [id, scope.tenantId, place.bed.room_id, place.bed.id],
+        );
       }
 
-      const { rows } = await client.query<{ id: string }>(
-        `INSERT INTO bed_bookings (tenant_id, branch_id, patient_id, room_id, bed_id, admission_date, remarks)
-         VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING id`,
+      const admitted = !waiting || place !== null;
+
+      if (!waiting) {
+        // The admission date starts the first bed assignment, so it must stay before
+        // the first transfer and the planned discharge.
+        const { rows } = await client.query<{ id: string; ended_at: Date | null }>(
+          `SELECT id, ended_at FROM bed_assignments WHERE booking_id = $1
+            ORDER BY started_at, created_at LIMIT 1`,
+          [id],
+        );
+        const first = rows[0];
+        if (first?.ended_at && newDate > first.ended_at) {
+          throw new ValidationError('The admission date must be before the first bed transfer.');
+        }
+        if (booking.discharge_planned_date && newDate > booking.discharge_planned_date) {
+          throw new ValidationError(
+            'The admission date must be before the planned discharge date.',
+          );
+        }
+        if (first) {
+          await client.query('UPDATE bed_assignments SET started_at = $2 WHERE id = $1', [
+            first.id,
+            data.admission_date,
+          ]);
+        }
+      }
+
+      await client.query(
+        `UPDATE bed_bookings
+            SET admission_date = $3, admitted_at = CASE WHEN $4::boolean THEN $3::timestamptz END,
+                admission_type = $5, admission_reason = $6, attending_doctor_id = $7, department = $8,
+                remarks = $9, updated_at = NOW()
+          WHERE id = $1 AND tenant_id = $2`,
         [
+          id,
           scope.tenantId,
-          room.branch_id,
-          data.patient_id,
-          room.id,
-          bed.id,
           data.admission_date,
+          admitted,
+          data.admission_type,
+          data.admission_reason,
+          data.attending_doctor_id,
+          data.department,
           data.remarks,
         ],
       );
-      await client.query(`UPDATE beds SET status = 'Occupied', updated_at = NOW() WHERE id = $1`, [
-        bed.id,
-      ]);
-      return rows[0]!.id;
+      const corrections = [
+        patientChanged && 'Patient corrected',
+        place && !waiting && `Bed corrected: ${data.bed_change_reason}`,
+      ].filter(Boolean);
+      await addEvent(client, scope, booking, 'Edited', {
+        ...(place && !waiting ? { from: booking.bed_id, to: place.bed.id } : {}),
+        reason: corrections.length ? corrections.join('. ') : null,
+      });
     });
     return getBooking(scope, id);
   },
 
-  async updateBooking(scope: WardScope, id: string, data: UpdateBookingInput) {
+  /** Puts a patient from the To Admit list in a bed. */
+  async admitBooking(scope: WardScope, id: string, data: AdmitInput) {
     await withTransaction(async (client) => {
-      await lockActiveBooking(client, scope, id, 'edited');
-      await client.query(
-        `UPDATE bed_bookings SET admission_date = $3, remarks = $4, updated_at = NOW()
-          WHERE id = $1 AND tenant_id = $2`,
-        [id, scope.tenantId, data.admission_date, data.remarks],
+      const booking = await lockBooking(client, scope, id, ['Requested'], 'admitted');
+      const { bed } = await lockFreeBed(
+        client,
+        scope,
+        booking.branch_id,
+        data.room_id,
+        data.bed_id,
       );
+      await client.query(
+        `UPDATE bed_bookings
+            SET booking_status = 'Active', room_id = $3, bed_id = $4, admission_date = $5,
+                admitted_at = $5, updated_at = NOW()
+          WHERE id = $1 AND tenant_id = $2`,
+        [id, scope.tenantId, bed.room_id, bed.id, data.admission_date],
+      );
+      await openAssignment(client, scope, booking, bed, data.admission_date);
+      await addEvent(client, scope, booking, 'Admitted', { to: bed.id });
     });
     return getBooking(scope, id);
   },
 
-  async dischargeBooking(scope: WardScope, id: string) {
+  /** Moves an admitted patient to another bed of the branch; the admission stays the same. */
+  async transferBooking(scope: WardScope, id: string, data: TransferInput) {
     await withTransaction(async (client) => {
-      const booking = await lockActiveBooking(client, scope, id, 'discharged');
-      if (booking.admission_date.getTime() > Date.now()) {
+      const booking = await lockBooking(client, scope, id, IN_BED, 'transferred');
+      if (data.bed_id === booking.bed_id) {
+        throw new ValidationError('The patient is already in this bed. Please select another bed.');
+      }
+      assertAdmittedAlready(booking, 'transferred');
+      const { bed } = await lockFreeBed(
+        client,
+        scope,
+        booking.branch_id,
+        data.room_id,
+        data.bed_id,
+      );
+
+      await closeAssignment(client, scope, id, 'Transfer');
+      await openAssignment(client, scope, booking, bed, null, data.reason);
+      await client.query(
+        `UPDATE bed_bookings SET room_id = $3, bed_id = $4, updated_at = NOW()
+          WHERE id = $1 AND tenant_id = $2`,
+        [id, scope.tenantId, bed.room_id, bed.id],
+      );
+      await addEvent(client, scope, booking, 'Transferred', {
+        from: booking.bed_id,
+        to: bed.id,
+        reason: data.reason,
+      });
+    });
+    return getBooking(scope, id);
+  },
+
+  /** Starts the discharge. The patient keeps the bed until the discharge is completed. */
+  async requestDischarge(scope: WardScope, id: string, data: DischargeRequestInput) {
+    await withTransaction(async (client) => {
+      const booking = await lockBooking(client, scope, id, ['Active'], 'sent for discharge');
+      if (new Date(data.planned_date) < booking.admission_date) {
+        throw new ValidationError('The planned discharge date must be after the admission date.');
+      }
+      await client.query(
+        `UPDATE bed_bookings
+            SET booking_status = 'DischargeRequested', discharge_requested_at = NOW(),
+                discharge_planned_date = $3, discharge_reason = $4, discharge_requested_by_name = $5,
+                updated_at = NOW()
+          WHERE id = $1 AND tenant_id = $2`,
+        [id, scope.tenantId, data.planned_date, data.reason, scope.userName ?? null],
+      );
+      await addEvent(client, scope, booking, 'DischargeRequested', {
+        reason: data.reason,
+      });
+    });
+    return getBooking(scope, id);
+  },
+
+  /** Takes the patient back off the To Discharge list. */
+  async withdrawDischargeRequest(scope: WardScope, id: string) {
+    await withTransaction(async (client) => {
+      const booking = await lockBooking(
+        client,
+        scope,
+        id,
+        ['DischargeRequested'],
+        'taken off the discharge list',
+      );
+      await client.query(
+        `UPDATE bed_bookings
+            SET booking_status = 'Active', discharge_requested_at = NULL, discharge_planned_date = NULL,
+                discharge_reason = NULL, discharge_requested_by_name = NULL, updated_at = NOW()
+          WHERE id = $1 AND tenant_id = $2`,
+        [id, scope.tenantId],
+      );
+      await addEvent(client, scope, booking, 'DischargeRequestWithdrawn');
+    });
+    return getBooking(scope, id);
+  },
+
+  /** Completes a requested discharge and frees the bed. */
+  async dischargeBooking(scope: WardScope, id: string, data: DischargeInput) {
+    await withTransaction(async (client) => {
+      const booking = await lockBooking(client, scope, id, IN_BED, 'discharged');
+      if (booking.booking_status !== 'DischargeRequested') {
         throw new ConflictError(
-          'The admission date is in the future. Cancel the booking or correct the admission date first.',
+          'Request the discharge first; the patient then appears in To Discharge.',
         );
       }
+      assertAdmittedAlready(booking, 'discharged');
       // GREATEST covers a small clock difference between this server and the database.
       await client.query(
         `UPDATE bed_bookings
-            SET booking_status = 'Discharged', discharge_date = GREATEST(NOW(), admission_date), updated_at = NOW()
+            SET booking_status = 'Discharged', discharge_date = GREATEST(NOW(), admission_date),
+                discharge_notes = $3, updated_at = NOW()
           WHERE id = $1 AND tenant_id = $2`,
-        [id, scope.tenantId],
+        [id, scope.tenantId, data.notes],
       );
-      await releaseBed(client, booking.bed_id);
+      await closeAssignment(client, scope, id, 'Discharge');
+      await addEvent(client, scope, booking, 'Discharged', {
+        from: booking.bed_id,
+        reason: data.notes,
+      });
     });
     return getBooking(scope, id);
   },
 
-  async cancelBooking(scope: WardScope, id: string) {
+  /** Cancels an admission request that has no bed yet. */
+  async cancelBooking(scope: WardScope, id: string, reason: string) {
     await withTransaction(async (client) => {
-      const booking = await lockActiveBooking(client, scope, id, 'cancelled');
+      const booking = await lockBooking(client, scope, id, OPEN, 'cancelled');
+      if (booking.booking_status !== 'Requested') {
+        throw new ConflictError(
+          'This patient is already admitted. Discharge them, or use "Cancel admission" if they were admitted by mistake.',
+        );
+      }
       await client.query(
-        `UPDATE bed_bookings SET booking_status = 'Cancelled', updated_at = NOW()
+        `UPDATE bed_bookings
+            SET booking_status = 'Cancelled', cancel_reason = $3, cancelled_at = NOW(),
+                cancelled_by_name = $4, updated_at = NOW()
           WHERE id = $1 AND tenant_id = $2`,
-        [id, scope.tenantId],
+        [id, scope.tenantId, reason, scope.userName ?? null],
       );
-      await releaseBed(client, booking.bed_id);
+      await addEvent(client, scope, booking, 'Cancelled', { reason });
     });
     return getBooking(scope, id);
+  },
+
+  /** Undoes an admission entered by mistake: the admission is cancelled and the bed freed. */
+  async cancelAdmission(scope: WardScope, id: string, reason: string) {
+    await withTransaction(async (client) => {
+      const booking = await lockBooking(client, scope, id, IN_BED, 'cancelled');
+      await client.query(
+        `UPDATE bed_bookings
+            SET booking_status = 'Cancelled', cancel_reason = $3, cancelled_at = NOW(),
+                cancelled_by_name = $4, discharge_requested_at = NULL, discharge_planned_date = NULL,
+                discharge_reason = NULL, discharge_requested_by_name = NULL, updated_at = NOW()
+          WHERE id = $1 AND tenant_id = $2`,
+        [id, scope.tenantId, reason, scope.userName ?? null],
+      );
+      await closeAssignment(client, scope, id, 'Cancel');
+      await addEvent(client, scope, booking, 'Cancelled', {
+        from: booking.bed_id,
+        reason,
+      });
+    });
+    return getBooking(scope, id);
+  },
+
+  /** What happened to the admission, and which beds it held. */
+  async getHistory(scope: WardScope, id: string) {
+    await getBooking(scope, id);
+    const [events, assignments] = await Promise.all([
+      pool.query(HISTORY_EVENTS, [id, scope.tenantId]),
+      pool.query(HISTORY_ASSIGNMENTS, [id, scope.tenantId]),
+    ]);
+    return { events: events.rows, assignments: assignments.rows };
   },
 };

@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { Readable } from 'node:stream';
 import type { Request, Response } from 'express';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
@@ -81,6 +82,7 @@ import {
 } from '@/modules/prescription_templates/prescription_templates.service.js';
 import { prescriptionsRouter } from '@/modules/prescriptions/prescriptions.routes.js';
 import { prescriptionsService } from '@/modules/prescriptions/prescriptions.service.js';
+import { s3Service } from '@/modules/s3/s3.service.js';
 
 async function dispatchRouter(options: {
   method: 'GET' | 'POST';
@@ -324,18 +326,18 @@ describe('PDF rendering security controls', () => {
       expect(result).toBeNull();
     });
 
-    it('allows valid image files strictly inside uploads/ and valid data:image URLs', async () => {
-      const uploadsDir = path.resolve(process.cwd(), 'uploads');
-      fs.mkdirSync(uploadsDir, { recursive: true });
-      const pngFile = path.join(uploadsDir, 'logo-test-safe.png');
+    // Files are kept in S3 only; a saved /uploads/... path is read from S3, never from disk.
+    it('allows stored images from S3 and valid data:image URLs', async () => {
       const pngBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47]);
-      fs.writeFileSync(pngFile, pngBytes);
-      createdTempFiles.push(pngFile);
+      vi.mocked(s3Service.getObjectStream).mockResolvedValueOnce({
+        stream: Readable.from([pngBytes]),
+        contentType: 'image/png',
+      } as never);
 
-      const fromDisk = await PrescriptionTemplatesService.resolveImageBuffer('logo-test-safe.png');
-      expect(fromDisk).not.toBeNull();
-      expect(fromDisk?.mimeType).toBe('image/png');
-      expect(fromDisk?.buffer.equals(pngBytes)).toBe(true);
+      const fromStorage = await PrescriptionTemplatesService.resolveImageBuffer('/uploads/logo-test-safe.png');
+      expect(fromStorage).not.toBeNull();
+      expect(fromStorage?.mimeType).toBe('image/png');
+      expect(fromStorage?.buffer.equals(pngBytes)).toBe(true);
 
       const fromDataUrl = await PrescriptionTemplatesService.resolveImageBuffer(
         'data:image/png;base64,iVBORw0KGgo=',

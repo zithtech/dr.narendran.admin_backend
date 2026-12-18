@@ -67,6 +67,13 @@ export async function proxyImage(req: Request, res: Response): Promise<void> {
     rawUrl = inner.trim();
   }
 
+  // A reference that tries to leave its folder is refused outright, rather than
+  // normalised into some other key and looked up.
+  if (isTraversalAttempt(rawUrl)) {
+    res.status(400).send('Invalid file reference.');
+    return;
+  }
+
   // An absolute URL must be http(s) and one of ours: a storage URL that maps to
   // a key, or an old /uploads link. Nothing else is looked up, let alone fetched.
   if (
@@ -96,6 +103,17 @@ export async function proxyImage(req: Request, res: Response): Promise<void> {
     return;
   }
   res.status(404).send('Image not found');
+}
+
+/**
+ * `.` or `..` path segments, backslashes (Windows and UNC paths) or a NUL byte
+ * in the path part of a reference. The query string of a signed link is not
+ * checked: it is S3's to interpret.
+ */
+function isTraversalAttempt(reference: string): boolean {
+  const path = reference.split('?')[0] ?? '';
+  if (/[\\\0]/.test(path)) return true;
+  return path.split('/').some((segment) => segment === '.' || segment === '..');
 }
 
 /** Streams a presigned object from our bucket. Caller has checked the host. */

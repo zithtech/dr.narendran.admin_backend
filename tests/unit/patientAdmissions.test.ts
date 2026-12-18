@@ -1,18 +1,18 @@
-import type { Request, Response } from 'express';
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import type {Request, Response} from 'express';
+import {beforeEach, describe, expect, it, vi} from 'vitest';
 
-const { query, listPatientAdmissions } = vi.hoisted(() => ({
+const {query, listPatientAdmissions} = vi.hoisted(() => ({
   query: vi.fn(),
   listPatientAdmissions: vi.fn(),
 }));
 
-vi.mock('@/db/pool.js', () => ({ pool: { query, connect: vi.fn() } }));
+vi.mock('@/db/pool.js', () => ({pool: {query, connect: vi.fn()}}));
 vi.mock('@/modules/bed_bookings/bed_bookings.service.js', () => ({
-  bedBookingsService: { listPatientAdmissions },
+  bedBookingsService: {listPatientAdmissions},
 }));
 
-import { ForbiddenError } from '@/http/errors.js';
-import { patientPortalController } from '@/modules/patient_portal/patient_portal.controller.js';
+import {ForbiddenError} from '@/http/errors.js';
+import {patientPortalController} from '@/modules/patient_portal/patient_portal.controller.js';
 import {
   admissionNumber,
   patientAdmissionsService,
@@ -111,24 +111,28 @@ beforeEach(() => {
 describe('my admission', () => {
   it('reads only the patient record linked to the login', async () => {
     query.mockResolvedValue({
-      rows: [{ id: 'p1', tenant_id: TENANT, name: 'Asha', patient_code: 'PAT1' }],
+      rows: [{id: 'p1', tenant_id: TENANT, name: 'Asha', patient_code: 'PAT1'}],
     });
     listPatientAdmissions.mockResolvedValue([]);
     const result = await patientAdmissionsService.getMyAdmissions(USER);
 
     expect(query.mock.calls[0]![1]).toEqual([USER]);
-    expect(query.mock.calls[0]![0]).toContain('WHERE user_account_id = $1 OR id = $1');
+    expect(query.mock.calls[0]![0]).toContain(
+      'WHERE user_account_id = $1 OR id = $1',
+    );
     expect(listPatientAdmissions).toHaveBeenCalledWith(TENANT, 'p1');
     expect(result).toEqual({
-      patient: { name: 'Asha', patient_code: 'PAT1' },
+      patient: {name: 'Asha', patient_code: 'PAT1'},
       current: null,
       history: [],
     });
   });
 
   it('shows nothing to a login with no patient record', async () => {
-    query.mockResolvedValue({ rows: [] });
-    await expect(patientAdmissionsService.getMyAdmissions(USER)).resolves.toEqual({
+    query.mockResolvedValue({rows: []});
+    await expect(
+      patientAdmissionsService.getMyAdmissions(USER),
+    ).resolves.toEqual({
       patient: null,
       current: null,
       history: [],
@@ -138,7 +142,7 @@ describe('my admission', () => {
 
   it('splits the open admission from earlier ones, with transfers and bed stays', async () => {
     query.mockResolvedValue({
-      rows: [{ id: 'p1', tenant_id: TENANT, name: 'Asha', patient_code: 'PAT1' }],
+      rows: [{id: 'p1', tenant_id: TENANT, name: 'Asha', patient_code: 'PAT1'}],
     });
     listPatientAdmissions.mockResolvedValue([
       booking({
@@ -152,7 +156,8 @@ describe('my admission', () => {
       }),
       booking(),
     ]);
-    const { current, history } = await patientAdmissionsService.getMyAdmissions(USER);
+    const {current, history} =
+      await patientAdmissionsService.getMyAdmissions(USER);
 
     expect(current).toMatchObject({
       admission_number: 'ADM-316C988F',
@@ -160,7 +165,7 @@ describe('my admission', () => {
       room: '102 · ICU room',
       bed: 'B3',
       attending_doctor_name: 'Dr. Rao',
-      assigned_nurse: { name: 'Meena', role: 'Senior Nurse' },
+      assigned_nurse: {name: 'Meena', role: 'Senior Nurse'},
     });
     // The nurse's contact details stay with the hospital.
     expect(JSON.stringify(current)).not.toContain('9876500000');
@@ -169,26 +174,29 @@ describe('my admission', () => {
         id: 'e2',
         at: at('2026-12-11T09:00:00Z'),
         reason: 'Needs oxygen',
-        from: { ward: 'General Ward', room: '101', bed: 'B1' },
-        to: { ward: 'General Ward', room: '102', bed: 'B3' },
+        from: {ward: 'General Ward', room: '101', bed: 'B1'},
+        to: {ward: 'General Ward', room: '102', bed: 'B3'},
       },
     ]);
-    expect(current!.bed_stays.map((s) => s.bed)).toEqual(['B1', 'B3']);
+    expect(current!.bed_stays.map(s => s.bed)).toEqual(['B1', 'B3']);
     expect(history).toHaveLength(1);
     expect(history[0]).toMatchObject({
       status_label: 'Discharged',
-      discharge: { reason: 'Recovered', discharged_at: at('2026-11-05T10:00:00Z') },
+      discharge: {
+        reason: 'Recovered',
+        discharged_at: at('2026-11-05T10:00:00Z'),
+      },
     });
 
     // Staff-only details are not sent to the patient.
-    const sent = JSON.stringify({ current, history });
+    const sent = JSON.stringify({current, history});
     expect(sent).not.toContain('Difficult family');
     expect(sent).not.toContain('Nurse Mala');
   });
 
   it('keeps a scheduled discharge open, with the patient still in the bed', async () => {
     query.mockResolvedValue({
-      rows: [{ id: 'p1', tenant_id: TENANT, name: 'Asha', patient_code: 'PAT1' }],
+      rows: [{id: 'p1', tenant_id: TENANT, name: 'Asha', patient_code: 'PAT1'}],
     });
     listPatientAdmissions.mockResolvedValue([
       booking({
@@ -198,35 +206,57 @@ describe('my admission', () => {
         discharge_reason: 'Recovering well',
       }),
     ]);
-    const { current, history } = await patientAdmissionsService.getMyAdmissions(USER);
+    const {current, history} =
+      await patientAdmissionsService.getMyAdmissions(USER);
     expect(current).toMatchObject({
       status_label: 'Discharge scheduled',
       bed: 'B3',
-      discharge: { planned_date: at('2026-12-13T10:00:00Z'), discharged_at: null },
+      discharge: {
+        planned_date: at('2026-12-13T10:00:00Z'),
+        discharged_at: null,
+      },
     });
     expect(history).toEqual([]);
   });
 
-  it('gives each admission a stable short number', () => {
-    expect(admissionNumber('316c988f-1234-4000-8000-000000000001')).toBe('ADM-316C988F');
+  it('shows the admission number the hospital gave the admission', async () => {
+    query.mockResolvedValue({
+      rows: [{id: 'p1', tenant_id: TENANT, name: 'Asha', patient_code: 'PAT1'}],
+    });
+    listPatientAdmissions.mockResolvedValue([
+      booking({admission_number: 'ADM-2026-00007'}),
+    ]);
+    const {current} = await patientAdmissionsService.getMyAdmissions(USER);
+    expect(current?.admission_number).toBe('ADM-2026-00007');
+  });
+
+  it('falls back to a stable short number for an admission not yet numbered', () => {
+    expect(admissionNumber('316c988f-1234-4000-8000-000000000001')).toBe(
+      'ADM-316C988F',
+    );
   });
 
   it('is only for patient logins, whose own record it reads', async () => {
-    const res = { json: vi.fn(), setHeader: vi.fn() } as unknown as Response;
-    const staff = { user: { id: 'staff1', role: 'admin', rbacRole: 'Nurse' } } as Request;
-    await expect(patientPortalController.getMyAdmissions(staff, res)).rejects.toThrow(
-      ForbiddenError,
-    );
+    const res = {json: vi.fn(), setHeader: vi.fn()} as unknown as Response;
+    const staff = {
+      user: {id: 'staff1', role: 'admin', rbacRole: 'Nurse'},
+    } as Request;
+    await expect(
+      patientPortalController.getMyAdmissions(staff, res),
+    ).rejects.toThrow(ForbiddenError);
 
-    query.mockResolvedValue({ rows: [] });
+    query.mockResolvedValue({rows: []});
     // A patient id in the request is ignored: the login decides whose admissions are read.
     const patient = {
-      user: { id: USER, role: 'patient', rbacRole: 'Patient' },
-      query: { patient_id: 'someone-else' },
-      params: { id: 'someone-else' },
+      user: {id: USER, role: 'patient', rbacRole: 'Patient'},
+      query: {patient_id: 'someone-else'},
+      params: {id: 'someone-else'},
     } as unknown as Request;
     await patientPortalController.getMyAdmissions(patient, res);
     expect(query.mock.calls[0]![1]).toEqual([USER]);
-    expect(res.setHeader).toHaveBeenCalledWith('Cache-Control', 'private, no-store');
+    expect(res.setHeader).toHaveBeenCalledWith(
+      'Cache-Control',
+      'private, no-store',
+    );
   });
 });

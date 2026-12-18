@@ -1,20 +1,21 @@
-import type { Request } from 'express';
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import type {Request} from 'express';
+import {beforeEach, describe, expect, it, vi} from 'vitest';
 
 const db = vi.hoisted(() => ({
   /** Replies by the first matching SQL fragment; anything else returns no rows. */
   replies: [] as [fragment: string, rows: unknown[]][],
-  calls: [] as { sql: string; params: unknown[] }[],
+  calls: [] as {sql: string; params: unknown[]}[],
 }));
 
 vi.mock('@/db/pool.js', () => {
   const query = vi.fn((sql: string, params: unknown[] = []) => {
-    db.calls.push({ sql, params });
-    const rows = db.replies.find(([fragment]) => sql.includes(fragment))?.[1] ?? [];
-    return Promise.resolve({ rows, rowCount: rows.length });
+    db.calls.push({sql, params});
+    const rows =
+      db.replies.find(([fragment]) => sql.includes(fragment))?.[1] ?? [];
+    return Promise.resolve({rows, rowCount: rows.length});
   });
   return {
-    pool: { query, connect: () => Promise.resolve({ query, release: vi.fn() }) },
+    pool: {query, connect: () => Promise.resolve({query, release: vi.fn()})},
   };
 });
 
@@ -24,14 +25,14 @@ import {
   transferSchema,
   updateBookingSchema,
 } from '@/modules/bed_bookings/bed_bookings.schema.js';
-import { bedBookingsService } from '@/modules/bed_bookings/bed_bookings.service.js';
-import { bedTypesService } from '@/modules/beds/bedCatalog.js';
-import { bedSchema } from '@/modules/beds/beds.schema.js';
-import { bedsService } from '@/modules/beds/beds.service.js';
-import { roomSchema } from '@/modules/rooms/rooms.schema.js';
-import { roomsService } from '@/modules/rooms/rooms.service.js';
-import { getWardScope, wardDatabaseError } from '@/modules/rooms/wardAccess.js';
-import { wardsService } from '@/modules/wards/wards.service.js';
+import {bedBookingsService} from '@/modules/bed_bookings/bed_bookings.service.js';
+import {bedTypesService} from '@/modules/beds/bedCatalog.js';
+import {bedSchema} from '@/modules/beds/beds.schema.js';
+import {bedsService} from '@/modules/beds/beds.service.js';
+import {roomSchema} from '@/modules/rooms/rooms.schema.js';
+import {roomsService} from '@/modules/rooms/rooms.service.js';
+import {getWardScope, wardDatabaseError} from '@/modules/rooms/wardAccess.js';
+import {wardsService} from '@/modules/wards/wards.service.js';
 
 const HOSPITAL = '88888888-8888-4888-8888-888888888888';
 const DB_TENANT = '99999999-9999-4999-8999-999999999999';
@@ -85,8 +86,10 @@ const booking = (over: Record<string, unknown> = {}) => ({
   discharge_planned_date: null,
   ...over,
 });
-const ran = (fragment: string) => db.calls.some(({ sql }) => sql.includes(fragment));
-const call = (fragment: string) => db.calls.find(({ sql }) => sql.includes(fragment));
+const ran = (fragment: string) =>
+  db.calls.some(({sql}) => sql.includes(fragment));
+const call = (fragment: string) =>
+  db.calls.find(({sql}) => sql.includes(fragment));
 
 const LOCK_ROOM = 'FOR UPDATE OF r';
 const LOCK_BED = 'SELECT d.id, d.branch_id, d.room_id, d.status';
@@ -102,11 +105,13 @@ beforeEach(() => {
 
 describe('ward scope', () => {
   const request = (role: string) =>
-    ({ user: { id: 'u1', email: 'e', role } }) as unknown as Request;
-  const who = { userId: 'u1', userName: 'a@x.test' };
+    ({user: {id: 'u1', email: 'e', role}}) as unknown as Request;
+  const who = {userId: 'u1', userName: 'a@x.test'};
 
   it('reads the tenant from the account, never from the request', async () => {
-    db.replies = [['FROM user_accounts', [{ tenant_id: TENANT, username: 'a@x.test' }]]];
+    db.replies = [
+      ['FROM user_accounts', [{tenant_id: TENANT, username: 'a@x.test'}]],
+    ];
     await expect(getWardScope(request('admin'))).resolves.toEqual({
       tenantId: TENANT,
       branchId: null,
@@ -116,8 +121,11 @@ describe('ward scope', () => {
 
   it('limits a staff login to the branch on its profile, and records the name', async () => {
     db.replies = [
-      ['FROM user_accounts', [{ tenant_id: TENANT, username: 'a@x.test', display_name: 'Asha K' }]],
-      ['FROM hospital_staff', [{ branch_id: BRANCH }]],
+      [
+        'FROM user_accounts',
+        [{tenant_id: TENANT, username: 'a@x.test', display_name: 'Asha K'}],
+      ],
+      ['FROM hospital_staff', [{branch_id: BRANCH}]],
     ];
     await expect(getWardScope(request('patient'))).resolves.toEqual({
       tenantId: TENANT,
@@ -135,7 +143,7 @@ describe('ward scope', () => {
     };
     db.replies = [
       ['FROM user_accounts', [account]],
-      ['current_database()', [{ id: DB_TENANT }]],
+      ['current_database()', [{id: DB_TENANT}]],
     ];
     await expect(getWardScope(request('admin'))).resolves.toEqual({
       tenantId: DB_TENANT,
@@ -171,24 +179,42 @@ describe('validation', () => {
       capacity: 4,
       status: 'Active',
     });
-    for (const field of ['hospital_id', 'ward_id', 'room_type', 'capacity', 'layout_rows']) {
-      expect(roomSchema.safeParse({ ...validRoom, [field]: undefined }).success).toBe(false);
+    for (const field of [
+      'hospital_id',
+      'ward_id',
+      'room_type',
+      'capacity',
+      'layout_rows',
+    ]) {
+      expect(
+        roomSchema.safeParse({...validRoom, [field]: undefined}).success,
+      ).toBe(false);
     }
-    expect(roomSchema.safeParse({ ...validRoom, room_number: ' ' }).success).toBe(false);
-    expect(roomSchema.safeParse({ ...validRoom, floor: ' ' }).success).toBe(false);
-    expect(roomSchema.safeParse({ ...validRoom, floor: undefined }).success).toBe(false);
-    // The description was removed from rooms: one still sent is dropped, not saved.
-    expect(roomSchema.parse({ ...validRoom, description: 'Old note' })).not.toHaveProperty(
-      'description',
+    expect(roomSchema.safeParse({...validRoom, room_number: ' '}).success).toBe(
+      false,
     );
-    expect(roomSchema.safeParse({ ...validRoom, capacity: 0 }).success).toBe(false);
+    expect(roomSchema.safeParse({...validRoom, floor: ' '}).success).toBe(
+      false,
+    );
+    expect(roomSchema.safeParse({...validRoom, floor: undefined}).success).toBe(
+      false,
+    );
+    // The description was removed from rooms: one still sent is dropped, not saved.
+    expect(
+      roomSchema.parse({...validRoom, description: 'Old note'}),
+    ).not.toHaveProperty('description');
+    expect(roomSchema.safeParse({...validRoom, capacity: 0}).success).toBe(
+      false,
+    );
   });
 
   it('needs a layout with exactly one position per bed of the capacity', () => {
     for (const capacity of [3, 5]) {
-      const wrong = roomSchema.safeParse({ ...validRoom, capacity });
+      const wrong = roomSchema.safeParse({...validRoom, capacity});
       expect(wrong.success).toBe(false);
-      expect(wrong.error?.issues[0]?.message).toContain('exactly as many positions');
+      expect(wrong.error?.issues[0]?.message).toContain(
+        'exactly as many positions',
+      );
     }
   });
 
@@ -210,15 +236,23 @@ describe('validation', () => {
       layout_columns: 1,
     };
     expect(roomSchema.safeParse(privateRoom).success).toBe(true);
-    const twoBeds = roomSchema.safeParse({ ...privateRoom, capacity: 2, layout_columns: 2 });
-    expect(twoBeds.error?.issues[0]?.message).toBe('A Private room holds exactly 1 bed.');
+    const twoBeds = roomSchema.safeParse({
+      ...privateRoom,
+      capacity: 2,
+      layout_columns: 2,
+    });
+    expect(twoBeds.error?.issues[0]?.message).toBe(
+      'A Private room holds exactly 1 bed.',
+    );
     const bigIcu = roomSchema.safeParse({
       ...validRoom,
       capacity: 21,
       layout_rows: 3,
       layout_columns: 7,
     });
-    expect(bigIcu.error?.issues[0]?.message).toBe('An ICU room holds 1 to 20 beds.');
+    expect(bigIcu.error?.issues[0]?.message).toBe(
+      'An ICU room holds 1 to 20 beds.',
+    );
   });
 
   it('requires a room and a position for a bed, and only takes Active / Inactive', () => {
@@ -229,19 +263,21 @@ describe('validation', () => {
         column_position: 1,
       }).success,
     ).toBe(false);
-    expect(bedSchema.safeParse({ room_id: ROOM, bed_number: '1' }).success).toBe(false);
+    expect(bedSchema.safeParse({room_id: ROOM, bed_number: '1'}).success).toBe(
+      false,
+    );
     const valid = {
       room_id: ROOM,
       bed_number: '1',
       row_position: 1,
       column_position: 2,
     };
-    expect(bedSchema.parse({ ...valid, tag_ids: [WARD, WARD] })).toMatchObject({
+    expect(bedSchema.parse({...valid, tag_ids: [WARD, WARD]})).toMatchObject({
       status: 'Active',
       tag_ids: [WARD],
     });
     for (const status of ['Occupied', 'Available', 'Maintenance']) {
-      expect(bedSchema.safeParse({ ...valid, status }).success).toBe(false);
+      expect(bedSchema.safeParse({...valid, status}).success).toBe(false);
     }
   });
 
@@ -253,11 +289,17 @@ describe('validation', () => {
       patient_id: PATIENT,
       branch_id: OTHER_BRANCH,
     });
-    expect(parsed).toMatchObject({ room_id: ROOM, bed_id: BED, patient_id: PATIENT });
+    expect(parsed).toMatchObject({
+      room_id: ROOM,
+      bed_id: BED,
+      patient_id: PATIENT,
+    });
     expect(parsed).not.toHaveProperty('branch_id');
     expect(
-      updateBookingSchema.safeParse({ admission_date: '2026-12-11T10:00:00Z', bed_id: BED })
-        .success,
+      updateBookingSchema.safeParse({
+        admission_date: '2026-12-11T10:00:00Z',
+        bed_id: BED,
+      }).success,
     ).toBe(false);
   });
 
@@ -268,8 +310,8 @@ describe('validation', () => {
       room_id: ROOM,
       bed_id: BED,
     };
-    const admissionDate = { admission_date: '2026-12-11T10:00:00Z' };
-    expect(createBookingInput.parse({ ...old, ...admissionDate })).toMatchObject({
+    const admissionDate = {admission_date: '2026-12-11T10:00:00Z'};
+    expect(createBookingInput.parse({...old, ...admissionDate})).toMatchObject({
       mode: 'admit',
     });
     expect(
@@ -286,7 +328,7 @@ describe('validation', () => {
         branch_id: BRANCH,
         ...admissionDate,
       }),
-    ).toMatchObject({ mode: 'request' });
+    ).toMatchObject({mode: 'request'});
   });
 
   it('takes an admission date range whose To is not before its From', () => {
@@ -297,8 +339,11 @@ describe('validation', () => {
       admission_date: '2026-12-11T10:00:00Z',
     };
     expect(
-      createBookingInput.parse({ ...base, discharge_planned_date: '2026-12-14T18:29:59Z' }),
-    ).toMatchObject({ discharge_planned_date: '2026-12-14T18:29:59Z' });
+      createBookingInput.parse({
+        ...base,
+        discharge_planned_date: '2026-12-14T18:29:59Z',
+      }),
+    ).toMatchObject({discharge_planned_date: '2026-12-14T18:29:59Z'});
     const early = createBookingInput.safeParse({
       ...base,
       discharge_planned_date: '2026-12-10T10:00:00Z',
@@ -316,9 +361,10 @@ describe('validation', () => {
   });
 
   it('needs a reason to transfer or cancel', () => {
-    expect(transferSchema.safeParse({ room_id: ROOM, bed_id: BED, reason: ' ' }).success).toBe(
-      false,
-    );
+    expect(
+      transferSchema.safeParse({room_id: ROOM, bed_id: BED, reason: ' '})
+        .success,
+    ).toBe(false);
     expect(cancelSchema.safeParse({}).success).toBe(false);
   });
 });
@@ -326,17 +372,25 @@ describe('validation', () => {
 describe('wards', () => {
   it('cannot be deleted while it has rooms', async () => {
     db.replies = [
-      ['FROM wards\n      WHERE id = $1', [{ id: WARD, branch_id: BRANCH, status: 'Active' }]],
-      ['AS rooms', [{ rooms: 1, occupied: 0 }]],
+      [
+        'FROM wards\n      WHERE id = $1',
+        [{id: WARD, branch_id: BRANCH, status: 'Active'}],
+      ],
+      ['AS rooms', [{rooms: 1, occupied: 0}]],
     ];
-    await expect(wardsService.deleteWard(scope, WARD)).rejects.toThrow('has rooms');
+    await expect(wardsService.deleteWard(scope, WARD)).rejects.toThrow(
+      'has rooms',
+    );
     expect(ran('DELETE FROM wards')).toBe(false);
   });
 
   it('cannot be made inactive while a bed is occupied', async () => {
     db.replies = [
-      ['FROM wards\n      WHERE id = $1', [{ id: WARD, branch_id: BRANCH, status: 'Active' }]],
-      ['AS rooms', [{ rooms: 1, occupied: 1 }]],
+      [
+        'FROM wards\n      WHERE id = $1',
+        [{id: WARD, branch_id: BRANCH, status: 'Active'}],
+      ],
+      ['AS rooms', [{rooms: 1, occupied: 1}]],
     ];
     const data = {
       hospital_id: HOSPITAL,
@@ -346,7 +400,9 @@ describe('wards', () => {
       description: null,
       status: 'Inactive' as const,
     };
-    await expect(wardsService.updateWard(scope, WARD, data)).rejects.toThrow('occupied beds');
+    await expect(wardsService.updateWard(scope, WARD, data)).rejects.toThrow(
+      'occupied beds',
+    );
     expect(ran('UPDATE wards')).toBe(false);
   });
 });
@@ -364,31 +420,40 @@ describe('rooms', () => {
     layout_columns: 2,
   });
   const beds = (over: Record<string, number> = {}) => [
-    { total: 2, occupied: 0, max_row: 1, max_column: 2, ...over },
+    {total: 2, occupied: 0, max_row: 1, max_column: 2, ...over},
   ];
 
   it('is only created under an active branch of the selected hospital', async () => {
-    await expect(roomsService.createRoom(scope, data)).rejects.toThrow('selected hospital');
-    expect(call('FROM hospital_branches')?.params).toEqual([BRANCH, TENANT, null, HOSPITAL]);
+    await expect(roomsService.createRoom(scope, data)).rejects.toThrow(
+      'selected hospital',
+    );
+    expect(call('FROM hospital_branches')?.params).toEqual([
+      BRANCH,
+      TENANT,
+      null,
+      HOSPITAL,
+    ]);
     expect(ran('INSERT INTO rooms')).toBe(false);
   });
 
   it('is only created in an active ward of the branch', async () => {
     db.replies = [
       ['FROM hospital_branches', [{}]],
-      ['FROM wards', [{ status: 'Inactive' }]],
+      ['FROM wards', [{status: 'Inactive'}]],
     ];
-    await expect(roomsService.createRoom(scope, data)).rejects.toThrow('active ward');
+    await expect(roomsService.createRoom(scope, data)).rejects.toThrow(
+      'active ward',
+    );
     expect(ran('INSERT INTO rooms')).toBe(false);
   });
 
   it('cannot be made inactive while a bed is occupied', async () => {
     db.replies = [
       [LOCK_ROOM, [room()]],
-      [ROOM_BEDS, beds({ occupied: 1 })],
+      [ROOM_BEDS, beds({occupied: 1})],
     ];
     await expect(
-      roomsService.updateRoom(scope, ROOM, { ...data, status: 'Inactive' }),
+      roomsService.updateRoom(scope, ROOM, {...data, status: 'Inactive'}),
     ).rejects.toThrow('occupied beds');
     expect(ran('UPDATE rooms')).toBe(false);
   });
@@ -396,27 +461,32 @@ describe('rooms', () => {
   it('cannot have a capacity below its number of beds', async () => {
     db.replies = [
       [LOCK_ROOM, [room()]],
-      [ROOM_BEDS, beds({ total: 3 })],
+      [ROOM_BEDS, beds({total: 3})],
     ];
-    await expect(roomsService.updateRoom(scope, ROOM, { ...data, capacity: 2 })).rejects.toThrow(
-      'cannot be less than 3',
-    );
+    await expect(
+      roomsService.updateRoom(scope, ROOM, {...data, capacity: 2}),
+    ).rejects.toThrow('cannot be less than 3');
     expect(ran('UPDATE rooms')).toBe(false);
   });
 
   it('cannot shrink its layout past a bed, occupied or not', async () => {
     db.replies = [
       [LOCK_ROOM, [room()]],
-      [ROOM_BEDS, beds({ max_column: 2 })],
+      [ROOM_BEDS, beds({max_column: 2})],
     ];
-    const narrow = { ...data, capacity: 2, layout_rows: 2, layout_columns: 1 };
-    await expect(roomsService.updateRoom(scope, ROOM, narrow)).rejects.toThrow('Move it');
+    const narrow = {...data, capacity: 2, layout_rows: 2, layout_columns: 1};
+    await expect(roomsService.updateRoom(scope, ROOM, narrow)).rejects.toThrow(
+      'Move it',
+    );
 
     expect(ran('UPDATE rooms')).toBe(false);
 
     // A smaller room is fine while every bed, occupied too, still fits.
-    db.replies[1] = [ROOM_BEDS, beds({ total: 1, occupied: 1, max_row: 1, max_column: 1 })];
-    db.replies.push(['AS bed_count', [{ id: ROOM }]]);
+    db.replies[1] = [
+      ROOM_BEDS,
+      beds({total: 1, occupied: 1, max_row: 1, max_column: 1}),
+    ];
+    db.replies.push(['AS bed_count', [{id: ROOM}]]);
     await roomsService.updateRoom(scope, ROOM, narrow);
     expect(ran('UPDATE rooms')).toBe(true);
   });
@@ -425,12 +495,15 @@ describe('rooms', () => {
     db.replies = [
       [LOCK_ROOM, [room()]],
       [ROOM_BEDS, beds()],
-      ['NOT ($2 = ANY(t.room_types))', [{ name: 'ICU', beds: 2 }]],
+      ['NOT ($2 = ANY(t.room_types))', [{name: 'ICU', beds: 2}]],
     ];
     await expect(
-      roomsService.updateRoom(scope, ROOM, { ...data, room_type: 'General' }),
+      roomsService.updateRoom(scope, ROOM, {...data, room_type: 'General'}),
     ).rejects.toThrow('not used in General rooms (2 ICU)');
-    expect(call('NOT ($2 = ANY(t.room_types))')?.params).toEqual([ROOM, 'General']);
+    expect(call('NOT ($2 = ANY(t.room_types))')?.params).toEqual([
+      ROOM,
+      'General',
+    ]);
     expect(ran('UPDATE rooms')).toBe(false);
   });
 
@@ -439,7 +512,9 @@ describe('rooms', () => {
       [LOCK_ROOM, [room()]],
       ['SELECT 1 FROM beds', [{}]],
     ];
-    await expect(roomsService.deleteRoom(scope, ROOM)).rejects.toThrow('This room has beds');
+    await expect(roomsService.deleteRoom(scope, ROOM)).rejects.toThrow(
+      'This room has beds',
+    );
     expect(ran('DELETE FROM rooms')).toBe(false);
   });
 });
@@ -453,9 +528,11 @@ describe('beds', () => {
   });
 
   it('can only be added to an active room in an active ward', async () => {
-    db.replies = [[LOCK_ROOM, [room({ status: 'Inactive' })]]];
-    await expect(bedsService.createBed(scope, data)).rejects.toThrow('active room');
-    db.replies = [[LOCK_ROOM, [room({ ward_status: 'Inactive' })]]];
+    db.replies = [[LOCK_ROOM, [room({status: 'Inactive'})]]];
+    await expect(bedsService.createBed(scope, data)).rejects.toThrow(
+      'active room',
+    );
+    db.replies = [[LOCK_ROOM, [room({ward_status: 'Inactive'})]]];
     await expect(bedsService.createBed(scope, data)).rejects.toThrow(
       'ward of this room is inactive',
     );
@@ -464,25 +541,27 @@ describe('beds', () => {
 
   it('must fit the room: inside its layout and within its capacity', async () => {
     db.replies = [[LOCK_ROOM, [room()]]];
-    await expect(bedsService.createBed(scope, { ...data, row_position: 3 })).rejects.toThrow(
-      '2 rows and 2 columns',
-    );
+    await expect(
+      bedsService.createBed(scope, {...data, row_position: 3}),
+    ).rejects.toThrow('2 rows and 2 columns');
     db.replies = [
       [LOCK_ROOM, [room()]],
-      ['AS beds FROM beds', [{ beds: 4 }]],
+      ['AS beds FROM beds', [{beds: 4}]],
     ];
-    await expect(bedsService.createBed(scope, data)).rejects.toThrow('This room is full');
+    await expect(bedsService.createBed(scope, data)).rejects.toThrow(
+      'This room is full',
+    );
     expect(ran('INSERT INTO beds')).toBe(false);
   });
 
   it('only takes an active bed type of the hospital', async () => {
     db.replies = [
       [LOCK_ROOM, [room()]],
-      ['AS beds FROM beds', [{ beds: 0 }]],
+      ['AS beds FROM beds', [{beds: 0}]],
     ];
-    await expect(bedsService.createBed(scope, { ...data, bed_type_id: BED_TYPE })).rejects.toThrow(
-      'active bed type',
-    );
+    await expect(
+      bedsService.createBed(scope, {...data, bed_type_id: BED_TYPE}),
+    ).rejects.toThrow('active bed type');
     expect(call('FROM bed_types')?.params).toEqual([BED_TYPE, TENANT]);
   });
 
@@ -496,52 +575,67 @@ describe('beds', () => {
 
   it("only takes a bed type used in the room's type", async () => {
     db.replies = [
-      [LOCK_ROOM, [room({ room_type: 'General' })]],
-      ['AS beds FROM beds', [{ beds: 0 }]],
+      [LOCK_ROOM, [room({room_type: 'General'})]],
+      ['AS beds FROM beds', [{beds: 0}]],
       ['FROM bed_types t', [icuType()]],
     ];
-    await expect(bedsService.createBed(scope, { ...data, bed_type_id: BED_TYPE })).rejects.toThrow(
-      'ICU beds are not used in General rooms',
-    );
+    await expect(
+      bedsService.createBed(scope, {...data, bed_type_id: BED_TYPE}),
+    ).rejects.toThrow('ICU beds are not used in General rooms');
     expect(ran('INSERT INTO beds')).toBe(false);
   });
 
   it('only takes tags its bed type allows, and none without a type', async () => {
     db.replies = [
       [LOCK_ROOM, [room()]],
-      ['AS beds FROM beds', [{ beds: 0 }]],
-      ['FROM bed_types t', [icuType({ tag_ids: [OXYGEN] })]],
+      ['AS beds FROM beds', [{beds: 0}]],
+      ['FROM bed_types t', [icuType({tag_ids: [OXYGEN]})]],
     ];
     await expect(
-      bedsService.createBed(scope, { ...data, bed_type_id: BED_TYPE, tag_ids: [VENTILATOR] }),
+      bedsService.createBed(scope, {
+        ...data,
+        bed_type_id: BED_TYPE,
+        tag_ids: [VENTILATOR],
+      }),
     ).rejects.toThrow('not used with ICU beds');
-    await expect(bedsService.createBed(scope, { ...data, tag_ids: [OXYGEN] })).rejects.toThrow(
-      'select a bed type before adding bed tags',
-    );
+    await expect(
+      bedsService.createBed(scope, {...data, tag_ids: [OXYGEN]}),
+    ).rejects.toThrow('select a bed type before adding bed tags');
     expect(ran('INSERT INTO beds')).toBe(false);
 
-    db.replies.push(['FROM bed_tags', [{ n: 1 }]], ['INSERT INTO beds', [{ id: BED }]]);
+    db.replies.push(
+      ['FROM bed_tags', [{n: 1}]],
+      ['INSERT INTO beds', [{id: BED}]],
+    );
     await bedsService
-      .createBed(scope, { ...data, bed_type_id: BED_TYPE, tag_ids: [OXYGEN] })
+      .createBed(scope, {...data, bed_type_id: BED_TYPE, tag_ids: [OXYGEN]})
       .catch(() => undefined);
     expect(ran('INSERT INTO beds')).toBe(true);
-    expect(call('INSERT INTO bed_tag_links')?.params).toEqual([BED, [OXYGEN], TENANT]);
+    expect(call('INSERT INTO bed_tag_links')?.params).toEqual([
+      BED,
+      [OXYGEN],
+      TENANT,
+    ]);
   });
 
   it('cannot be made inactive, moved or deleted while a patient is in it', async () => {
     db.replies = [
       [LOCK_ROOM, [room()]],
-      [LOCK_BED, [bed({ occupied: true })]],
+      [LOCK_BED, [bed({occupied: true})]],
     ];
     await expect(
-      bedsService.updateBed(scope, BED, { ...data, status: 'Inactive' }),
+      bedsService.updateBed(scope, BED, {...data, status: 'Inactive'}),
     ).rejects.toThrow('cannot be made inactive');
-    await expect(bedsService.deleteBed(scope, BED)).rejects.toThrow('cannot be deleted');
+    await expect(bedsService.deleteBed(scope, BED)).rejects.toThrow(
+      'cannot be deleted',
+    );
     db.replies = [
-      [LOCK_ROOM, [room({ id: OTHER_BED })]],
-      [LOCK_BED, [bed({ occupied: true })]],
+      [LOCK_ROOM, [room({id: OTHER_BED})]],
+      [LOCK_BED, [bed({occupied: true})]],
     ];
-    await expect(bedsService.updateBed(scope, BED, data)).rejects.toThrow('moved to another room');
+    await expect(bedsService.updateBed(scope, BED, data)).rejects.toThrow(
+      'moved to another room',
+    );
     expect(ran('UPDATE beds')).toBe(false);
     expect(ran('DELETE FROM beds')).toBe(false);
   });
@@ -549,8 +643,10 @@ describe('beds', () => {
 
 describe('bed types and tags', () => {
   it('cannot delete a bed type that beds use', async () => {
-    db.replies = [['FROM bed_types c', [{ id: BED_TYPE, bed_count: 2 }]]];
-    await expect(bedTypesService.remove(scope, BED_TYPE)).rejects.toThrow('Mark it Inactive');
+    db.replies = [['FROM bed_types c', [{id: BED_TYPE, bed_count: 2}]]];
+    await expect(bedTypesService.remove(scope, BED_TYPE)).rejects.toThrow(
+      'Mark it Inactive',
+    );
     expect(ran('DELETE FROM bed_types')).toBe(false);
   });
 
@@ -564,31 +660,37 @@ describe('bed types and tags', () => {
 
   it('saves the room types a bed type is used in and the tags it allows', async () => {
     db.replies = [
-      ['FROM bed_tags WHERE id = ANY', [{ n: 1 }]],
-      ['INSERT INTO bed_types', [{ id: BED_TYPE }]],
+      ['FROM bed_tags WHERE id = ANY', [{n: 1}]],
+      ['INSERT INTO bed_types', [{id: BED_TYPE}]],
     ];
     await bedTypesService.create(scope, type).catch(() => undefined);
     expect(call('INSERT INTO bed_types')?.params).toContain(type.room_types);
-    expect(call('INSERT INTO bed_type_tags')?.params).toEqual([BED_TYPE, [OXYGEN], TENANT]);
+    expect(call('INSERT INTO bed_type_tags')?.params).toEqual([
+      BED_TYPE,
+      [OXYGEN],
+      TENANT,
+    ]);
   });
 
   it('refuses tags of another hospital', async () => {
-    db.replies = [['FROM bed_tags WHERE id = ANY', [{ n: 0 }]]];
-    await expect(bedTypesService.create(scope, type)).rejects.toThrow('valid bed tags');
+    db.replies = [['FROM bed_tags WHERE id = ANY', [{n: 0}]]];
+    await expect(bedTypesService.create(scope, type)).rejects.toThrow(
+      'valid bed tags',
+    );
     expect(ran('INSERT INTO bed_types')).toBe(false);
   });
 
   it('cannot drop a room type or tag its beds still use', async () => {
     db.replies = [
-      ['FROM bed_tags WHERE id = ANY', [{ n: 1 }]],
-      ['JOIN rooms r', [{ room_type: 'General', beds: 2 }]],
+      ['FROM bed_tags WHERE id = ANY', [{n: 1}]],
+      ['JOIN rooms r', [{room_type: 'General', beds: 2}]],
     ];
     await expect(bedTypesService.update(scope, BED_TYPE, type)).rejects.toThrow(
       'room types you removed (2 in General rooms)',
     );
     db.replies = [
-      ['FROM bed_tags WHERE id = ANY', [{ n: 1 }]],
-      ['FROM bed_tag_links l', [{ name: 'Ventilator', beds: 1 }]],
+      ['FROM bed_tags WHERE id = ANY', [{n: 1}]],
+      ['FROM bed_tag_links l', [{name: 'Ventilator', beds: 1}]],
     ];
     await expect(bedTypesService.update(scope, BED_TYPE, type)).rejects.toThrow(
       'tags you removed (Ventilator on 1 bed)',
@@ -611,23 +713,29 @@ describe('admission', () => {
     [
       [LOCK_ROOM, [room()]],
       [LOCK_BED, [bed()]],
-      [PATIENT_CHECK, [{ same_hospital: true }]],
-      ['INSERT INTO bed_bookings', [{ id: BOOKING }]],
-      [GET_BOOKING, [{ id: BOOKING }]],
+      [PATIENT_CHECK, [{same_hospital: true}]],
+      ['INSERT INTO bed_bookings', [{id: BOOKING}]],
+      [GET_BOOKING, [{id: BOOKING}]],
     ] as [string, unknown[]][];
 
   it('lists the patients of a hospital to admit, before a branch is chosen', async () => {
     const HOSP = 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee';
-    await bedBookingsService.listPatients(scope, { hospital_id: HOSP });
-    expect(call('FROM patients p')?.params).toEqual([TENANT, null, null, HOSP, expect.any(Array)]);
+    await bedBookingsService.listPatients(scope, {hospital_id: HOSP});
+    expect(call('FROM patients p')?.params).toEqual([
+      TENANT,
+      null,
+      null,
+      HOSP,
+      expect.any(Array),
+    ]);
   });
 
   it('refuses a patient registered with another hospital', async () => {
-    db.replies = [...freeBed(), [PATIENT_CHECK, [{ same_hospital: false }]]];
+    db.replies = [...freeBed(), [PATIENT_CHECK, [{same_hospital: false}]]];
     db.replies.splice(2, 1);
-    await expect(bedBookingsService.createBooking(scope, admit)).rejects.toThrow(
-      'registered with another hospital',
-    );
+    await expect(
+      bedBookingsService.createBooking(scope, admit),
+    ).rejects.toThrow('registered with another hospital');
     expect(ran('INSERT INTO bed_bookings')).toBe(false);
   });
 
@@ -637,13 +745,52 @@ describe('admission', () => {
       ...admit,
       discharge_planned_date: '2026-12-14T18:29:59Z',
     });
-    expect(call('INSERT INTO bed_bookings')?.params.at(-2)).toBe('2026-12-14T18:29:59Z');
+    expect(call('INSERT INTO bed_bookings')?.params.at(-2)).toBe(
+      '2026-12-14T18:29:59Z',
+    );
+  });
+
+  it('gives a new admission the next admission number of the year', async () => {
+    const year = new Date().getFullYear();
+    db.replies = freeBed();
+    await bedBookingsService.createBooking(scope, admit);
+    expect(call('pg_advisory_xact_lock')?.params).toEqual([
+      `bed_bookings.admission_number:${TENANT}`,
+    ]);
+    expect(call('MAX(SUBSTRING(admission_number')?.params).toEqual([
+      TENANT,
+      `ADM-${year}-%`,
+    ]);
+    expect(call('INSERT INTO bed_bookings')?.params[1]).toBe(
+      `ADM-${year}-00001`,
+    );
+
+    // The number follows the last one given this year.
+    db.calls = [];
+    db.replies = [
+      ['MAX(SUBSTRING(admission_number', [{last: 41}]],
+      ...freeBed(),
+    ];
+    await bedBookingsService.createBooking(scope, admit);
+    expect(call('INSERT INTO bed_bookings')?.params[1]).toBe(
+      `ADM-${year}-00042`,
+    );
+  });
+
+  it('finds an admission by its admission number', async () => {
+    await bedBookingsService.listBookings(scope, {search: 'ADM-2026-00042'});
+    expect(call('FROM bed_bookings k')?.sql).toContain(
+      'k.admission_number, p.name',
+    );
   });
 
   it('assigns an active nurse of the branch from Staff Management', async () => {
     const NURSE = '99999999-9999-4999-8999-999999999999';
-    const withNurse = createBookingInput.parse({ ...admit, assigned_nurse_id: NURSE });
-    db.replies = [...freeBed(), ['FROM hospital_staff s', [{ '?column?': 1 }]]];
+    const withNurse = createBookingInput.parse({
+      ...admit,
+      assigned_nurse_id: NURSE,
+    });
+    db.replies = [...freeBed(), ['FROM hospital_staff s', [{'?column?': 1}]]];
     await bedBookingsService.createBooking(scope, withNurse);
     expect(call('FROM hospital_staff s')?.sql).toContain("LIKE '%nurse%'");
     expect(call('FROM hospital_staff s')?.params).toEqual([NURSE, BRANCH]);
@@ -652,9 +799,9 @@ describe('admission', () => {
     // Someone who is not an active nurse of this branch is refused.
     db.calls = [];
     db.replies = freeBed();
-    await expect(bedBookingsService.createBooking(scope, withNurse)).rejects.toThrow(
-      'active nurse of this branch',
-    );
+    await expect(
+      bedBookingsService.createBooking(scope, withNurse),
+    ).rejects.toThrow('active nurse of this branch');
     expect(ran('INSERT INTO bed_bookings')).toBe(false);
 
     // No nurse chosen: nothing to check, stored as none.
@@ -675,7 +822,9 @@ describe('admission', () => {
 
   it('admits into the bed through a bed assignment, with history', async () => {
     db.replies = freeBed();
-    await expect(bedBookingsService.createBooking(scope, admit)).resolves.toEqual({ id: BOOKING });
+    await expect(
+      bedBookingsService.createBooking(scope, admit),
+    ).resolves.toEqual({id: BOOKING});
     expect(call('INSERT INTO bed_bookings')?.params).toContain('Active');
     expect(call('INSERT INTO bed_assignments')?.params).toEqual(
       expect.arrayContaining([BOOKING, ROOM, BED, 'Nurse Asha']),
@@ -688,29 +837,31 @@ describe('admission', () => {
   });
 
   it.each([
-    ['occupied', { occupied: true }, 'occupied'],
-    ['inactive', { status: 'Inactive' }, 'bed is inactive'],
+    ['occupied', {occupied: true}, 'occupied'],
+    ['inactive', {status: 'Inactive'}, 'bed is inactive'],
   ])('refuses a bed that is %s', async (_name, over, message) => {
     db.replies = [
       [LOCK_ROOM, [room()]],
       [LOCK_BED, [bed(over)]],
     ];
-    await expect(bedBookingsService.createBooking(scope, admit)).rejects.toThrow(message);
+    await expect(
+      bedBookingsService.createBooking(scope, admit),
+    ).rejects.toThrow(message);
     expect(ran('INSERT INTO bed_bookings')).toBe(false);
   });
 
   it('refuses an inactive room or ward, another branch and a patient out of reach', async () => {
     db.replies = [
-      [LOCK_ROOM, [room({ status: 'Inactive' })]],
+      [LOCK_ROOM, [room({status: 'Inactive'})]],
       [LOCK_BED, [bed()]],
     ];
-    await expect(bedBookingsService.createBooking(scope, admit)).rejects.toThrow(
-      'room is inactive',
-    );
-    db.replies[0] = [LOCK_ROOM, [room({ ward_status: 'Inactive' })]];
-    await expect(bedBookingsService.createBooking(scope, admit)).rejects.toThrow(
-      'ward of this room',
-    );
+    await expect(
+      bedBookingsService.createBooking(scope, admit),
+    ).rejects.toThrow('room is inactive');
+    db.replies[0] = [LOCK_ROOM, [room({ward_status: 'Inactive'})]];
+    await expect(
+      bedBookingsService.createBooking(scope, admit),
+    ).rejects.toThrow('ward of this room');
     db.replies[0] = [LOCK_ROOM, [room()]];
     await expect(
       bedBookingsService.createBooking(scope, {
@@ -718,18 +869,20 @@ describe('admission', () => {
         branch_id: OTHER_BRANCH,
       }),
     ).rejects.toThrow('selected branch');
-    await expect(bedBookingsService.createBooking(scope, admit)).rejects.toThrow('active patient');
+    await expect(
+      bedBookingsService.createBooking(scope, admit),
+    ).rejects.toThrow('active patient');
     expect(ran('INSERT INTO bed_bookings')).toBe(false);
   });
 
   it('refuses a patient who already has an open admission', async () => {
     db.replies = [
       ...freeBed(),
-      ['SELECT booking_status FROM bed_bookings', [{ booking_status: 'Active' }]],
+      ['SELECT booking_status FROM bed_bookings', [{booking_status: 'Active'}]],
     ];
-    await expect(bedBookingsService.createBooking(scope, admit)).rejects.toThrow(
-      'already admitted',
-    );
+    await expect(
+      bedBookingsService.createBooking(scope, admit),
+    ).rejects.toThrow('already admitted');
     expect(ran('INSERT INTO bed_bookings')).toBe(false);
   });
 
@@ -745,15 +898,20 @@ describe('admission', () => {
     expect(call('INSERT INTO bed_bookings')?.params).toContain('Requested');
     expect(ran(LOCK_BED)).toBe(false);
     expect(ran('INSERT INTO bed_assignments')).toBe(false);
-    expect(call('INSERT INTO bed_booking_events')?.params).toContain('Requested');
+    expect(call('INSERT INTO bed_booking_events')?.params).toContain(
+      'Requested',
+    );
   });
 
   it('admits a waiting patient only once', async () => {
     db.replies = [
-      [LOCK_BOOKING, [booking({ booking_status: 'Requested', room_id: null, bed_id: null })]],
+      [
+        LOCK_BOOKING,
+        [booking({booking_status: 'Requested', room_id: null, bed_id: null})],
+      ],
       [LOCK_ROOM, [room()]],
       [LOCK_BED, [bed()]],
-      [GET_BOOKING, [{ id: BOOKING }]],
+      [GET_BOOKING, [{id: BOOKING}]],
     ];
     const place = {
       room_id: ROOM,
@@ -765,26 +923,28 @@ describe('admission', () => {
     expect(ran('INSERT INTO bed_assignments')).toBe(true);
 
     db.replies[0] = [LOCK_BOOKING, [booking()]];
-    await expect(bedBookingsService.admitBooking(scope, BOOKING, place)).rejects.toThrow(
-      'is admitted, so the booking cannot be admitted',
-    );
+    await expect(
+      bedBookingsService.admitBooking(scope, BOOKING, place),
+    ).rejects.toThrow('is admitted, so the booking cannot be admitted');
   });
 });
 
 describe('editing an admission', () => {
-  const details = updateBookingSchema.parse({ admission_date: '2026-12-11T10:00:00Z' });
+  const details = updateBookingSchema.parse({
+    admission_date: '2026-12-11T10:00:00Z',
+  });
 
   it('corrects the recorded bed, keeping the stay, and needs a reason', async () => {
     db.replies = [
       [LOCK_BOOKING, [booking()]],
       [LOCK_ROOM, [room()]],
-      [LOCK_BED, [bed({ id: OTHER_BED })]],
-      [GET_BOOKING, [{ id: BOOKING }]],
+      [LOCK_BED, [bed({id: OTHER_BED})]],
+      [GET_BOOKING, [{id: BOOKING}]],
     ];
-    const fix = { ...details, room_id: ROOM, bed_id: OTHER_BED };
-    await expect(bedBookingsService.updateBooking(scope, BOOKING, fix)).rejects.toThrow(
-      'reason for the bed change',
-    );
+    const fix = {...details, room_id: ROOM, bed_id: OTHER_BED};
+    await expect(
+      bedBookingsService.updateBooking(scope, BOOKING, fix),
+    ).rejects.toThrow('reason for the bed change');
     expect(ran(LOCK_BED)).toBe(false);
 
     await bedBookingsService.updateBooking(scope, BOOKING, {
@@ -792,24 +952,36 @@ describe('editing an admission', () => {
       bed_change_reason: 'Wrong bed chosen',
     });
     // The open stay is moved, not ended: no transfer, no new assignment.
-    expect(call('UPDATE bed_assignments SET room_id')?.params).toEqual([BOOKING, ROOM, OTHER_BED]);
+    expect(call('UPDATE bed_assignments SET room_id')?.params).toEqual([
+      BOOKING,
+      ROOM,
+      OTHER_BED,
+    ]);
     expect(ran('INSERT INTO bed_assignments')).toBe(false);
     expect(ran(`end_reason = $2`)).toBe(false);
     expect(call('INSERT INTO bed_booking_events')?.params).toEqual(
-      expect.arrayContaining(['Edited', BED, OTHER_BED, 'Bed corrected: Wrong bed chosen']),
+      expect.arrayContaining([
+        'Edited',
+        BED,
+        OTHER_BED,
+        'Bed corrected: Wrong bed chosen',
+      ]),
     );
   });
 
   it('keeps the expected discharge unless a new one is given', async () => {
     const planned = new Date('2026-12-15T00:00:00Z');
     db.replies = [
-      [LOCK_BOOKING, [booking({ discharge_planned_date: planned })]],
-      [GET_BOOKING, [{ id: BOOKING }]],
+      [LOCK_BOOKING, [booking({discharge_planned_date: planned})]],
+      [GET_BOOKING, [{id: BOOKING}]],
     ];
     await bedBookingsService.updateBooking(scope, BOOKING, details);
     expect(call('discharge_planned_date = $10')?.params[9]).toEqual(planned);
     // The nurse is kept too when an edit does not send one.
-    expect(call('assigned_nurse_id = CASE')?.params.slice(10)).toEqual([true, null]);
+    expect(call('assigned_nurse_id = CASE')?.params.slice(10)).toEqual([
+      true,
+      null,
+    ]);
 
     db.calls = [];
     await bedBookingsService.updateBooking(scope, BOOKING, {
@@ -821,7 +993,10 @@ describe('editing an admission', () => {
     );
 
     // A patient waiting for discharge keeps a planned date.
-    db.replies[0] = [LOCK_BOOKING, [booking({ booking_status: 'DischargeRequested' })]];
+    db.replies[0] = [
+      LOCK_BOOKING,
+      [booking({booking_status: 'DischargeRequested'})],
+    ];
     await expect(
       bedBookingsService.updateBooking(scope, BOOKING, {
         ...details,
@@ -834,7 +1009,7 @@ describe('editing an admission', () => {
     db.replies = [
       [LOCK_BOOKING, [booking()]],
       [LOCK_ROOM, [room()]],
-      [LOCK_BED, [bed({ id: OTHER_BED, occupied: true })]],
+      [LOCK_BED, [bed({id: OTHER_BED, occupied: true})]],
     ];
     await expect(
       bedBookingsService.updateBooking(scope, BOOKING, {
@@ -849,10 +1024,13 @@ describe('editing an admission', () => {
 
   it('admits a waiting patient given a bed while editing', async () => {
     db.replies = [
-      [LOCK_BOOKING, [booking({ booking_status: 'Requested', room_id: null, bed_id: null })]],
+      [
+        LOCK_BOOKING,
+        [booking({booking_status: 'Requested', room_id: null, bed_id: null})],
+      ],
       [LOCK_ROOM, [room()]],
       [LOCK_BED, [bed()]],
-      [GET_BOOKING, [{ id: BOOKING }]],
+      [GET_BOOKING, [{id: BOOKING}]],
     ];
     await bedBookingsService.updateBooking(scope, BOOKING, {
       ...details,
@@ -863,47 +1041,62 @@ describe('editing an admission', () => {
     expect(call('INSERT INTO bed_assignments')?.params).toEqual(
       expect.arrayContaining([BOOKING, ROOM, BED]),
     );
-    expect(call('INSERT INTO bed_booking_events')?.params).toContain('Admitted');
+    expect(call('INSERT INTO bed_booking_events')?.params).toContain(
+      'Admitted',
+    );
   });
 
   it('corrects the patient only to one without an open admission', async () => {
     const OTHER_PATIENT = '67666666-6666-4666-8666-666666666666';
     db.replies = [
       [LOCK_BOOKING, [booking()]],
-      [PATIENT_CHECK, [{ same_hospital: true }]],
-      [GET_BOOKING, [{ id: BOOKING }]],
+      [PATIENT_CHECK, [{same_hospital: true}]],
+      [GET_BOOKING, [{id: BOOKING}]],
     ];
     await bedBookingsService.updateBooking(scope, BOOKING, {
       ...details,
       patient_id: OTHER_PATIENT,
     });
-    expect(call('SET patient_id')?.params).toEqual([BOOKING, TENANT, OTHER_PATIENT]);
-    expect(call('INSERT INTO bed_booking_events')?.params).toContain('Patient corrected');
+    expect(call('SET patient_id')?.params).toEqual([
+      BOOKING,
+      TENANT,
+      OTHER_PATIENT,
+    ]);
+    expect(call('INSERT INTO bed_booking_events')?.params).toContain(
+      'Patient corrected',
+    );
 
     db.calls = [];
     db.replies.splice(1, 0, [
       'SELECT booking_status FROM bed_bookings',
-      [{ booking_status: 'Requested' }],
+      [{booking_status: 'Requested'}],
     ]);
     await expect(
-      bedBookingsService.updateBooking(scope, BOOKING, { ...details, patient_id: OTHER_PATIENT }),
+      bedBookingsService.updateBooking(scope, BOOKING, {
+        ...details,
+        patient_id: OTHER_PATIENT,
+      }),
     ).rejects.toThrow('already waiting');
     expect(ran('SET patient_id')).toBe(false);
   });
 });
 
 describe('transfer', () => {
-  const move = { room_id: ROOM, bed_id: OTHER_BED, reason: 'Needs oxygen' };
+  const move = {room_id: ROOM, bed_id: OTHER_BED, reason: 'Needs oxygen'};
 
   it('closes the old bed, opens the new one and keeps the same admission', async () => {
     db.replies = [
       [LOCK_BOOKING, [booking()]],
       [LOCK_ROOM, [room()]],
-      [LOCK_BED, [bed({ id: OTHER_BED })]],
-      [GET_BOOKING, [{ id: BOOKING }]],
+      [LOCK_BED, [bed({id: OTHER_BED})]],
+      [GET_BOOKING, [{id: BOOKING}]],
     ];
     await bedBookingsService.transferBooking(scope, BOOKING, move);
-    expect(call('UPDATE bed_assignments')?.params).toEqual([BOOKING, 'Transfer', 'Nurse Asha']);
+    expect(call('UPDATE bed_assignments')?.params).toEqual([
+      BOOKING,
+      'Transfer',
+      'Nurse Asha',
+    ]);
     expect(call('INSERT INTO bed_assignments')?.params).toEqual(
       expect.arrayContaining([OTHER_BED, 'Needs oxygen']),
     );
@@ -925,27 +1118,27 @@ describe('transfer', () => {
     db.replies = [
       [LOCK_BOOKING, [booking()]],
       [LOCK_ROOM, [room()]],
-      [LOCK_BED, [bed({ id: OTHER_BED, occupied: true })]],
+      [LOCK_BED, [bed({id: OTHER_BED, occupied: true})]],
     ];
-    await expect(bedBookingsService.transferBooking(scope, BOOKING, move)).rejects.toThrow(
-      'occupied',
-    );
+    await expect(
+      bedBookingsService.transferBooking(scope, BOOKING, move),
+    ).rejects.toThrow('occupied');
 
-    db.replies = [[LOCK_BOOKING, [booking({ booking_status: 'Discharged' })]]];
-    await expect(bedBookingsService.transferBooking(scope, BOOKING, move)).rejects.toThrow(
-      'is discharged',
-    );
+    db.replies = [[LOCK_BOOKING, [booking({booking_status: 'Discharged'})]]];
+    await expect(
+      bedBookingsService.transferBooking(scope, BOOKING, move),
+    ).rejects.toThrow('is discharged');
     expect(ran('UPDATE bed_assignments')).toBe(false);
   });
 });
 
 describe('discharge', () => {
-  const request = { planned_date: '2026-12-20T10:00:00Z', reason: 'Recovered' };
+  const request = {planned_date: '2026-12-20T10:00:00Z', reason: 'Recovered'};
 
   it('keeps the bed when the discharge is only requested', async () => {
     db.replies = [
       [LOCK_BOOKING, [booking()]],
-      [GET_BOOKING, [{ id: BOOKING }]],
+      [GET_BOOKING, [{id: BOOKING}]],
     ];
     await bedBookingsService.requestDischarge(scope, BOOKING, request);
     expect(ran(`booking_status = 'DischargeRequested'`)).toBe(true);
@@ -955,25 +1148,29 @@ describe('discharge', () => {
   it('needs a request first, then frees the bed when completed', async () => {
     db.replies = [[LOCK_BOOKING, [booking()]]];
     await expect(
-      bedBookingsService.dischargeBooking(scope, BOOKING, { notes: null }),
+      bedBookingsService.dischargeBooking(scope, BOOKING, {notes: null}),
     ).rejects.toThrow('Request the discharge first');
     expect(ran('UPDATE bed_assignments')).toBe(false);
 
     db.replies = [
-      [LOCK_BOOKING, [booking({ booking_status: 'DischargeRequested' })]],
-      [GET_BOOKING, [{ id: BOOKING }]],
+      [LOCK_BOOKING, [booking({booking_status: 'DischargeRequested'})]],
+      [GET_BOOKING, [{id: BOOKING}]],
     ];
     await bedBookingsService.dischargeBooking(scope, BOOKING, {
       notes: 'Stable',
     });
     expect(ran(`booking_status = 'Discharged'`)).toBe(true);
-    expect(call('UPDATE bed_assignments')?.params).toEqual([BOOKING, 'Discharge', 'Nurse Asha']);
+    expect(call('UPDATE bed_assignments')?.params).toEqual([
+      BOOKING,
+      'Discharge',
+      'Nurse Asha',
+    ]);
   });
 
   it('can be withdrawn, which keeps the patient admitted', async () => {
     db.replies = [
-      [LOCK_BOOKING, [booking({ booking_status: 'DischargeRequested' })]],
-      [GET_BOOKING, [{ id: BOOKING }]],
+      [LOCK_BOOKING, [booking({booking_status: 'DischargeRequested'})]],
+      [GET_BOOKING, [{id: BOOKING}]],
     ];
     await bedBookingsService.withdrawDischargeRequest(scope, BOOKING);
     expect(ran(`SET booking_status = 'Active'`)).toBe(true);
@@ -987,7 +1184,7 @@ describe('discharge', () => {
     });
     db.replies = [[LOCK_BOOKING, [future]]];
     await expect(
-      bedBookingsService.dischargeBooking(scope, BOOKING, { notes: null }),
+      bedBookingsService.dischargeBooking(scope, BOOKING, {notes: null}),
     ).rejects.toThrow('future');
   });
 });
@@ -995,51 +1192,72 @@ describe('discharge', () => {
 describe('cancellation', () => {
   it('cancels a waiting request with its reason', async () => {
     db.replies = [
-      [LOCK_BOOKING, [booking({ booking_status: 'Requested', room_id: null, bed_id: null })]],
-      [GET_BOOKING, [{ id: BOOKING }]],
+      [
+        LOCK_BOOKING,
+        [booking({booking_status: 'Requested', room_id: null, bed_id: null})],
+      ],
+      [GET_BOOKING, [{id: BOOKING}]],
     ];
-    await bedBookingsService.cancelBooking(scope, BOOKING, 'Went to another hospital');
-    expect(call(`booking_status = 'Cancelled'`)?.params).toContain('Went to another hospital');
+    await bedBookingsService.cancelBooking(
+      scope,
+      BOOKING,
+      'Went to another hospital',
+    );
+    expect(call(`booking_status = 'Cancelled'`)?.params).toContain(
+      'Went to another hospital',
+    );
     expect(ran('UPDATE bed_assignments')).toBe(false);
   });
 
   it('does not cancel an admitted or closed booking through the ordinary cancel', async () => {
     db.replies = [[LOCK_BOOKING, [booking()]]];
-    await expect(bedBookingsService.cancelBooking(scope, BOOKING, 'x')).rejects.toThrow(
-      'already admitted',
-    );
-    db.replies = [[LOCK_BOOKING, [booking({ booking_status: 'Discharged' })]]];
-    await expect(bedBookingsService.cancelBooking(scope, BOOKING, 'x')).rejects.toThrow(
-      'is discharged',
-    );
-    db.replies = [[LOCK_BOOKING, [booking({ booking_status: 'Discharged' })]]];
-    await expect(bedBookingsService.cancelAdmission(scope, BOOKING, 'x')).rejects.toThrow(
-      'is discharged',
-    );
+    await expect(
+      bedBookingsService.cancelBooking(scope, BOOKING, 'x'),
+    ).rejects.toThrow('already admitted');
+    db.replies = [[LOCK_BOOKING, [booking({booking_status: 'Discharged'})]]];
+    await expect(
+      bedBookingsService.cancelBooking(scope, BOOKING, 'x'),
+    ).rejects.toThrow('is discharged');
+    db.replies = [[LOCK_BOOKING, [booking({booking_status: 'Discharged'})]]];
+    await expect(
+      bedBookingsService.cancelAdmission(scope, BOOKING, 'x'),
+    ).rejects.toThrow('is discharged');
     expect(ran(`booking_status = 'Cancelled'`)).toBe(false);
   });
 
   it('undoes an admission entered by mistake and frees the bed', async () => {
     db.replies = [
       [LOCK_BOOKING, [booking()]],
-      [GET_BOOKING, [{ id: BOOKING }]],
+      [GET_BOOKING, [{id: BOOKING}]],
     ];
     await bedBookingsService.cancelAdmission(scope, BOOKING, 'Wrong patient');
     expect(ran(`booking_status = 'Cancelled'`)).toBe(true);
-    expect(call('UPDATE bed_assignments')?.params).toEqual([BOOKING, 'Cancel', 'Nurse Asha']);
+    expect(call('UPDATE bed_assignments')?.params).toEqual([
+      BOOKING,
+      'Cancel',
+      'Nurse Asha',
+    ]);
   });
 });
 
 describe('database guards', () => {
   it.each([
-    ['uq_bed_bookings_active_bed', 'This bed has just been booked for another patient.'],
-    ['uq_bed_assignments_open_bed', 'This bed has just been booked for another patient.'],
+    [
+      'uq_bed_bookings_active_bed',
+      'This bed has just been booked for another patient.',
+    ],
+    [
+      'uq_bed_assignments_open_bed',
+      'This bed has just been booked for another patient.',
+    ],
     [
       'uq_bed_bookings_open_patient',
       'This patient already has an open admission. Transfer or discharge them instead.',
     ],
   ])('reports a lost race on %s clearly', (constraint, message) => {
-    const error = wardDatabaseError(Object.assign(new Error(), { code: '23505', constraint }));
-    expect(error).toMatchObject({ statusCode: 409, message });
+    const error = wardDatabaseError(
+      Object.assign(new Error(), {code: '23505', constraint}),
+    );
+    expect(error).toMatchObject({statusCode: 409, message});
   });
 });

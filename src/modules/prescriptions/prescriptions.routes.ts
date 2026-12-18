@@ -28,13 +28,13 @@ prescriptionsRouter.post(
 prescriptionsRouter.get(
   "/",
   requireAuth,
-  requirePermission("PRESCRIPTIONS", "read", ["APPOINTMENTS", "TODAYS_SCHEDULE", "PATIENTS"]),
+  requirePermissionOrPatient("PRESCRIPTIONS", "read", ["APPOINTMENTS", "TODAYS_SCHEDULE", "PATIENTS"]),
   PrescriptionsController.getAll,
 );
 prescriptionsRouter.get(
   "/history",
   requireAuth,
-  requirePermission("PRESCRIPTIONS", "read", ["APPOINTMENTS", "TODAYS_SCHEDULE", "PATIENTS"]),
+  requirePermissionOrPatient("PRESCRIPTIONS", "read", ["APPOINTMENTS", "TODAYS_SCHEDULE", "PATIENTS"]),
   PrescriptionsController.getHistory,
 );
 prescriptionsRouter.get(
@@ -56,7 +56,7 @@ prescriptionsRouter.put("/:id", requireAuth, requirePermission("PRESCRIPTIONS", 
 prescriptionsRouter.post(
   "/render-pdf",
   requireAuth,
-  requirePermission("PRESCRIPTIONS", "read", ["PATIENTS", "PATIENT_TIMELINES", "MEDICAL_RECORDS", "APPOINTMENTS", "TODAYS_SCHEDULE"]),
+  requirePermissionOrPatient("PRESCRIPTIONS", "read", ["PATIENTS", "PATIENT_TIMELINES", "MEDICAL_RECORDS", "APPOINTMENTS", "TODAYS_SCHEDULE"]),
   PrescriptionsController.renderHtmlToPdf,
 );
 prescriptionsRouter.get(

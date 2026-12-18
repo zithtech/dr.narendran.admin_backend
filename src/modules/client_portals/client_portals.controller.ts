@@ -1,6 +1,7 @@
 import type { Request, Response } from 'express';
 import { z } from 'zod';
 
+import { AppError, NotFoundError } from '@/http/errors.js';
 import { toAppError } from '@/http/toAppError.js';
 import { extractRequestOrigin } from '@/utils/portalUrl.js';
 
@@ -10,9 +11,16 @@ const schema = z.object({
   lab_id: z.string().uuid().optional(),
   username: z.string().min(3, 'Username must be at least 3 characters'),
   email: z.string().email('Must be a valid email').optional(),
-  password: z.string().optional(),
+  password: z.string().min(6, 'Password must be at least 6 characters').optional(),
   role: z.string().optional(),
   status: z.enum(['ACTIVE', 'INACTIVE']).default('ACTIVE'),
+  sendEmail: z.boolean().optional(),
+  portalBaseUrl: z.string().url().optional(),
+});
+
+const resetPasswordSchema = z.object({
+  newPassword: z.string().min(6, 'New password must be at least 6 characters.'),
+  sendEmail: z.boolean().optional(),
   portalBaseUrl: z.string().url().optional(),
 });
 
@@ -25,6 +33,15 @@ const clientLoginSchema = z.object({
 function getParam(param: string | string[] | undefined): string {
   if (Array.isArray(param)) return param[0] ?? '';
   return param ?? '';
+}
+
+const uuidSchema = z.string().uuid();
+
+/** Portal ids are UUIDs: anything else cannot exist (and would make Postgres throw). */
+function getPortalId(param: string | string[] | undefined): string {
+  const id = getParam(param);
+  if (!uuidSchema.safeParse(id).success) throw new NotFoundError('Client portal record');
+  return id;
 }
 
 export const clientPortalsController = {
@@ -51,6 +68,7 @@ export const clientPortalsController = {
           password: data.password,
           role: data.role,
           status: data.status,
+          sendEmail: data.sendEmail,
         },
         {
           requestOrigin: extractRequestOrigin(req),
@@ -66,7 +84,7 @@ export const clientPortalsController = {
   async update(req: Request, res: Response) {
     try {
       const data = schema.parse(req.body);
-      const id = getParam(req.params['id']);
+      const id = getPortalId(req.params['id']);
       const user = await clientPortalsService.update(
         id,
         {
@@ -76,6 +94,7 @@ export const clientPortalsController = {
           password: data.password,
           role: data.role,
           status: data.status,
+          sendEmail: data.sendEmail,
         },
         {
           requestOrigin: extractRequestOrigin(req),
@@ -90,7 +109,7 @@ export const clientPortalsController = {
 
   async delete(req: Request, res: Response) {
     try {
-      const id = getParam(req.params['id']);
+      const id = getPortalId(req.params['id']);
       await clientPortalsService.delete(id);
       res.status(204).send();
     } catch (err) {
@@ -98,9 +117,39 @@ export const clientPortalsController = {
     }
   },
 
+  async resetPassword(req: Request, res: Response) {
+    try {
+      const id = getPortalId(req.params['id']);
+      const data = resetPasswordSchema.parse(req.body);
+      const result = await clientPortalsService.resetPassword(
+        id,
+        {
+          newPassword: data.newPassword,
+          sendEmail: data.sendEmail,
+          portalBaseUrl: data.portalBaseUrl,
+        },
+        {
+          requestOrigin: extractRequestOrigin(req),
+          portalBaseUrl: data.portalBaseUrl,
+        },
+      );
+      res.json(result);
+    } catch (err: unknown) {
+      if (err instanceof z.ZodError) {
+        res.status(400).json({ error: err.issues[0]?.message || 'Validation error' });
+        return;
+      }
+      if (err instanceof AppError) {
+        res.status(err.statusCode).json({ error: err.message, code: err.code });
+        return;
+      }
+      res.status(500).json({ error: 'Failed to reset password' });
+    }
+  },
+
   async resendInvite(req: Request, res: Response) {
     try {
-      const id = getParam(req.params['id']);
+      const id = getPortalId(req.params['id']);
       const portalBaseUrl =
         typeof (req.body as Record<string, unknown> | undefined)?.['portalBaseUrl'] === 'string'
           ? ((req.body as Record<string, unknown>)['portalBaseUrl'] as string)

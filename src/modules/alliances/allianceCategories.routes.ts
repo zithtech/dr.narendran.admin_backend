@@ -9,37 +9,37 @@ allianceCategoriesRouter.use(requireAuth);
 
 allianceCategoriesRouter.get(
   '/',
-  requirePermission('ALLIANCE_DOCTORS', 'read', ['DOCTORS', 'HOSPITALS']),
+  requirePermission('ALLIANCE_DOCTORS', 'read'),
   AllianceCategoriesController.getAll,
 );
 
 allianceCategoriesRouter.get(
   '/:id',
-  requirePermission('ALLIANCE_DOCTORS', 'read', ['DOCTORS', 'HOSPITALS']),
+  requirePermission('ALLIANCE_DOCTORS', 'read'),
   AllianceCategoriesController.getById,
 );
 
 allianceCategoriesRouter.post(
   '/',
-  requirePermission('ALLIANCE_DOCTORS', 'create', ['DOCTORS', 'HOSPITALS']),
+  requirePermission('ALLIANCE_DOCTORS', 'create'),
   AllianceCategoriesController.create,
 );
 
 allianceCategoriesRouter.put(
   '/:id',
-  requirePermission('ALLIANCE_DOCTORS', 'update', ['DOCTORS', 'HOSPITALS']),
+  requirePermission('ALLIANCE_DOCTORS', 'update'),
   AllianceCategoriesController.update,
 );
 
 allianceCategoriesRouter.patch(
   '/:id',
-  requirePermission('ALLIANCE_DOCTORS', 'update', ['DOCTORS', 'HOSPITALS']),
+  requirePermission('ALLIANCE_DOCTORS', 'update'),
   AllianceCategoriesController.update,
 );
 
 allianceCategoriesRouter.delete(
   '/:id',
-  requirePermission('ALLIANCE_DOCTORS', 'delete', ['DOCTORS', 'HOSPITALS']),
+  requirePermission('ALLIANCE_DOCTORS', 'delete'),
   AllianceCategoriesController.delete,
 );
 

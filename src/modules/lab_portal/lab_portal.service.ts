@@ -33,6 +33,16 @@ function getClientPortalLoginUrl(urlContext?: PortalUrlContext): string {
   return buildClientPortalLoginUrl(undefined, urlContext);
 }
 
+/**
+ * What happened to an email the admin asked for, so the screen can say so instead
+ * of always reporting it as sent:
+ * - sent: the mail server accepted it;
+ * - failed: the mail server refused it or could not be reached;
+ * - not_configured: no mail server is set up, so nothing was sent;
+ * - not_requested: the admin chose not to send one.
+ */
+export type EmailDelivery = 'sent' | 'failed' | 'not_configured' | 'not_requested';
+
 async function sendLabCredentialsEmail(params: {
   toEmail: string;
   labName: string;
@@ -40,14 +50,14 @@ async function sendLabCredentialsEmail(params: {
   password?: string;
   isPasswordReset?: boolean;
   urlContext?: PortalUrlContext | undefined;
-}) {
+}): Promise<EmailDelivery> {
   const { toEmail, labName, username, password, isPasswordReset, urlContext } = params;
   const sysEmail = process.env['SYSTEM_EMAIL'];
   const sysPass = process.env['SYSTEM_APP_PASSWORD'];
 
   if (!sysEmail || !sysPass) {
     console.log(`[EMAIL] SMTP not configured. Skipping email to ${toEmail}`);
-    return;
+    return 'not_configured';
   }
 
   const loginUrl = getClientPortalLoginUrl(urlContext);
@@ -124,8 +134,10 @@ async function sendLabCredentialsEmail(params: {
       html,
     });
     console.log(`[EMAIL] Portal credentials email sent to ${toEmail}`);
+    return 'sent';
   } catch (err) {
     console.error(`[EMAIL ERROR] Failed to send email to ${toEmail}:`, err);
+    return 'failed';
   }
 }
 
@@ -162,6 +174,7 @@ export class LabPortalService {
     }
 
     const client = await pool.connect();
+    let created: { account: LabPortalUser; labName: string };
     try {
       // 1. Verify lab exists
       const { rows: labRows } = await client.query('SELECT id, name FROM labs WHERE id = $1', [labId]);
@@ -200,26 +213,29 @@ export class LabPortalService {
          RETURNING id, lab_id, username, email, status, must_change_password, created_at`,
         [labId, cleanUsername, email.trim().toLowerCase(), passwordHash, status],
       );
-      const account: LabPortalUser = userRows[0];
-
-      // 6. Optionally dispatch email
-      if (sendEmail) {
-        void sendLabCredentialsEmail({
-          toEmail: account.email,
-          labName: lab.name,
-          username: account.username,
-          password,
-          urlContext: effectiveUrlContext,
-        });
-      }
-
-      return {
-        account,
-        login_url: getClientPortalLoginUrl(effectiveUrlContext),
-      };
+      created = { account: userRows[0], labName: lab.name };
     } finally {
       client.release();
     }
+
+    // 6. Optionally send the login details, once the connection is back in the pool,
+    // and report what happened to the email.
+    const { account } = created;
+    const email_delivery: EmailDelivery = sendEmail
+      ? await sendLabCredentialsEmail({
+          toEmail: account.email,
+          labName: created.labName,
+          username: account.username,
+          password,
+          urlContext: effectiveUrlContext,
+        })
+      : 'not_requested';
+
+    return {
+      account,
+      login_url: getClientPortalLoginUrl(effectiveUrlContext),
+      email_delivery,
+    };
   }
 
   async getPortalAccountByLab(labId: string, urlContext?: PortalUrlContext) {
@@ -234,6 +250,76 @@ export class LabPortalService {
       if (rows.length === 0) return null;
       return {
         ...rows[0],
+        login_url: getClientPortalLoginUrl(urlContext),
+      };
+    } finally {
+      client.release();
+    }
+  }
+
+  async updatePortalAccount(
+    labId: string,
+    input: {
+      username: string;
+      email: string;
+      status?: unknown;
+    },
+    urlContext?: PortalUrlContext,
+  ) {
+    const cleanUsername = (input.username || '').trim().toLowerCase();
+    const cleanEmail = (input.email || '').trim().toLowerCase();
+    // Status is changed only when sent, and only to a known value: an omitted
+    // status keeps the account as it is (an inactive account stays inactive).
+    let status: 'ACTIVE' | 'INACTIVE' | null = null;
+    if (input.status !== undefined && input.status !== null) {
+      const wanted = typeof input.status === 'string' ? input.status.trim().toUpperCase() : '';
+      if (wanted !== 'ACTIVE' && wanted !== 'INACTIVE') {
+        throw new ValidationError('Status must be ACTIVE or INACTIVE.');
+      }
+      status = wanted;
+    }
+
+    if (cleanUsername.length < 3) {
+      throw new ValidationError('Username must be at least 3 characters.');
+    }
+    if (!cleanEmail || !cleanEmail.includes('@')) {
+      throw new ValidationError('Valid email address is required.');
+    }
+
+    const client = await pool.connect();
+    try {
+      const { rows: labRows } = await client.query('SELECT id FROM labs WHERE id = $1', [labId]);
+      if (labRows.length === 0) {
+        throw new NotFoundError('Lab not found.');
+      }
+
+      const { rows: existingRows } = await client.query(
+        'SELECT id FROM lab_portal_users WHERE lab_id = $1',
+        [labId],
+      );
+      if (existingRows.length === 0) {
+        throw new NotFoundError('No Client Portal account found for this lab.');
+      }
+      const portalId = existingRows[0].id;
+
+      const { rows: takenRows } = await client.query(
+        'SELECT id FROM lab_portal_users WHERE LOWER(username) = $1 AND id <> $2',
+        [cleanUsername, portalId],
+      );
+      if (takenRows.length > 0) {
+        throw new ConflictError(`Username "${input.username.trim()}" is already taken. Please choose another.`);
+      }
+
+      const { rows: updatedRows } = await client.query(
+        `UPDATE lab_portal_users
+         SET username = $1, email = $2, status = COALESCE($3, status), updated_at = NOW()
+         WHERE id = $4
+         RETURNING id, lab_id, username, email, status, must_change_password, last_login_at, created_at, updated_at`,
+        [cleanUsername, cleanEmail, status, portalId],
+      );
+
+      return {
+        account: updatedRows[0],
         login_url: getClientPortalLoginUrl(urlContext),
       };
     } finally {
@@ -256,10 +342,12 @@ export class LabPortalService {
     }
 
     const client = await pool.connect();
+    let lab: { name: string };
+    let user: { id: string; username: string; email: string };
     try {
       const { rows: labRows } = await client.query('SELECT id, name FROM labs WHERE id = $1', [labId]);
       if (labRows.length === 0) throw new NotFoundError('Lab not found.');
-      const lab = labRows[0];
+      lab = labRows[0];
 
       const { rows: userRows } = await client.query(
         'SELECT id, username, email FROM lab_portal_users WHERE lab_id = $1',
@@ -268,7 +356,7 @@ export class LabPortalService {
       if (userRows.length === 0) {
         throw new NotFoundError('No Client Portal account found for this lab.');
       }
-      const user = userRows[0];
+      user = userRows[0];
 
       const passwordHash = await argon2.hash(newPassword);
       await client.query(
@@ -277,22 +365,22 @@ export class LabPortalService {
          WHERE id = $2`,
         [passwordHash, user.id],
       );
+    } finally {
+      client.release();
+    }
 
-      if (sendEmail) {
-        void sendLabCredentialsEmail({
+    const email_delivery: EmailDelivery = sendEmail
+      ? await sendLabCredentialsEmail({
           toEmail: user.email,
           labName: lab.name,
           username: user.username,
           password: newPassword,
           isPasswordReset: true,
           urlContext: effectiveUrlContext,
-        });
-      }
+        })
+      : 'not_requested';
 
-      return { success: true, message: 'Password reset successfully.' };
-    } finally {
-      client.release();
-    }
+    return { success: true, message: 'Password reset successfully.', email_delivery };
   }
 
   async resendPortalInvite(labId: string, urlContext?: PortalUrlContext) {
@@ -308,14 +396,21 @@ export class LabPortalService {
     if (userRows.length === 0) throw new NotFoundError('No portal account found for this lab.');
 
     const user = userRows[0];
-    await sendLabCredentialsEmail({
+    const email_delivery = await sendLabCredentialsEmail({
       toEmail: user.email,
       labName: labRows[0].name,
       username: user.username,
       urlContext,
     });
 
-    return { success: true, message: 'Invitation email resent successfully.' };
+    return {
+      success: email_delivery === 'sent',
+      message:
+        email_delivery === 'sent'
+          ? 'Invitation email resent successfully.'
+          : 'The invitation email could not be sent.',
+      email_delivery,
+    };
   }
 
   /* ── 2. Client Portal Authentication ────────────────────────── */

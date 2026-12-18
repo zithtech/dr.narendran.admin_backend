@@ -1,10 +1,11 @@
 import {Router} from 'express';
 
 import {requireAuth} from '@/http/middleware/authenticate.js';
-import {requirePermission} from '@/http/middleware/rbac.middleware.js';
+import {requireAnyPermission, requirePermission} from '@/http/middleware/rbac.middleware.js';
 import { uploadSingle } from '@/http/middleware/uploadSingle.js';
 import { PATIENT_DOCUMENT_FILE_TYPES } from '@/modules/chat/fileValidation.js';
 import {proxyImage} from '@/modules/proxy/proxy.controller.js';
+import {linkableUserAccountsHandler} from '@/modules/user_accounts/userAccountLink.js';
 
 import {ExistingPatientsController} from './existingPatients.controller.js';
 import {MedicalTimelineController} from './medicalTimeline.controller.js';
@@ -57,6 +58,17 @@ patientsRouter.get(
   '/',
   requirePermission('PATIENTS', 'read', ['APPOINTMENTS', 'TODAYS_SCHEDULE', 'PRESCRIPTIONS']),
   PatientsController.getAll,
+);
+
+// The Patient form's account picker: whoever may create or edit patients, without
+// needing User Accounts access. Must be defined before /:id.
+patientsRouter.get(
+  '/linkable-accounts',
+  requireAnyPermission([
+    ['PATIENTS', 'create'],
+    ['PATIENTS', 'update'],
+  ]),
+  linkableUserAccountsHandler('PATIENT', 'patients'),
 );
 
 // Patient Medical History Endpoints

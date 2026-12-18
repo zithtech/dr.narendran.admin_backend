@@ -1,10 +1,11 @@
 import { Router } from 'express';
 
 import { requireAuth, requireRole } from '@/http/middleware/authenticate.js';
-import { requirePermission } from '@/http/middleware/rbac.middleware.js';
+import { requireAnyPermission, requirePermission } from '@/http/middleware/rbac.middleware.js';
 import { uploadSingle } from '@/http/middleware/uploadSingle.js';
 import { IMAGE_FILE_TYPES } from '@/modules/chat/fileValidation.js';
 import { uploadImage } from '@/modules/upload/upload.controller.js';
+import { linkableUserAccountsHandler } from '@/modules/user_accounts/userAccountLink.js';
 
 import { DoctorsController } from './doctors.controller.js';
 
@@ -28,12 +29,12 @@ doctorsRouter.put('/me/locations/:id', requireAuth, DoctorsController.updateLoca
 doctorsRouter.delete('/me/locations/:id', requireAuth, DoctorsController.deleteLocation);
 doctorsRouter.put('/me/locations/:id/primary', requireAuth, DoctorsController.setPrimaryLocation);
 
-// Admin Doctor Locations Management (Requires RBAC Permission for Location Management or Doctors)
-doctorsRouter.get('/:doctorId/locations/all', requireAuth, requirePermission('LOCATIONS', 'read', ['DOCTORS']), DoctorsController.adminGetDoctorLocations);
-doctorsRouter.post('/:doctorId/locations', requireAuth, requirePermission('LOCATIONS', 'create', ['DOCTORS']), DoctorsController.adminCreateDoctorLocation);
-doctorsRouter.put('/:doctorId/locations/:locationId', requireAuth, requirePermission('LOCATIONS', 'update', ['DOCTORS']), DoctorsController.adminUpdateDoctorLocation);
-doctorsRouter.delete('/:doctorId/locations/:locationId', requireAuth, requirePermission('LOCATIONS', 'delete', ['DOCTORS']), DoctorsController.adminDeleteDoctorLocation);
-doctorsRouter.put('/:doctorId/locations/:locationId/primary', requireAuth, requirePermission('LOCATIONS', 'update', ['DOCTORS']), DoctorsController.adminSetPrimaryLocation);
+// Admin Doctor Locations Management (Requires RBAC Permission for Location Management)
+doctorsRouter.get('/:doctorId/locations/all', requireAuth, requirePermission('LOCATIONS', 'read'), DoctorsController.adminGetDoctorLocations);
+doctorsRouter.post('/:doctorId/locations', requireAuth, requirePermission('LOCATIONS', 'create'), DoctorsController.adminCreateDoctorLocation);
+doctorsRouter.put('/:doctorId/locations/:locationId', requireAuth, requirePermission('LOCATIONS', 'update'), DoctorsController.adminUpdateDoctorLocation);
+doctorsRouter.delete('/:doctorId/locations/:locationId', requireAuth, requirePermission('LOCATIONS', 'delete'), DoctorsController.adminDeleteDoctorLocation);
+doctorsRouter.put('/:doctorId/locations/:locationId/primary', requireAuth, requirePermission('LOCATIONS', 'update'), DoctorsController.adminSetPrimaryLocation);
 
 // Doctor Code Settings Endpoints (Must be defined before /:id)
 doctorsRouter.get(
@@ -45,6 +46,17 @@ doctorsRouter.put(
   '/settings',
   requirePermission('DOCTORS', 'update', ['SETTINGS']),
   DoctorsController.updateSettings,
+);
+
+// The Doctor form's account picker: whoever may create or edit doctors, without
+// needing User Accounts access. Must be defined before /:id.
+doctorsRouter.get(
+  '/linkable-accounts',
+  requireAnyPermission([
+    ['DOCTORS', 'create'],
+    ['DOCTORS', 'update'],
+  ]),
+  linkableUserAccountsHandler('DOCTOR', 'doctors'),
 );
 
 // Doctor Catalog & Management

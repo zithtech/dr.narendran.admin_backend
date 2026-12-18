@@ -1,6 +1,6 @@
 import { z } from 'zod';
 
-export const ROOM_TYPES = ['General', 'Private', 'ICU'] as const;
+export const ROOM_TYPES = ['General', 'Private', 'ICU', 'Isolation'] as const;
 export const ROOM_STATUSES = ['Active', 'Inactive'] as const;
 
 /** Largest room capacity, and largest number of rows or columns in a bed layout. */
@@ -35,6 +35,20 @@ export function wholeNumber(label: string, min: number, max: number) {
     .max(max, `${label} cannot be more than ${max}`);
 }
 
+/**
+ * How many beds each room type holds. A private room is one bed on a 1 × 1 layout; every
+ * room's layout has exactly one position per bed of its capacity.
+ */
+export const ROOM_TYPE_RULES: Record<
+  (typeof ROOM_TYPES)[number],
+  { minCapacity: number; maxCapacity: number }
+> = {
+  General: { minCapacity: 1, maxCapacity: MAX_ROOM_CAPACITY },
+  Private: { minCapacity: 1, maxCapacity: 1 },
+  ICU: { minCapacity: 1, maxCapacity: 20 },
+  Isolation: { minCapacity: 1, maxCapacity: 10 },
+};
+
 export const idSchema = z.uuid('Invalid ID');
 
 export const roomSchema = z
@@ -46,17 +60,32 @@ export const roomSchema = z
     room_number: requiredText('Room number', 50),
     room_name: optionalText('Room name', 100),
     room_type: z.enum(ROOM_TYPES, 'Please select a room type'),
-    floor: optionalText('Floor', 50),
+    floor: requiredText('Floor', 50),
     capacity: wholeNumber('Room capacity', 1, MAX_ROOM_CAPACITY),
     layout_rows: wholeNumber('Rows', 1, MAX_LAYOUT_SIZE),
     layout_columns: wholeNumber('Columns', 1, MAX_LAYOUT_SIZE),
-    description: optionalText('Description', 1000),
     status: z.enum(ROOM_STATUSES, 'Please select a valid status').default('Active'),
   })
-  .refine((room) => room.layout_rows * room.layout_columns >= room.capacity, {
-    path: ['layout_columns'],
-    message:
-      'The bed layout needs at least as many positions (rows × columns) as the room capacity.',
+  .superRefine((room, ctx) => {
+    const rule = ROOM_TYPE_RULES[room.room_type];
+    const kind = `${/^[AEIOU]/.test(room.room_type) ? 'An' : 'A'} ${room.room_type} room`;
+    if (room.capacity < rule.minCapacity || room.capacity > rule.maxCapacity) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['capacity'],
+        message:
+          rule.minCapacity === rule.maxCapacity
+            ? `${kind} holds exactly ${rule.maxCapacity} bed.`
+            : `${kind} holds ${rule.minCapacity} to ${rule.maxCapacity} beds.`,
+      });
+    }
+    if (room.layout_rows * room.layout_columns !== room.capacity) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['layout_columns'],
+        message: `The bed layout must have exactly as many positions (rows × columns) as the room capacity (${room.capacity}).`,
+      });
+    }
   });
 
 export const branchFilterSchema = z.object({

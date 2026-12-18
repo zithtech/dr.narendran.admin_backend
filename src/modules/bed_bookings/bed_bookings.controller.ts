@@ -10,6 +10,7 @@ import {
   createBookingInput,
   dischargeRequestSchema,
   dischargeSchema,
+  patientsToAdmitSchema,
   transferSchema,
   updateBookingSchema,
 } from './bed_bookings.schema.js';
@@ -22,13 +23,18 @@ export const bedBookingsController = {
   }),
 
   getPatients: wardHandler('Failed to fetch patients', async (scope, req, res) => {
-    const { branch_id } = bookingPatientsSchema.parse(req.query);
-    sendSuccess(res, await bedBookingsService.listPatients(scope, branch_id));
+    const query = patientsToAdmitSchema.parse(req.query);
+    sendSuccess(res, await bedBookingsService.listPatients(scope, query));
   }),
 
   getDoctors: wardHandler('Failed to fetch doctors', async (scope, req, res) => {
     const { branch_id } = bookingPatientsSchema.parse(req.query);
     sendSuccess(res, await bedBookingsService.listDoctors(scope, branch_id));
+  }),
+
+  getNurses: wardHandler('Failed to fetch nurses', async (scope, req, res) => {
+    const { branch_id } = bookingPatientsSchema.parse(req.query);
+    sendSuccess(res, await bedBookingsService.listNurses(scope, branch_id));
   }),
 
   getById: wardHandler('Failed to fetch booking', async (scope, req, res) => {

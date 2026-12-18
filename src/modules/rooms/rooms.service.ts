@@ -13,6 +13,7 @@ export interface Room {
   branch_id: string;
   ward_id: string | null;
   status: 'Active' | 'Inactive';
+  room_type: RoomInput['room_type'];
   /** Null when the room has no ward (rooms made before wards existed). */
   ward_status: 'Active' | 'Inactive' | null;
   capacity: number;
@@ -24,7 +25,7 @@ const ROOM_SELECT = `
   SELECT r.id, b.hospital_id, h.name AS hospital_name, r.branch_id, b.name AS branch_name,
          r.ward_id, w.ward_name, w.ward_code, w.status AS ward_status,
          r.room_number, r.room_name, r.room_type, r.floor, r.capacity, r.layout_rows, r.layout_columns,
-         r.description, r.status, r.created_at, r.updated_at,
+         r.status, r.created_at, r.updated_at,
          COUNT(d.id)::int AS bed_count,
          COUNT(d.id) FILTER (WHERE d.status = 'Active')::int AS active_beds,
          COUNT(d.id) FILTER (WHERE ${BED_BOOKABLE})::int AS available_beds,
@@ -49,7 +50,7 @@ const ROOM_SELECT = `
 export async function lockRoom(client: PoolClient, scope: WardScope, id: string): Promise<Room> {
   const { rows } = await client.query<Room>(
     `SELECT r.id, r.branch_id, r.ward_id, r.status, w.status AS ward_status,
-            r.capacity, r.layout_rows, r.layout_columns
+            r.room_type, r.capacity, r.layout_rows, r.layout_columns
        FROM rooms r
        LEFT JOIN wards w ON w.id = r.ward_id
       WHERE r.id = $1 AND r.tenant_id = $2 AND ($3::uuid IS NULL OR r.branch_id = $3)
@@ -175,8 +176,8 @@ export const roomsService = {
       await assertWard(client, scope, data.branch_id, data.ward_id);
       const { rows } = await client.query<{ id: string }>(
         `INSERT INTO rooms (tenant_id, branch_id, ward_id, room_number, room_name, room_type, floor,
-                            capacity, layout_rows, layout_columns, description, status)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12) RETURNING id`,
+                            capacity, layout_rows, layout_columns, status)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) RETURNING id`,
         [
           scope.tenantId,
           data.branch_id,
@@ -188,7 +189,6 @@ export const roomsService = {
           data.capacity,
           data.layout_rows,
           data.layout_columns,
-          data.description,
           data.status,
         ],
       );
@@ -219,16 +219,26 @@ export const roomsService = {
           `This room has ${beds.total} beds, so its capacity cannot be less than ${beds.total}.`,
         );
       }
+      if (data.room_type !== room.room_type) {
+        // Each bed's type must be one used in the new room type.
+        const { rows: misfits } = await client.query<{ name: string; beds: number }>(
+          `SELECT t.name, COUNT(*)::int AS beds
+             FROM beds d JOIN bed_types t ON t.id = d.bed_type_id
+            WHERE d.room_id = $1 AND NOT ($2 = ANY(t.room_types))
+            GROUP BY t.name ORDER BY t.name`,
+          [id, data.room_type],
+        );
+        if (misfits.length > 0) {
+          const list = misfits.map((m) => `${m.beds} ${m.name}`).join(', ');
+          throw new ConflictError(
+            `This room has beds of a type not used in ${data.room_type} rooms (${list}). Change those beds' type first, or allow the type in ${data.room_type} rooms under Bed types.`,
+          );
+        }
+      }
+      // Every bed, occupied or not, keeps its position: the layout must still hold it.
       if (data.layout_rows < beds.max_row || data.layout_columns < beds.max_column) {
         throw new ConflictError(
           `A bed sits at row ${beds.max_row} or column ${beds.max_column}. Move it before making the layout smaller.`,
-        );
-      }
-      const shrinking =
-        data.layout_rows < room.layout_rows || data.layout_columns < room.layout_columns;
-      if (shrinking && beds.occupied > 0) {
-        throw new ConflictError(
-          'The bed layout can only be made smaller while none of its beds are occupied.',
         );
       }
 
@@ -236,7 +246,7 @@ export const roomsService = {
         `UPDATE rooms
             SET branch_id = $3, ward_id = $4, room_number = $5, room_name = $6, room_type = $7,
                 floor = $8, capacity = $9, layout_rows = $10, layout_columns = $11,
-                description = $12, status = $13, updated_at = NOW()
+                status = $12, updated_at = NOW()
           WHERE id = $1 AND tenant_id = $2`,
         [
           id,
@@ -250,7 +260,6 @@ export const roomsService = {
           data.capacity,
           data.layout_rows,
           data.layout_columns,
-          data.description,
           data.status,
         ],
       );

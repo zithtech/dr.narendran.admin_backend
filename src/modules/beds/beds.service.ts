@@ -93,19 +93,49 @@ async function assertCapacity(client: PoolClient, room: Room, exceptBedId: strin
   }
 }
 
-/** Bed types and tags must be this hospital's; ones newly given to the bed must be active. */
+/**
+ * Bed types and tags must be this hospital's; ones newly given to the bed must be active.
+ * The bed type must be one used in the room's type, and every tag one its type allows.
+ */
 async function assertCatalog(
   client: PoolClient,
   scope: WardScope,
+  room: Room,
   data: BedInput,
   current: { bed_type_id: string | null; tag_ids: string[] } | null,
 ): Promise<void> {
-  if (data.bed_type_id && data.bed_type_id !== current?.bed_type_id) {
-    const { rows } = await client.query(
-      `SELECT 1 FROM bed_types WHERE id = $1 AND tenant_id = $2 AND status = 'Active'`,
+  if (!data.bed_type_id) {
+    if (data.tag_ids.length > 0) {
+      throw new ValidationError('Please select a bed type before adding bed tags.');
+    }
+  } else {
+    const { rows } = await client.query<{
+      name: string;
+      status: string;
+      room_types: string[];
+      tag_ids: string[];
+    }>(
+      `SELECT t.name, t.status, t.room_types,
+              COALESCE(ARRAY(SELECT x.tag_id FROM bed_type_tags x WHERE x.bed_type_id = t.id), '{}')
+                AS tag_ids
+         FROM bed_types t WHERE t.id = $1 AND t.tenant_id = $2`,
       [data.bed_type_id, scope.tenantId],
     );
-    if (rows.length === 0) throw new ValidationError('Please select an active bed type.');
+    const type = rows[0];
+    const newType = data.bed_type_id !== current?.bed_type_id;
+    if (!type || (newType && type.status !== 'Active')) {
+      throw new ValidationError('Please select an active bed type.');
+    }
+    if (!type.room_types.includes(room.room_type)) {
+      throw new ValidationError(
+        `${type.name} beds are not used in ${room.room_type} rooms. Please select another bed type, or allow it under Bed types.`,
+      );
+    }
+    if (data.tag_ids.some((id) => !type.tag_ids.includes(id))) {
+      throw new ValidationError(
+        `Some of the selected tags are not used with ${type.name} beds. Please select from its tags.`,
+      );
+    }
   }
   const newTags = data.tag_ids.filter((id) => !current?.tag_ids.includes(id));
   if (newTags.length > 0) {
@@ -179,7 +209,7 @@ export const bedsService = {
       assertRoomInUse(room);
       assertPosition(room, data);
       await assertCapacity(client, room, null);
-      await assertCatalog(client, scope, data, null);
+      await assertCatalog(client, scope, room, data, null);
       const { rows } = await client.query<{ id: string }>(
         `INSERT INTO beds (tenant_id, branch_id, room_id, bed_number, bed_name, bed_type_id,
                            row_position, column_position, status, description)
@@ -238,7 +268,7 @@ export const bedsService = {
            FROM beds d WHERE d.id = $1`,
         [id],
       );
-      await assertCatalog(client, scope, data, current[0] ?? null);
+      await assertCatalog(client, scope, room, data, current[0] ?? null);
 
       await client.query(
         `UPDATE beds

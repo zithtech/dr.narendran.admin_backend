@@ -29,8 +29,25 @@ const admissionDetails = {
     .uuid('Please select a valid doctor')
     .nullish()
     .transform((v) => v ?? null),
+  /**
+   * The nurse from Staff Management. Left out on an edit, the assigned nurse stays as it
+   * is (older clients do not send it); null removes it.
+   */
+  assigned_nurse_id: z.uuid('Please select a valid nurse').nullish(),
   department: optionalText('Department', 150),
   remarks: optionalText('Remarks', 1000),
+  /** The end of the admission date range: when the patient is expected to go home. */
+  discharge_planned_date: dateTime('expected discharge date').nullish(),
+};
+
+/** The admission date range: To cannot be before From. */
+const rangeIsValid = (d: {
+  admission_date: string;
+  discharge_planned_date?: string | null | undefined;
+}) => !d.discharge_planned_date || new Date(d.discharge_planned_date) >= new Date(d.admission_date);
+const RANGE_ERROR = {
+  message: 'The To date cannot be earlier than the From date',
+  path: ['discharge_planned_date'],
 };
 
 const bedChoice = {
@@ -42,21 +59,23 @@ const bedChoice = {
  * mode 'admit' (the default, as before) puts the patient in a bed now;
  * mode 'request' adds them to the To Admit list without a bed.
  */
-export const createBookingSchema = z.discriminatedUnion('mode', [
-  z.object({
-    mode: z.literal('admit'),
-    patient_id: z.uuid('Please select a patient'),
-    branch_id: z.uuid('Please select a branch'),
-    ...bedChoice,
-    ...admissionDetails,
-  }),
-  z.object({
-    mode: z.literal('request'),
-    patient_id: z.uuid('Please select a patient'),
-    branch_id: z.uuid('Please select a branch'),
-    ...admissionDetails,
-  }),
-]);
+export const createBookingSchema = z
+  .discriminatedUnion('mode', [
+    z.object({
+      mode: z.literal('admit'),
+      patient_id: z.uuid('Please select a patient'),
+      branch_id: z.uuid('Please select a branch'),
+      ...bedChoice,
+      ...admissionDetails,
+    }),
+    z.object({
+      mode: z.literal('request'),
+      patient_id: z.uuid('Please select a patient'),
+      branch_id: z.uuid('Please select a branch'),
+      ...admissionDetails,
+    }),
+  ])
+  .refine(rangeIsValid, RANGE_ERROR);
 
 /** Accepts the old payload, which had no mode, as an admission. */
 export const createBookingInput = z.preprocess(
@@ -83,7 +102,8 @@ export const updateBookingSchema = z
   .refine((d) => (d.room_id === undefined) === (d.bed_id === undefined), {
     message: 'Please select both a room and a bed',
     path: ['bed_id'],
-  });
+  })
+  .refine(rangeIsValid, RANGE_ERROR);
 
 /** Puts a patient from the To Admit list in a bed. */
 export const admitSchema = z.object({
@@ -123,6 +143,14 @@ export const bookingPatientsSchema = z.object({
   branch_id: z.uuid('Please select a branch'),
 });
 
+/** Patients to admit: of a hospital (before its branch is chosen) or of a branch. */
+export const patientsToAdmitSchema = z
+  .object({
+    hospital_id: z.uuid('Please select a hospital').optional(),
+    branch_id: z.uuid('Please select a branch').optional(),
+  })
+  .refine((q) => q.hospital_id ?? q.branch_id, 'Please select a hospital or a branch');
+
 export type CreateBookingInput = z.infer<typeof createBookingSchema>;
 export type UpdateBookingInput = z.infer<typeof updateBookingSchema>;
 export type AdmitInput = z.infer<typeof admitSchema>;
@@ -130,4 +158,5 @@ export type TransferInput = z.infer<typeof transferSchema>;
 export type DischargeRequestInput = z.infer<typeof dischargeRequestSchema>;
 export type DischargeInput = z.infer<typeof dischargeSchema>;
 export type BookingFilters = z.infer<typeof bookingFilterSchema>;
+export type PatientsToAdmit = z.infer<typeof patientsToAdmitSchema>;
 export type BookingStatus = (typeof BOOKING_STATUSES)[number];

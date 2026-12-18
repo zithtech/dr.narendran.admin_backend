@@ -18,6 +18,10 @@ patientPortalRouter.put('/profile', patientPortalController.updateOwnProfile);
 patientPortalRouter.post('/profile/photo', parseProfileImage, patientPortalController.updateOwnPhoto);
 patientPortalRouter.delete('/profile/photo', patientPortalController.removeOwnPhoto);
 
+// The patient's own admissions (My Admission). Like the profile it is the patient's own
+// data, so it needs no module; the patient is taken from the login, never the request.
+patientPortalRouter.get('/admissions', patientPortalController.getMyAdmissions);
+
 patientPortalRouter.get(
   '/doctors',
   requirePermission('DOCTORS', 'read', ['APPOINTMENTS']),

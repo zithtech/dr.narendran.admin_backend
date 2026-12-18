@@ -105,7 +105,7 @@ async function resolveAuthenticatedUser(
           id: current.id,
           email: current.email,
           role: current.role,
-          ...(current.rbacRole ? { rbacRole: current.rbacRole } : {}),
+          ...(current.rbacRole ? {rbacRole: current.rbacRole} : {}),
         };
         req.user = resolved;
         return resolved;
@@ -121,17 +121,41 @@ async function resolveAuthenticatedUser(
 }
 
 /**
- * Dynamic RBAC guard matching the user's configured role permissions in `rbac_role_permissions`.
+ * A patient's module rights (its Default Package) exist for the patient's own
+ * self-service routes, which limit every request to the patient's own records.
+ * Staff routes on the same modules (the medical-records register, the patient
+ * list, every appointment) do not, so a patient login never passes a staff guard.
+ */
+function refusePatientLogin(user: {role?: string}): void {
+  if ((user.role ?? '').toLowerCase() === 'patient') {
+    throw new ForbiddenError('This feature is for staff accounts only.');
+  }
+}
+
+/**
+ * Staff guard: the user's role must hold the permission in Roles & Permissions.
+ * Patient logins are always refused; routes a patient may use take
+ * requirePermissionOrPatient and scope each request to the patient's own records.
  */
 export function requirePermission(
   moduleSlug: string,
   action: RbacAction,
   alternateSlugs?: string[],
 ): RequestHandler {
+  return permissionGuard(moduleSlug, action, alternateSlugs, false);
+}
+
+function permissionGuard(
+  moduleSlug: string,
+  action: RbacAction,
+  alternateSlugs: string[] | undefined,
+  allowPatients: boolean,
+): RequestHandler {
   return (req, _res, next) => {
     void (async () => {
       try {
         const user = await resolveAuthenticatedUser(req);
+        if (!allowPatients) refusePatientLogin(user);
         const roleName = user.rbacRole || user.role;
         const allowed = await runWithTenantScope(scopeOf(req), () =>
           rbacService.hasPermission(
@@ -157,16 +181,17 @@ export function requirePermission(
 }
 
 /**
- * Enforces dynamic RBAC permissions consistently for all roles, including patients.
+ * Guard for routes patients use too: staff and patients alike need the permission
+ * (a patient's comes from the Patient Default Package). The route's handler must
+ * limit a patient to their own records, taking the patient from the session.
  */
 export function requirePermissionOrPatient(
   moduleSlug: string,
   action: RbacAction,
   alternateSlugs?: string[],
 ): RequestHandler {
-  return requirePermission(moduleSlug, action, alternateSlugs);
+  return permissionGuard(moduleSlug, action, alternateSlugs, true);
 }
-
 
 /**
  * Passes when the role holds ANY of the listed grants, each checked on its own
@@ -183,6 +208,7 @@ export function requireAnyPermission(
     void (async () => {
       try {
         const user = await resolveAuthenticatedUser(req);
+        refusePatientLogin(user);
         const roleName = user.rbacRole || user.role;
         const allowed = await runWithTenantScope(scopeOf(req), async () => {
           for (const [moduleSlug, action] of grants) {

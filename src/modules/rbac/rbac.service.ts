@@ -960,11 +960,9 @@ export const rbacService = {
         permissions.push(
           normalizePermissionRow({ ...defaultActionTemplate(portalType!, slug), module_slug: slug, can_read: true }),
         );
-      } else if (entry.is_mandatory) {
-        // Every action switched off in the matrix is an explicit denial, never replaced
-        // by the package defaults. A mandatory module stays visible, but read-only.
-        permissions.push(normalizePermissionRow({ module_slug: slug, can_read: true }));
       } else {
+        // Every action switched off in the matrix is an explicit denial, mandatory
+        // module or not: nothing from the package may grant it back.
         disabledModules.add(slug);
       }
     }

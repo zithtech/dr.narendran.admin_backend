@@ -27,6 +27,7 @@
     "migrate:tenant:up": "npm run migrate:tenant -- up",
     "migrate:tenant:down": "npm run migrate:tenant -- down",
     "migrate:tenant:create": "npm run migrate:tenant -- create",
+    "migrate:tenants": "node --import tsx scripts/migrate-tenants.ts",
     "verify": "npm run typecheck && npm run lint && npm test",
     "prepare": "husky"
   },

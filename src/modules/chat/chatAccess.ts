@@ -2,7 +2,7 @@ import type { RequestHandler } from 'express';
 import type { Socket } from 'socket.io';
 
 import { runWithTenantScope, type TenantScope } from '@/db/tenantContext.js';
-import { requirePermission } from '@/http/middleware/rbac.middleware.js';
+import { requirePermissionOrPatient } from '@/http/middleware/rbac.middleware.js';
 import { logger } from '@/lib/logger.js';
 import { rbacService, resolvePortalType } from '@/modules/rbac/rbac.service.js';
 
@@ -36,7 +36,8 @@ function fallbackSlugsFor(user: ChatLogin, action: ChatAction): string[] {
 export function requireChatPermission(action: ChatAction): RequestHandler {
   return (req, res, next) => {
     const fallbackSlugs = req.user ? fallbackSlugsFor(req.user, action) : [];
-    requirePermission('CHAT', action, fallbackSlugs)(req, res, next);
+    // requirePermission refuses every patient login; chat is open to patients who hold CHAT.
+    requirePermissionOrPatient('CHAT', action, fallbackSlugs)(req, res, next);
   };
 }
 

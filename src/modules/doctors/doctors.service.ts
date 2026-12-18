@@ -1,6 +1,10 @@
 import { pool } from '@/db/pool.js';
 import { BadRequestError, ConflictError } from '@/http/errors.js';
 import { signPhotoUrl } from '@/modules/s3/signStoredUrl.js';
+import {
+  accountLinkConflict,
+  validateEntityUserAccountLink,
+} from '@/modules/user_accounts/userAccountLink.js';
 import { isActiveDoctorStatus } from './doctorStatus.js';
 
 export async function signProfileUrl(url?: string | null): Promise<string | null> {
@@ -541,6 +545,14 @@ export class DoctorsService {
     try {
       await client.query('BEGIN');
 
+      await validateEntityUserAccountLink(client, {
+        userAccountId: data.user_account_id,
+        required: true,
+        expectedRole: 'DOCTOR',
+        entityTable: 'doctors',
+        entityLabel: 'doctor',
+      });
+
       let targetHospitalId = data.hospital_id;
       if (!targetHospitalId) {
         const defHosp = await client.query(`SELECT id FROM hospitals ORDER BY created_at ASC LIMIT 1`);
@@ -668,7 +680,7 @@ export class DoctorsService {
       return rows[0];
     } catch (err) {
       await client.query('ROLLBACK');
-      throw err;
+      throw accountLinkConflict(err, 'doctor');
     } finally {
       client.release();
     }
@@ -677,6 +689,14 @@ export class DoctorsService {
   async updateDoctor(data: UpdateDoctorInput) {
     const client = await pool.connect();
     try {
+      await validateEntityUserAccountLink(client, {
+        userAccountId: data.user_account_id,
+        required: false,
+        expectedRole: 'DOCTOR',
+        entityTable: 'doctors',
+        entityLabel: 'doctor',
+        excludeEntityId: data.id,
+      });
       const clinicAddress =
         data.clinic_address !== undefined
           ? data.clinic_address
@@ -737,6 +757,8 @@ export class DoctorsService {
         );
       }
       return rows[0] || null;
+    } catch (err) {
+      throw accountLinkConflict(err, 'doctor');
     } finally {
       client.release();
     }

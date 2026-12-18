@@ -17,7 +17,7 @@ import {
   generatePasswordResetEmailHtml,
   generatePasswordResetEmailText,
 } from '@/templates/passwordResetEmail.js';
-import { type PortalUrlContext, resolveAppBaseUrl } from '@/utils/portalUrl.js';
+import { type PortalUrlContext, resolveEmailLinkBaseUrl } from '@/utils/portalUrl.js';
 
 let defaultMasterAdminsSeeded = false;
 
@@ -753,8 +753,9 @@ export class MasterService {
         },
       });
 
-      // Build reset URL strictly from server-configured APP_URL (never request Origin/Referer)
-      const baseUrl = env.APP_URL.replace(/\/+$/, '');
+      // Only a server-configured origin: the request's Origin when it is on the
+      // allowlist, else the configured app URL (see resolveEmailLinkBaseUrl).
+      const baseUrl = resolveEmailLinkBaseUrl(urlContext).replace(/\/+$/, '');
       const resetUrl = `${baseUrl}/master/reset-password?token=${token}`;
 
       const emailHtml = generatePasswordResetEmailHtml({

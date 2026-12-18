@@ -57,9 +57,11 @@ beforeEach(() => {
 });
 
 describe('chat API', () => {
-  it('refuses a patient without Chat, even with a support permission', async () => {
-    expect([await list(), await start(), await remove()]).toEqual([403, 403, 403]);
-    grant(SUPPORT);
+  // Chat is patient self-service (PATIENT_SELF_SERVICE_PERMISSIONS): on by default,
+  // closed only by an explicit Chat row in the patient role's matrix.
+  it('gives a patient Chat by default, and an all-off Chat row closes it even with a support permission', async () => {
+    expect([await list(), await start(), await remove()]).toEqual([200, 200, 200]);
+    grant({ module_slug: 'CHAT' }, SUPPORT);
     expect([await list(), await start(), await remove()]).toEqual([403, 403, 403]);
   });
 
@@ -92,7 +94,8 @@ describe('chat socket', () => {
   };
   const settle = () => new Promise((resolve) => setTimeout(resolve, 20));
 
-  it('stops a patient without Chat and says why', async () => {
+  it('stops a patient whose Chat is switched off and says why', async () => {
+    grant({ module_slug: 'CHAT' });
     const { send, passed, emit } = connect(state.user);
     const callback = vi.fn();
     for (const event of ['chat:join', 'CHAT_OPENED', 'chat:read', 'chat:typing:start', 'chat:delete']) send(event);
@@ -109,7 +112,7 @@ describe('chat socket', () => {
     for (const event of ['chat:join', 'chat:send', 'chat:leave']) send(event);
     await settle();
     expect(passed).toEqual(['chat:join', 'chat:send', 'chat:leave']);
-    grant();
+    grant({ module_slug: 'CHAT' });
     send('chat:send');
     await settle();
     expect(passed).toHaveLength(3);

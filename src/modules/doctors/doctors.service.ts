@@ -1,7 +1,10 @@
 import { pool } from '@/db/pool.js';
 import { BadRequestError, ConflictError } from '@/http/errors.js';
 import { signPhotoUrl } from '@/modules/s3/signStoredUrl.js';
-import { validateEntityUserAccountLink } from '@/modules/user_accounts/userAccountLink.js';
+import {
+  accountLinkConflict,
+  validateEntityUserAccountLink,
+} from '@/modules/user_accounts/userAccountLink.js';
 import { isActiveDoctorStatus } from './doctorStatus.js';
 
 export async function signProfileUrl(url?: string | null): Promise<string | null> {
@@ -677,7 +680,7 @@ export class DoctorsService {
       return rows[0];
     } catch (err) {
       await client.query('ROLLBACK');
-      throw err;
+      throw accountLinkConflict(err, 'doctor');
     } finally {
       client.release();
     }
@@ -754,6 +757,8 @@ export class DoctorsService {
         );
       }
       return rows[0] || null;
+    } catch (err) {
+      throw accountLinkConflict(err, 'doctor');
     } finally {
       client.release();
     }

@@ -25,6 +25,16 @@ vi.mock('@/config/env.js', async () => {
     env: {
       ...actual.env,
       APP_URL: 'https://hms.drnarendran.example',
+      // Pinned so the developer's own .env cannot change which origin is chosen.
+      PROD_APP_URL: undefined,
+      CLIENT_PORTAL_BASE_URL: undefined,
+      CLIENT_APP_URL: undefined,
+      FRONTEND_URL: undefined,
+      HMS_PORTAL_URL: '',
+      LOCAL_APP_URL: undefined,
+      CORS_ORIGIN_LIST: ['https://portal.drnarendran.example'],
+      // Behind a trusted proxy, as in production: X-Forwarded-Host is read.
+      TRUST_PROXY_HOPS: 1,
     },
   };
 });
@@ -86,6 +96,8 @@ describe('Password reset link origin hardening', () => {
       headers: {
         origin: 'https://evil.attacker.com',
         referer: 'https://evil.attacker.com/phish',
+        'x-forwarded-host': 'evil.attacker.com',
+        'x-forwarded-proto': 'https',
       },
     } as unknown as Request;
 
@@ -104,6 +116,21 @@ describe('Password reset link origin hardening', () => {
     expect(mailOptions.html).not.toContain('evil.attacker.com');
     expect(mailOptions.text).not.toContain('evil.attacker.com');
     expect(mockRelease).toHaveBeenCalledTimes(1);
+  });
+
+  it('sends the link to the configured web origin the request came from', async () => {
+    const req = {
+      body: { email: 'doctor@example.com' },
+      headers: { origin: 'https://portal.drnarendran.example', host: 'api.drnarendran.example' },
+    } as unknown as Request;
+    const res = { status: vi.fn().mockReturnThis(), json: vi.fn() } as unknown as Response;
+
+    await TenantAuthController.forgotPassword(req, res);
+
+    expect(mockSendMail).toHaveBeenCalledTimes(1);
+    const mailOptions = mockSendMail.mock.calls[0]?.[0] as { html: string; text: string };
+    expect(mailOptions.html).toContain('https://portal.drnarendran.example/reset-password?token=');
+    expect(mailOptions.text).toContain('https://portal.drnarendran.example/reset-password?token=');
   });
 
   it('requestPasswordReset builds links strictly from configured env.APP_URL', async () => {

@@ -1,7 +1,10 @@
 import { describe, expect, it, vi } from 'vitest';
 
 import { ConflictError, ValidationError } from '@/http/errors.js';
-import { validateEntityUserAccountLink } from '@/modules/user_accounts/userAccountLink.js';
+import {
+  accountLinkConflict,
+  validateEntityUserAccountLink,
+} from '@/modules/user_accounts/userAccountLink.js';
 
 function mockPoolClient(responses: Array<{ rows: any[] }>) {
   let callIndex = 0;
@@ -125,3 +128,37 @@ describe('validateEntityUserAccountLink', () => {
   });
 });
 
+
+describe('accountLinkConflict', () => {
+  const uniqueViolation = (constraint: string) =>
+    Object.assign(new Error('duplicate key value violates unique constraint'), {
+      code: '23505',
+      constraint,
+      detail: 'Key (user_account_id)=(11111111-1111-4111-8111-111111111111) already exists.',
+    });
+
+  it('turns a concurrent second link, stopped by the unique index, into a conflict', () => {
+    for (const [constraint, label] of [
+      ['doctors_user_account_id_key', 'doctor'],
+      ['uq_patients_user_account_id', 'patient'],
+    ] as const) {
+      const mapped = accountLinkConflict(uniqueViolation(constraint), label);
+      expect(mapped).toBeInstanceOf(ConflictError);
+      expect((mapped as Error).message).toBe(
+        `This user account is already linked to another ${label} record.`,
+      );
+    }
+  });
+
+  it('leaves every other error unchanged', () => {
+    const otherUnique = Object.assign(new Error('dup'), {
+      code: '23505',
+      constraint: 'doctors_email_key',
+      detail: 'Key (email)=(a@b.c) already exists.',
+    });
+    const plain = new Error('boom');
+    expect(accountLinkConflict(otherUnique, 'doctor')).toBe(otherUnique);
+    expect(accountLinkConflict(plain, 'doctor')).toBe(plain);
+    expect(accountLinkConflict(undefined, 'doctor')).toBeUndefined();
+  });
+});

@@ -1,7 +1,7 @@
 import { Router } from 'express';
 
 import { requireAuth } from '@/http/middleware/authenticate.js';
-import { requirePermission } from '@/http/middleware/rbac.middleware.js';
+import { requirePermissionOrPatient } from '@/http/middleware/rbac.middleware.js';
 import { uploadSingle } from '@/http/middleware/uploadSingle.js';
 import { ADMIN_CHAT_FILE_TYPES } from '@/modules/chat/fileValidation.js';
 
@@ -14,9 +14,9 @@ const uploadFile = uploadSingle('file', {
   maxBytes: 15 * 1024 * 1024,
 });
 
-const canReadChat = requirePermission('CHAT', 'read');
-const canCreateChat = requirePermission('CHAT', 'create');
-const canDeleteChat = requirePermission('CHAT', 'delete');
+const canReadChat = requirePermissionOrPatient('CHAT', 'read');
+const canCreateChat = requirePermissionOrPatient('CHAT', 'create');
+const canDeleteChat = requirePermissionOrPatient('CHAT', 'delete');
 
 chatRouter.get(
   '/doctors',

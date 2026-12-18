@@ -203,6 +203,18 @@ export function resolveAppBaseUrl(context?: PortalUrlContext): string {
   return nonLocalConfigured || nonLocalCors || envLocalUrl || 'http://localhost:5173';
 }
 
+/**
+ * Base URL for links sent by email that carry a secret, such as a password-reset
+ * token. Only an origin the server is configured with is used: the browser's Origin
+ * when it is on the allowlist (see `isAllowedLinkOrigin`), otherwise the configured
+ * app URL. Host and X-Forwarded-Host are never used here, even behind a trusted
+ * proxy: a client can often set them, and the emailed token would then point at a
+ * site of the client's choosing.
+ */
+export function resolveEmailLinkBaseUrl(context?: PortalUrlContext): string {
+  return resolveAppBaseUrl({ requestOrigin: context?.requestOrigin });
+}
+
 export function resolveClientPortalBaseUrl(context?: PortalUrlContext): string {
   return resolveAppBaseUrl(context);
 }

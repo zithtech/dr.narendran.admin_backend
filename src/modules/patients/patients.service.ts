@@ -5,7 +5,10 @@ import { isActiveDoctorStatus } from '@/modules/doctors/doctorStatus.js';
 import { signPhotoUrl } from '@/modules/s3/signStoredUrl.js';
 
 import { normalizeProfileImageReference } from './patientProfileImage.service.js';
-import { validateEntityUserAccountLink } from '@/modules/user_accounts/userAccountLink.js';
+import {
+  accountLinkConflict,
+  validateEntityUserAccountLink,
+} from '@/modules/user_accounts/userAccountLink.js';
 import {
   findPatientByPhoneNumber,
   normalizePhoneNumber,
@@ -448,7 +451,7 @@ export class PatientsService {
       return rows[0];
     } catch (err) {
       await client.query('ROLLBACK');
-      throw err;
+      throw accountLinkConflict(err, 'patient');
     } finally {
       client.release();
     }
@@ -572,6 +575,8 @@ export class PatientsService {
         }
       }
       return rows[0] || null;
+    } catch (err) {
+      throw accountLinkConflict(err, 'patient');
     } finally {
       client.release();
     }

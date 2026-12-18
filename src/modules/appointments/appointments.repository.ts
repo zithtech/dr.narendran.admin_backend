@@ -1100,7 +1100,7 @@ export async function getAppointmentsByPatient(
       d.phone AS "docContactPhone"
     FROM appointments a
     LEFT JOIN doctors d ON (a.doctor_id = d.user_account_id OR a.doctor_id = d.id)
-    WHERE (a.patient_id = $1 OR a.patient_id IS NULL)
+    WHERE a.patient_id = $1
       AND ${isUpcoming
       ? `a.status IN ('scheduled', 'confirmed', 'rescheduled') AND a.scheduled_start >= NOW() - INTERVAL '1 hour'`
       : `(a.status IN ('completed', 'cancelled', 'no_show') OR a.scheduled_start < NOW() - INTERVAL '1 hour')`
@@ -1434,8 +1434,7 @@ export async function getAppointmentById(
       OR (SELECT user_account_id FROM doctors WHERE id = a.doctor_id) = $2 
       OR (SELECT id FROM doctors WHERE user_account_id = $2) = a.doctor_id 
       OR (SELECT user_account_id FROM patients WHERE id = a.patient_id) = $2 
-      OR (SELECT id FROM patients WHERE user_account_id = $2) = a.patient_id 
-      OR a.patient_id IS NULL
+      OR (SELECT id FROM patients WHERE user_account_id = $2) = a.patient_id
     )`}
   `;
 
@@ -1498,8 +1497,7 @@ export async function rescheduleAppointmentTx(params: {
            OR (SELECT user_account_id FROM doctors WHERE id = appointments.doctor_id) = $2 
            OR (SELECT id FROM doctors WHERE user_account_id = $2) = appointments.doctor_id 
            OR (SELECT user_account_id FROM patients WHERE id = appointments.patient_id) = $2 
-           OR (SELECT id FROM patients WHERE user_account_id = $2) = appointments.patient_id 
-           OR patient_id IS NULL
+           OR (SELECT id FROM patients WHERE user_account_id = $2) = appointments.patient_id
          )`;
     const apptParams = params.isAdmin ? [params.appointmentId] : [params.appointmentId, params.userId];
     const apptRes = await client.query<{
@@ -1777,8 +1775,7 @@ export async function cancelAppointmentTx(params: {
            OR (SELECT user_account_id FROM doctors WHERE id = appointments.doctor_id) = $2 
            OR (SELECT id FROM doctors WHERE user_account_id = $2) = appointments.doctor_id 
            OR (SELECT user_account_id FROM patients WHERE id = appointments.patient_id) = $2 
-           OR (SELECT id FROM patients WHERE user_account_id = $2) = appointments.patient_id 
-           OR patient_id IS NULL
+           OR (SELECT id FROM patients WHERE user_account_id = $2) = appointments.patient_id
          )`;
     const apptParams = params.isAdmin ? [params.appointmentId] : [params.appointmentId, params.userId];
     const apptRes = await client.query<{

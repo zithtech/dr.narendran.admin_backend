@@ -1,9 +1,34 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
+/**
+ * Settings a production server must have (see checkProduction in env.ts), with test
+ * values, so the production cases do not depend on the developer's own .env file.
+ */
+const PRODUCTION_BASELINE: Record<string, string | undefined> = {
+  JWT_SECRET: 'test-jwt-secret-0123456789abcdef0123456789abcdef',
+  SYSTEM_EMAIL: 'noreply@hms.test',
+  SYSTEM_APP_PASSWORD: 'test-mail-password',
+  SYSTEM_HOST: 'smtp.hms.test',
+  INTERNAL_SERVICE_SECRET: 'test-internal-secret-0123456789abcdef',
+  S3_BUCKET_NAME: 'test-bucket',
+  AWS_ACCESS_KEY_ID: 'test-access-key',
+  AWS_SECRET_ACCESS_KEY: 'test-secret-key',
+  R2_ACCOUNT_ID: undefined,
+  R2_ACCESS_KEY_ID: undefined,
+  R2_ENDPOINT: undefined,
+  TRUST_PROXY_HOPS: '1',
+};
+
 async function loadPortalModules(envOverrides: Record<string, string>) {
   vi.resetModules();
+  if (envOverrides['NODE_ENV'] === 'production') {
+    for (const [key, value] of Object.entries(PRODUCTION_BASELINE)) {
+      if (!(key in envOverrides)) vi.stubEnv(key, value);
+    }
+  }
   for (const [key, value] of Object.entries(envOverrides)) {
-    vi.stubEnv(key, value);
+    // An empty value stands for "not set": APP_URL, for one, must be a URL when present.
+    vi.stubEnv(key, value === '' ? undefined : value);
   }
   const portalUrl = await import('@/utils/portalUrl.js');
   const onboarding = await import('@/modules/onboarding/onboardingEmail.service.js');
@@ -115,11 +140,13 @@ describe('Environment-based Reset Password URL generation', () => {
   });
 
   it('continues rejecting unallowlisted third-party attacker origins in production', async () => {
-    const { extractRequestUrlContext, resolveAppBaseUrl } = await loadPortalModules({
+    // Production needs TRUST_PROXY_HOPS >= 1, so X-Forwarded-Host is read. Emailed
+    // reset links must still ignore it: a client can often set that header.
+    const { extractRequestUrlContext, resolveEmailLinkBaseUrl } = await loadPortalModules({
       NODE_ENV: 'production',
       APP_URL: 'https://hms.drnarendran.com',
       CORS_ORIGINS: 'https://hms.drnarendran.com',
-      TRUST_PROXY_HOPS: '0',
+      TRUST_PROXY_HOPS: '1',
     });
 
     const ctx = extractRequestUrlContext({
@@ -129,9 +156,22 @@ describe('Environment-based Reset Password URL generation', () => {
         'x-forwarded-proto': 'https',
       },
     });
-    expect(`${resolveAppBaseUrl(ctx)}/reset-password?token=safe`).toBe(
+    expect(`${resolveEmailLinkBaseUrl(ctx)}/reset-password?token=safe`).toBe(
       'https://hms.drnarendran.com/reset-password?token=safe',
     );
+  });
+
+  it('uses the browser origin for emailed links only when it is a configured origin', async () => {
+    const { extractRequestUrlContext, resolveEmailLinkBaseUrl } = await loadPortalModules({
+      NODE_ENV: 'production',
+      APP_URL: 'https://hms.drnarendran.com',
+      CORS_ORIGINS: 'https://hms.drnarendran.com,https://master.drnarendran.com',
+    });
+
+    const ctx = extractRequestUrlContext({
+      headers: { origin: 'https://master.drnarendran.com', host: 'api.drnarendran.com' },
+    });
+    expect(resolveEmailLinkBaseUrl(ctx)).toBe('https://master.drnarendran.com');
   });
 });
 

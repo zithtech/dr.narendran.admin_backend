@@ -15,7 +15,13 @@ import express, {type NextFunction, type Request, type Response} from 'express';
 import request from 'supertest';
 import {beforeEach, describe, expect, it, vi} from 'vitest';
 
-const db = vi.hoisted(() => ({query: vi.fn()}));
+import type * as PrescriptionsServiceModule from '@/modules/prescriptions/prescriptions.service.js';
+
+const db = vi.hoisted(() => ({
+  query: vi.fn(),
+  /** Client of pool.connect(), used by canAccessPrescription. */
+  client: {query: vi.fn(), release: vi.fn()},
+}));
 
 /** Who is signed in, by the X-As header of each request. */
 const USERS = vi.hoisted(
@@ -33,6 +39,13 @@ const USERS = vi.hoisted(
         role: 'patient',
         rbacRole: 'Patient',
       },
+      /** A patient account an admin gave a staff role in Roles & Permissions. */
+      carol: {
+        id: 'carol-account',
+        email: 'carol@example.test',
+        role: 'patient',
+        rbacRole: 'ADMIN',
+      },
       admin: {
         id: 'admin-account',
         email: 'admin@example.test',
@@ -45,9 +58,12 @@ const USERS = vi.hoisted(
 const OWN_IDS: Record<string, string[]> = vi.hoisted(() => ({
   'alice-account': ['alice-account', 'alice-patient'],
   'bob-account': ['bob-account', 'bob-patient'],
+  'carol-account': ['carol-account', 'carol-patient'],
 }));
 
-vi.mock('@/db/pool.js', () => ({pool: {query: db.query, connect: vi.fn()}}));
+vi.mock('@/db/pool.js', () => ({
+  pool: {query: db.query, connect: () => Promise.resolve(db.client)},
+}));
 vi.mock('@/http/middleware/authenticate.js', () => ({
   requireAuth: (req: Request, _res: Response, next: NextFunction) => {
     req.user = {
@@ -93,9 +109,28 @@ vi.mock('@/modules/patient_portal/patientOwnProfile.service.js', () => ({
     removePhoto: ok(),
   },
 }));
-vi.mock('@/modules/prescriptions/prescriptions.service.js', () => ({
-  prescriptionsService: {getPrescriptions: ok([])},
-}));
+/** The real service, so the real ownership rule (canAccessPrescription) decides. */
+vi.mock(
+  '@/modules/prescriptions/prescriptions.service.js',
+  async importOriginal => {
+    const {prescriptionsService} =
+      await importOriginal<typeof PrescriptionsServiceModule>();
+    return {
+      prescriptionsService: Object.assign(prescriptionsService, {
+        getPrescriptions: ok([]),
+        getPrescriptionById: vi.fn((id: string) =>
+          Promise.resolve({id, patient_id: id.replace('-rx', '-patient')}),
+        ),
+        getMedicinesByPrescriptionId: ok([]),
+        generatePrescriptionPdf: ok({
+          pdfBuffer: Buffer.from('%PDF'),
+          filename: 'rx.pdf',
+        }),
+        generatePrescriptionHtml: ok('<html></html>'),
+      }),
+    };
+  },
+);
 /** Every chat handler just answers: these tests are about who gets through the guard. */
 vi.mock('@/modules/chat/chat.controller.js', () => ({
   chatController: new Proxy(
@@ -191,6 +226,14 @@ const DOCTOR = '6f9619ff-8b86-4d01-b42d-00cf4fc964ff';
 beforeEach(() => {
   vi.clearAllMocks();
   postMigrationDatabase();
+  // patients rows: a record belongs to an account when it is one of OWN_IDS.
+  db.client.query.mockImplementation((sql: string, params?: unknown[]) => {
+    const [patientId, accountId] = (params ?? []) as string[];
+    const owns =
+      /FROM patients\s+WHERE \(id::text = \$1/.test(sql) &&
+      Boolean(OWN_IDS[String(accountId)]?.includes(String(patientId)));
+    return Promise.resolve({rows: owns ? [{'?column?': 1}] : []});
+  });
   vi.mocked(patientPortalService.getMyMedicalRecordFile).mockImplementation(
     () =>
       Promise.resolve({
@@ -430,5 +473,86 @@ describe('each patient route takes the patient from the session, never from the 
     const sql = db.query.mock.calls.map(c => String(c[0]));
     expect(sql.length).toBeGreaterThanOrEqual(2);
     for (const q of sql) expect(q).not.toMatch(/patient_id IS NULL/i);
+  });
+});
+
+describe('one prescription (detail, medicines, PDF, HTML, render): only its own patient or staff', () => {
+  const paths = (rx: string) =>
+    [
+      ['GET', `/prescriptions/${rx}`],
+      ['GET', `/prescriptions/${rx}/medicines`],
+      ['GET', `/prescriptions/${rx}/pdf`],
+      ['GET', `/prescriptions/${rx}/html`],
+      ['POST', '/prescriptions/render-pdf'],
+    ] as const;
+  const call = (
+    method: 'GET' | 'POST',
+    path: string,
+    rx: string,
+    who: keyof typeof USERS,
+  ) =>
+    method === 'GET'
+      ? request(app).get(path).set(as(who))
+      : request(app).post(path).set(as(who)).send({prescriptionId: rx});
+
+  it.each(['alice', 'carol'] as const)(
+    "%s (a patient account) is refused another patient's prescription on every path",
+    async who => {
+      for (const [method, path] of paths('bob-rx')) {
+        const res = await call(method, path, 'bob-rx', who);
+        expect({path, status: res.status}).toEqual({path, status: 403});
+      }
+      expect(
+        prescriptionsService.generatePrescriptionPdf,
+      ).not.toHaveBeenCalled();
+      expect(
+        prescriptionsService.generatePrescriptionHtml,
+      ).not.toHaveBeenCalled();
+      expect(
+        prescriptionsService.getMedicinesByPrescriptionId,
+      ).not.toHaveBeenCalled();
+    },
+  );
+
+  it('a patient account with a staff role still opens its own prescription on every path', async () => {
+    for (const [method, path] of paths('carol-rx')) {
+      const res = await call(method, path, 'carol-rx', 'carol');
+      expect({path, status: res.status}).toEqual({path, status: 200});
+    }
+  });
+
+  it('staff open any patient’s prescription on every path', async () => {
+    for (const [method, path] of paths('bob-rx')) {
+      const res = await call(method, path, 'bob-rx', 'admin');
+      expect({path, status: res.status}).toEqual({path, status: 200});
+    }
+  });
+
+  it("a patient account with a staff role cannot export another patient's dossier", async () => {
+    const res = await request(app)
+      .post('/prescriptions/render-pdf')
+      .set(as('carol'))
+      .send({patientId: 'bob-patient'});
+    expect(res.status).toBe(403);
+  });
+
+  it('a patient account with a staff role is still scoped on prescription lists', async () => {
+    const other = await request(app)
+      .get('/prescriptions/patient/bob-patient')
+      .set(as('carol'));
+    expect(other.status).toBe(403);
+    expect(
+      (
+        await request(app)
+          .get('/prescriptions?patient_id=bob-patient')
+          .set(as('carol'))
+      ).status,
+    ).toBe(200);
+    expect(
+      vi.mocked(prescriptionsService.getPrescriptions).mock.calls.at(-1)![0],
+    ).toMatchObject({
+      patient_ids: OWN_IDS['carol-account'],
+      patient_id: undefined,
+    });
   });
 });

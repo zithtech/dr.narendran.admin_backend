@@ -31,6 +31,37 @@ async function ownPatientIds(user: Request['user']): Promise<string[] | null> {
   return patientPortalService.resolveAllPatientIdentityIds(user.id);
 }
 
+/**
+ * One prescription may be opened, listed with its medicines, or downloaded only by
+ * staff allowed to see it or by the patient it belongs to. Whether the caller is a
+ * patient comes from the account type (`user.role`), never from the RBAC role: a
+ * patient account given a staff role in Roles & Permissions is still a patient and
+ * still sees only its own prescriptions.
+ */
+async function assertCanViewPrescription(
+  user: Request['user'],
+  prescription: NonNullable<
+    Awaited<ReturnType<typeof prescriptionsService.getPrescriptionById>>
+  >,
+): Promise<void> {
+  if (!user) throw new UnauthorizedError('Authentication required.');
+  const role =
+    user.role.toLowerCase() === 'patient'
+      ? 'patient'
+      : user.rbacRole || user.role;
+  if (
+    !(await prescriptionsService.canAccessPrescription(
+      user.id,
+      role,
+      prescription,
+    ))
+  ) {
+    throw new ForbiddenError(
+      'You do not have permission to view this prescription.',
+    );
+  }
+}
+
 export const PrescriptionsController = {
   async getAll(req: Request, res: Response) {
     try {
@@ -188,19 +219,7 @@ export const PrescriptionsController = {
         return;
       }
 
-      const user = (req as any).user;
-      if (user) {
-        const isAuthorized = await prescriptionsService.canAccessPrescription(
-          user.id,
-          user.rbacRole || user.role,
-          prescription,
-        );
-        if (!isAuthorized) {
-          throw new ForbiddenError(
-            'You do not have permission to view this prescription.',
-          );
-        }
-      }
+      await assertCanViewPrescription((req as any).user, prescription);
 
       res.json({status: 'success', data: prescription});
     } catch (err) {
@@ -217,19 +236,7 @@ export const PrescriptionsController = {
         return;
       }
 
-      const user = (req as any).user;
-      if (user) {
-        const isAuthorized = await prescriptionsService.canAccessPrescription(
-          user.id,
-          user.rbacRole || user.role,
-          prescription,
-        );
-        if (!isAuthorized) {
-          throw new ForbiddenError(
-            'You do not have permission to view this prescription.',
-          );
-        }
-      }
+      await assertCanViewPrescription((req as any).user, prescription);
 
       const medicines =
         await prescriptionsService.getMedicinesByPrescriptionId(id);
@@ -289,20 +296,7 @@ export const PrescriptionsController = {
         res.status(404).json({error: 'Prescription not found'});
         return;
       }
-      const user = (req as any).user;
-      if (!user) {
-        throw new UnauthorizedError('Authentication required.');
-      }
-      const isAuthorized = await prescriptionsService.canAccessPrescription(
-        user.id,
-        user.rbacRole || user.role,
-        prescription,
-      );
-      if (!isAuthorized) {
-        throw new ForbiddenError(
-          'You do not have permission to view this prescription.',
-        );
-      }
+      await assertCanViewPrescription((req as any).user, prescription);
       const {pdfBuffer, filename} =
         await prescriptionsService.generatePrescriptionPdf(id);
       const disposition =
@@ -332,20 +326,7 @@ export const PrescriptionsController = {
         res.status(404).json({error: 'Prescription not found'});
         return;
       }
-      const user = (req as any).user;
-      if (!user) {
-        throw new UnauthorizedError('Authentication required.');
-      }
-      const isAuthorized = await prescriptionsService.canAccessPrescription(
-        user.id,
-        user.rbacRole || user.role,
-        prescription,
-      );
-      if (!isAuthorized) {
-        throw new ForbiddenError(
-          'You do not have permission to view this prescription.',
-        );
-      }
+      await assertCanViewPrescription((req as any).user, prescription);
       const html = await prescriptionsService.generatePrescriptionHtml(id);
       res.setHeader('Content-Type', 'text/html');
       res.send(html);
@@ -381,18 +362,7 @@ export const PrescriptionsController = {
           res.status(404).json({error: 'Prescription not found'});
           return;
         }
-        if (user) {
-          const isAuthorized = await prescriptionsService.canAccessPrescription(
-            user.id,
-            user.rbacRole || user.role,
-            prescription,
-          );
-          if (!isAuthorized) {
-            throw new ForbiddenError(
-              'You do not have permission to view this prescription.',
-            );
-          }
-        }
+        await assertCanViewPrescription(user, prescription);
         const {pdfBuffer, filename} =
           await prescriptionsService.generatePrescriptionPdf(prescriptionId);
         const rawFilename =

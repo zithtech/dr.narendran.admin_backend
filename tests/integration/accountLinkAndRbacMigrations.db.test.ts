@@ -10,6 +10,7 @@
  *     npx vitest run tests/integration/accountLinkAndRbacMigrations.db.test.ts
  */
 import {randomUUID} from 'node:crypto';
+import {readFileSync} from 'node:fs';
 
 import type {MigrationBuilder} from 'node-pg-migrate';
 import {Pool, type PoolClient} from 'pg';
@@ -23,6 +24,7 @@ import {
 
 import * as uniqueLinks from '../../migrations/1805000000000_unique_user_account_links.js';
 import * as legacyDenials from '../../migrations/1805100000000_drop_legacy_mandatory_denials.js';
+import * as repairLinks from '../../migrations/1805200000000_repair_unique_user_account_links.js';
 
 const URL = process.env['PG_DISPOSABLE_URL'];
 
@@ -88,7 +90,13 @@ describe.skipIf(!URL)('on a disposable PostgreSQL', () => {
       )
     ).rows;
 
-  describe('migration 1805000000000: one record per user account', () => {
+  describe('migrations 1805000000000 + 1805200000000 (repair): one record per user account', () => {
+    /** Both migrations in order, as on any database that is brought up to date. */
+    async function upgrade() {
+      await migrate(uniqueLinks, 'up');
+      await migrate(repairLinks, 'up');
+    }
+
     async function baseTables(linkIndex = '') {
       await pool.query(BASE_TABLES);
       if (linkIndex) await pool.query(linkIndex);
@@ -113,7 +121,7 @@ describe.skipIf(!URL)('on a disposable PostgreSQL', () => {
         ALTER TABLE doctors  ADD CONSTRAINT doctors_user_account_id_key  UNIQUE (user_account_id);
         ALTER TABLE patients ADD CONSTRAINT patients_user_account_id_key UNIQUE (user_account_id);
       `);
-      await migrate(uniqueLinks, 'up');
+      await upgrade();
       expect((await linkIndexes('doctors')).map(i => i.name)).toEqual([
         'doctors_user_account_id_key',
       ]);
@@ -129,7 +137,7 @@ describe.skipIf(!URL)('on a disposable PostgreSQL', () => {
         CREATE UNIQUE INDEX doctors_link ON doctors (user_account_id) WHERE user_account_id IS NOT NULL;
         CREATE UNIQUE INDEX patients_link ON patients (user_account_id) WHERE user_account_id IS NOT NULL;
       `);
-      await migrate(uniqueLinks, 'up');
+      await upgrade();
       expect((await linkIndexes('doctors')).map(i => i.name)).toEqual([
         'doctors_link',
       ]);
@@ -161,28 +169,108 @@ describe.skipIf(!URL)('on a disposable PostgreSQL', () => {
       ],
     ])('does not count %s: adds the full index', async (_label, existing) => {
       await baseTables(existing);
-      await migrate(uniqueLinks, 'up');
+      await upgrade();
       const indexes = await linkIndexes('doctors');
+      // The first release adds it for some of these, the repair for the rest.
       expect(
-        indexes.find(i => i.name === 'uq_doctors_user_account_id'),
+        indexes.find(i => /^uq_doctors_user_account_(id|link)$/.test(i.name)),
       ).toMatchObject({valid: true});
       // Covered even for rows the old index left out (here: an inactive record).
       await expectEnforced('doctors', 'INACTIVE');
     });
 
-    it('rebuilds its own index when an earlier run left it invalid', async () => {
+    it.each([
+      [
+        'a partial index covering active rows only',
+        `CREATE UNIQUE INDEX x ON doctors (user_account_id) WHERE status = 'ACTIVE'`,
+      ],
+      [
+        'a deferred constraint',
+        `ALTER TABLE doctors ADD CONSTRAINT x UNIQUE (user_account_id) DEFERRABLE INITIALLY DEFERRED`,
+      ],
+      [
+        'its own index left invalid',
+        `CREATE UNIQUE INDEX uq_doctors_user_account_id ON doctors (user_account_id) WHERE user_account_id IS NOT NULL;
+         UPDATE pg_index SET indisvalid = false WHERE indexrelid = 'uq_doctors_user_account_id'::regclass`,
+      ],
+    ])(
+      'repairs a database where the first release already ran and accepted %s',
+      async (_label, existing) => {
+        await baseTables(existing);
+        await migrate(uniqueLinks, 'up');
+        // The first release was satisfied and added nothing usable...
+        expect(
+          (await linkIndexes('doctors')).some(
+            i => i.name === 'uq_doctors_user_account_link',
+          ),
+        ).toBe(false);
+        // ...so the forward repair adds the full index.
+        await migrate(repairLinks, 'up');
+        expect(
+          (await linkIndexes('doctors')).find(
+            i => i.name === 'uq_doctors_user_account_link',
+          ),
+        ).toMatchObject({valid: true});
+        await expectEnforced('doctors', 'INACTIVE');
+      },
+    );
+
+    it('repair rebuilds its own index when an earlier run left it invalid', async () => {
       await baseTables(`
-        CREATE UNIQUE INDEX uq_doctors_user_account_id ON doctors (user_account_id) WHERE user_account_id IS NOT NULL;
-        UPDATE pg_index SET indisvalid = false WHERE indexrelid = 'uq_doctors_user_account_id'::regclass;
+        ALTER TABLE doctors ADD CONSTRAINT x UNIQUE (user_account_id) DEFERRABLE INITIALLY DEFERRED;
+        CREATE UNIQUE INDEX uq_doctors_user_account_link ON doctors (user_account_id) WHERE user_account_id IS NOT NULL;
+        UPDATE pg_index SET indisvalid = false WHERE indexrelid = 'uq_doctors_user_account_link'::regclass;
       `);
-      await migrate(uniqueLinks, 'up');
-      expect(await linkIndexes('doctors')).toEqual([
-        expect.objectContaining({
-          name: 'uq_doctors_user_account_id',
-          valid: true,
-        }),
-      ]);
+      await migrate(repairLinks, 'up');
+      expect(
+        (await linkIndexes('doctors')).find(
+          i => i.name === 'uq_doctors_user_account_link',
+        ),
+      ).toMatchObject({valid: true});
       await expectEnforced('doctors');
+    });
+
+    it('a new tenant database (unique constraints from the tenant schema): repair changes nothing', async () => {
+      await baseTables(`
+        ALTER TABLE doctors  ADD CONSTRAINT doctors_user_account_id_key  UNIQUE (user_account_id);
+        ALTER TABLE patients ADD CONSTRAINT patients_user_account_id_key UNIQUE (user_account_id);
+      `);
+      await migrate(repairLinks, 'up');
+      expect((await linkIndexes('doctors')).map(i => i.name)).toEqual([
+        'doctors_user_account_id_key',
+      ]);
+      expect((await linkIndexes('patients')).map(i => i.name)).toEqual([
+        'patients_user_account_id_key',
+      ]);
+    });
+
+    it('repair stops when an account is already linked twice, and changes nothing', async () => {
+      await baseTables(
+        `CREATE UNIQUE INDEX x ON doctors (user_account_id) WHERE status = 'ACTIVE'`,
+      );
+      const account = randomUUID();
+      await pool.query(
+        `INSERT INTO doctors (user_account_id, status) VALUES ($1, 'ACTIVE'), ($1, 'INACTIVE')`,
+        [account],
+      );
+      await expect(migrate(repairLinks, 'up')).rejects.toMatchObject({
+        code: '23505',
+      });
+      expect((await linkIndexes('doctors')).map(i => i.name)).toEqual(['x']);
+    });
+
+    it('repair runs twice without change, and down drops only its own indexes', async () => {
+      await baseTables(
+        `CREATE UNIQUE INDEX x ON doctors (user_account_id) WHERE status = 'ACTIVE'`,
+      );
+      await upgrade();
+      await migrate(repairLinks, 'up');
+      expect((await linkIndexes('doctors')).map(i => i.name)).toEqual([
+        'uq_doctors_user_account_link',
+        'x',
+      ]);
+      await migrate(repairLinks, 'down');
+      expect((await linkIndexes('doctors')).map(i => i.name)).toEqual(['x']);
     });
 
     it('stops when an account is already linked twice, and changes nothing', async () => {
@@ -285,7 +373,7 @@ describe.skipIf(!URL)('on a disposable PostgreSQL', () => {
         'with the migration, one %s link wins and the others get the conflict message',
         async (table, role) => {
           await baseTables();
-          await migrate(uniqueLinks, 'up');
+          await upgrade();
           const {results, stored} = await race(table, role);
           expect(stored).toBe(1);
           expect(results.filter(r => r === 'linked')).toHaveLength(1);
@@ -445,6 +533,46 @@ describe.skipIf(!URL)('on a disposable PostgreSQL', () => {
           r.role_name === 'ADMIN' && r.module_slug === 'SETTINGS',
       );
       expect(settings).toMatchObject({can_read: true});
+    });
+
+    it('the pre-deployment audit query lists exactly the rows the migration removes, and changes nothing', async () => {
+      await seed();
+      const audit = readFileSync(
+        new globalThis.URL(
+          '../../sql/audit_mandatory_denials_1805100000000.sql',
+          import.meta.url,
+        ),
+        'utf8',
+      );
+      const before = await snapshot();
+      const listed = (await pool.query(audit)).rows;
+      expect(await snapshot()).toEqual(before);
+      expect(listed).toEqual([
+        {
+          role_name: 'ADMIN',
+          module_slug: 'SETTINGS',
+          mandatory_in_package: 'ADMIN',
+        },
+        {
+          role_name: 'Patient',
+          module_slug: 'PRESCRIPTIONS',
+          mandatory_in_package: 'PATIENT',
+        },
+        {
+          role_name: 'Senior Doctor',
+          module_slug: 'DASHBOARD',
+          mandatory_in_package: 'DOCTOR',
+        },
+      ]);
+      await migrate(legacyDenials, 'up');
+      const removed = (
+        await pool.query(
+          `SELECT role_name, module_slug FROM ${BACKUP} ORDER BY 1, 2`,
+        )
+      ).rows;
+      expect(removed).toEqual(
+        listed.map(({role_name, module_slug}) => ({role_name, module_slug})),
+      );
     });
 
     it('down refuses to run without its backup', async () => {

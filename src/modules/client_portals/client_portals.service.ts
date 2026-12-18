@@ -8,7 +8,7 @@ import type { PoolClient } from 'pg';
 import { env } from '@/config/env.js';
 import { pool } from '@/db/pool.js';
 import { ConflictError, NotFoundError, UnauthorizedError, ValidationError } from '@/http/errors.js';
-import { labPortalService } from '@/modules/lab_portal/lab_portal.service.js';
+import { type EmailDelivery, labPortalService } from '@/modules/lab_portal/lab_portal.service.js';
 import { buildClientPortalLoginUrl, type PortalUrlContext } from '@/utils/portalUrl.js';
 
 // Mail transporter configured with Zoho SMTP settings
@@ -57,14 +57,14 @@ async function sendPortalInvitationEmail(params: {
   portalToken: string;
   isResend?: boolean | undefined;
   urlContext?: PortalUrlContext | undefined;
-}) {
+}): Promise<EmailDelivery> {
   const { toEmail, role, password, portalToken, isResend, urlContext } = params;
   const sysEmail = process.env['SYSTEM_EMAIL'];
   const sysPass = process.env['SYSTEM_APP_PASSWORD'];
 
   if (!sysEmail || !sysPass) {
     console.log(`[EMAIL] Zoho SMTP not configured, skipping email to ${toEmail}`);
-    return;
+    return 'not_configured';
   }
 
   const loginUrl = buildClientLoginUrl(portalToken, urlContext);
@@ -143,8 +143,10 @@ async function sendPortalInvitationEmail(params: {
       html,
     });
     console.log(`[EMAIL] Portal invite link successfully sent to ${toEmail}`);
+    return 'sent';
   } catch (err) {
     console.error(`[EMAIL ERROR] Failed to send portal email to ${toEmail}:`, err);
+    return 'failed';
   }
 }
 
@@ -296,6 +298,7 @@ export const clientPortalsService = {
       ...result.account,
       role: 'Lab Admin',
       login_url: result.login_url,
+      email_delivery: result.email_delivery,
     };
   },
 
@@ -440,8 +443,9 @@ export const clientPortalsService = {
     }
 
     const legacy = legacyRows[0];
+    let email_delivery: EmailDelivery = 'not_requested';
     if (input.sendEmail !== false) {
-      await sendPortalInvitationEmail({
+      email_delivery = await sendPortalInvitationEmail({
         toEmail: legacy.username,
         role: legacy.role,
         password: input.newPassword,
@@ -453,7 +457,7 @@ export const clientPortalsService = {
         },
       });
     }
-    return { success: true, message: 'Password reset successfully.' };
+    return { success: true, message: 'Password reset successfully.', email_delivery };
   },
 
   async resendInvite(id: string, urlContext?: PortalUrlContext) {
@@ -469,9 +473,10 @@ export const clientPortalsService = {
 
     if (rows.length > 0) {
       const record = rows[0];
-      await labPortalService.resendPortalInvite(record.lab_id, urlContext);
+      const sent = await labPortalService.resendPortalInvite(record.lab_id, urlContext);
       return {
-        success: true,
+        success: sent.success,
+        email_delivery: sent.email_delivery,
         email: record.email,
         username: record.username,
         role: 'Lab Admin',
@@ -491,7 +496,7 @@ export const clientPortalsService = {
       throw new NotFoundError('Client portal record');
     }
     const legacy = legacyRows[0];
-    await sendPortalInvitationEmail({
+    const email_delivery = await sendPortalInvitationEmail({
       toEmail: legacy.username,
       role: legacy.role,
       portalToken: legacy.portal_token,
@@ -499,7 +504,8 @@ export const clientPortalsService = {
       urlContext,
     });
     return {
-      success: true,
+      success: email_delivery === 'sent',
+      email_delivery,
       email: legacy.username,
       username: legacy.username,
       role: legacy.role,

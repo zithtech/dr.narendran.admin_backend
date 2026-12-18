@@ -10,6 +10,7 @@ import { signAccessToken } from '@/modules/auth/tokens.js';
 import { scheduleOnboardingEmail } from '@/modules/onboarding/onboardingEmail.service.js';
 import { settingsService } from '@/modules/settings/settings.service.js';
 import type { UserRole } from '@/modules/users/users.types.js';
+import { extractRequestUrlContext } from '@/utils/portalUrl.js';
 
 const loginSchema = z.preprocess(
   (val: unknown) => {
@@ -199,7 +200,10 @@ export const TenantAuthController = {
         return;
       }
 
-      const result = await tenantAuthService.requestPasswordReset(email.trim());
+      const result = await tenantAuthService.requestPasswordReset(
+        email.trim(),
+        extractRequestUrlContext(req),
+      );
       res.json(result);
     } catch (err) {
       throw toAppError(err, 'Failed to process forgot password request');

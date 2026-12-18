@@ -348,6 +348,18 @@ export const PATIENT_DEFAULT_PERMISSIONS: PermissionInput[] = [
   { module_slug: 'REVIEWS', can_read: true, can_create: true, can_update: true, can_write: true, can_delete: false, can_manage: false },
 ];
 
+/**
+ * Patient self-service that needs no entry in Roles & Permissions (the PATIENT role was
+ * removed there). Each module's own service limits every request to the patient's own
+ * records: chat to conversations the patient takes part in, and delete to the patient's
+ * own messages. Staff-wide endpoints of these modules (e.g. the support queue) are behind
+ * other modules and stay closed. An explicit row for the module in a patient role's
+ * matrix still overrides this, including an all-off row.
+ */
+export const PATIENT_SELF_SERVICE_PERMISSIONS: PermissionInput[] = [
+  { module_slug: 'CHAT', can_read: true, can_create: true, can_update: false, can_write: true, can_delete: true, can_manage: false },
+];
+
 export type PortalType = 'PATIENT' | 'DOCTOR' | 'ADMIN';
 
 /**
@@ -937,15 +949,29 @@ export const rbacService = {
       if (grantsAnything(row)) permissions.push(row);
     }
     for (const slug of configurable) {
-      if (explicit.has(slug) && grantsAnything(explicit.get(slug)!)) continue;
+      const row = explicit.get(slug);
+      if (row && grantsAnything(row)) continue;
       const entry = packageEntry.get(slug);
-      if (entry?.is_enabled) {
+      if (!entry?.is_enabled) {
+        // Off in the package and not granted: no fallback may open it.
+        disabledModules.add(slug);
+      } else if (!row) {
+        // No row in the matrix: the package's default access applies.
         permissions.push(
           normalizePermissionRow({ ...defaultActionTemplate(portalType!, slug), module_slug: slug, can_read: true }),
         );
+      } else if (entry.is_mandatory) {
+        // Every action switched off in the matrix is an explicit denial, never replaced
+        // by the package defaults. A mandatory module stays visible, but read-only.
+        permissions.push(normalizePermissionRow({ module_slug: slug, can_read: true }));
       } else {
-        // Off in the package and not granted: no fallback may open it.
         disabledModules.add(slug);
+      }
+    }
+    if (portalType === 'PATIENT') {
+      for (const baseline of PATIENT_SELF_SERVICE_PERMISSIONS) {
+        if (explicit.has(baseline.module_slug)) continue;
+        permissions.push(normalizePermissionRow({ ...baseline }));
       }
     }
 

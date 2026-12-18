@@ -1,10 +1,11 @@
 import { Router } from 'express';
 
 import { requireAuth, requireRole } from '@/http/middleware/authenticate.js';
-import { requirePermission } from '@/http/middleware/rbac.middleware.js';
+import { requireAnyPermission, requirePermission } from '@/http/middleware/rbac.middleware.js';
 import { uploadSingle } from '@/http/middleware/uploadSingle.js';
 import { IMAGE_FILE_TYPES } from '@/modules/chat/fileValidation.js';
 import { uploadImage } from '@/modules/upload/upload.controller.js';
+import { linkableUserAccountsHandler } from '@/modules/user_accounts/userAccountLink.js';
 
 import { DoctorsController } from './doctors.controller.js';
 
@@ -45,6 +46,17 @@ doctorsRouter.put(
   '/settings',
   requirePermission('DOCTORS', 'update', ['SETTINGS']),
   DoctorsController.updateSettings,
+);
+
+// The Doctor form's account picker: whoever may create or edit doctors, without
+// needing User Accounts access. Must be defined before /:id.
+doctorsRouter.get(
+  '/linkable-accounts',
+  requireAnyPermission([
+    ['DOCTORS', 'create'],
+    ['DOCTORS', 'update'],
+  ]),
+  linkableUserAccountsHandler('DOCTOR', 'doctors'),
 );
 
 // Doctor Catalog & Management

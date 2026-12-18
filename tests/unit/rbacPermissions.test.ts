@@ -282,9 +282,10 @@ describe('RBAC Service & Middleware Permission Enforcement', () => {
     it('Default Package modules that are on are visible without a grant; off and ungranted stays hidden', async () => {
       mockAccessQueries({
         role: { name: 'DOCTOR_ONLY_DEFAULTS', is_system_role: false },
-        rbacRows: ['APPOINTMENTS', 'PRESCRIPTIONS', 'PHARMACY'].map(allFalse),
+        // No row at all for APPOINTMENTS or AVAILABILITY in the role's matrix.
+        rbacRows: ['PRESCRIPTIONS', 'PHARMACY'].map(allFalse),
         portalRows: [
-          // On in the package, no grant: visible with the package's default access
+          // On in the package, no row: visible with the package's default access
           { module_slug: 'APPOINTMENTS', is_mandatory: false, is_enabled: true },
           // Mandatory: shown with the built-in doctor template
           { module_slug: 'AVAILABILITY', is_mandatory: true, is_enabled: true },
@@ -374,7 +375,8 @@ describe('RBAC Service & Middleware Permission Enforcement', () => {
 
       const access = await rbacService.getEffectiveAccess('patient_login_alias');
       expect(access.portalType).toBe('PATIENT');
-      expect(access.permissions.map((p) => p.module_slug)).toEqual(['DASHBOARD']);
+      // The package's modules, plus the patient's own chat (self-service baseline).
+      expect(access.permissions.map((p) => p.module_slug)).toEqual(['DASHBOARD', 'CHAT']);
     });
 
     // Medical Records on in the Patient package, off in the Doctor and Admin
@@ -388,7 +390,7 @@ describe('RBAC Service & Middleware Permission Enforcement', () => {
           rbacRows: [readOnly('MEDICAL_RECORDS')],
           portalRows: pkg(true),
         });
-        expect(await visibleOf('PATIENT')).toEqual(['MEDICAL_RECORDS']);
+        expect(await visibleOf('PATIENT')).toEqual(['CHAT', 'MEDICAL_RECORDS']);
         await expect(rbacService.hasPermission('PATIENT', 'MEDICAL_RECORDS', 'read')).resolves.toBe(true);
       });
 
@@ -508,28 +510,78 @@ describe('RBAC Service & Middleware Permission Enforcement', () => {
       await expect(rbacService.hasPermission('Patient', 'CLIENT_PORTALS', 'read')).resolves.toBe(false);
     });
 
-    it('denies CHAT, SETTINGS, and other unassigned modules even when PATIENT_SUPPORT or USERS are granted', async () => {
+    it('denies SETTINGS and other unassigned modules even when PATIENT_SUPPORT or USERS are granted', async () => {
       mockAccessQueries({
         role: { name: 'Patient', is_system_role: false },
         rbacRows: [readOnly('PATIENT_SUPPORT'), readOnly('USERS'), readOnly('PATIENTS')],
       });
       await expect(rbacService.hasPermission('Patient', 'PATIENT_SUPPORT', 'read')).resolves.toBe(true);
       await expect(rbacService.hasPermission('Patient', 'USERS', 'read')).resolves.toBe(true);
-      await expect(rbacService.hasPermission('Patient', 'CHAT', 'read')).resolves.toBe(false);
       await expect(rbacService.hasPermission('Patient', 'SETTINGS', 'read')).resolves.toBe(false);
       await expect(rbacService.hasPermission('Patient', 'ATTENDANCE', 'read')).resolves.toBe(false);
       await expect(rbacService.hasPermission('Patient', 'PATIENT_TIMELINES', 'read')).resolves.toBe(false);
+    });
 
-      // Patient middleware obeys dynamic RBAC permissions strictly (never bypasses for Patient)
-      const patientReq = {
+    const patientReq = (rbacRole: string) =>
+      ({
         headers: {},
         query: {},
-        user: { id: 'p-1', email: 'patient@clinic.test', role: 'patient', rbacRole: 'Patient' },
-      } as unknown as Request;
-      const nextDenied = vi.fn() as unknown as NextFunction;
-      await requirePermissionOrPatient('CHAT', 'read')(patientReq, {} as Response, nextDenied);
+        user: { id: 'p-1', email: 'patient@clinic.test', role: 'patient', rbacRole },
+      }) as unknown as Request;
+
+    it('keeps an explicit all-off row as a denial: the Default Package never reopens it', async () => {
+      mockAccessQueries({
+        role: { name: 'DOCTOR_DENIED', is_system_role: false },
+        rbacRows: [allFalse('APPOINTMENTS'), allFalse('PRESCRIPTIONS')],
+        portalRows: [
+          { module_slug: 'APPOINTMENTS', is_mandatory: false, is_enabled: true },
+          { module_slug: 'PRESCRIPTIONS', is_mandatory: true, is_enabled: true },
+        ],
+      });
+
+      // On in the package but switched off in the matrix: hidden, no action at all.
+      for (const action of ['read', 'create', 'update', 'delete', 'manage'] as const) {
+        await expect(rbacService.hasPermission('DOCTOR_DENIED', 'APPOINTMENTS', action)).resolves.toBe(false);
+      }
+      const access = await rbacService.getEffectiveAccess('DOCTOR_DENIED');
+      expect(access.disabledModules).toContain('APPOINTMENTS');
+
+      // Mandatory in the package: still visible, but read-only, not the doctor template.
+      await expect(rbacService.hasPermission('DOCTOR_DENIED', 'PRESCRIPTIONS', 'read')).resolves.toBe(true);
+      for (const action of ['create', 'update', 'delete', 'manage'] as const) {
+        await expect(rbacService.hasPermission('DOCTOR_DENIED', 'PRESCRIPTIONS', action)).resolves.toBe(false);
+      }
+    });
+
+    it('lets patients keep their own chat after the PATIENT role is removed, and nothing staff-wide', async () => {
+      // As after migration 1803900000000: no patient role in Roles & Permissions.
+      mockAccessQueries({
+        role: null,
+        allRoles: [{ name: 'ADMIN', is_system_role: false }],
+        portalRows: [{ module_slug: 'APPOINTMENTS', is_mandatory: true, is_enabled: true }],
+      });
+
+      for (const action of ['read', 'create', 'delete'] as const) {
+        const next = vi.fn() as unknown as NextFunction;
+        requirePermission('CHAT', action)(patientReq('patient'), {} as Response, next);
+        await vi.waitFor(() => expect(next).toHaveBeenCalledWith());
+      }
+      await expect(rbacService.hasPermission('patient', 'CHAT', 'manage')).resolves.toBe(false);
+      // The staff support queue and other staff modules stay closed.
+      await expect(rbacService.hasPermission('patient', 'PATIENT_SUPPORT', 'read')).resolves.toBe(false);
+      await expect(rbacService.hasPermission('patient', 'PATIENTS', 'read')).resolves.toBe(false);
+      await expect(rbacService.hasPermission('patient', 'USERS', 'read')).resolves.toBe(false);
+    });
+
+    it('an explicit all-off CHAT row for a patient role still turns chat off', async () => {
+      mockAccessQueries({
+        role: { name: 'Patient', is_system_role: false },
+        rbacRows: [allFalse('CHAT')],
+      });
+      const next = vi.fn() as unknown as NextFunction;
+      requirePermissionOrPatient('CHAT', 'read')(patientReq('Patient'), {} as Response, next);
       await vi.waitFor(() => {
-        expect(nextDenied).toHaveBeenCalledWith(expect.any(ForbiddenError));
+        expect(next).toHaveBeenCalledWith(expect.any(ForbiddenError));
       });
     });
   });

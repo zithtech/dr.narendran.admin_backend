@@ -12,6 +12,7 @@ import {
   reschedulePatientAppointmentSchema,
 } from './patient_portal.schema.js';
 import { patientPortalService } from './patient_portal.service.js';
+import { patientAdmissionsService } from './patientAdmissions.service.js';
 import { updateOwnProfileSchema } from './patientOwnProfile.schema.js';
 import { patientOwnProfileService } from './patientOwnProfile.service.js';
 
@@ -66,6 +67,12 @@ export const patientPortalController = {
   async removeOwnPhoto(req: Request, res: Response): Promise<void> {
     const user = assertPatientUser(req);
     res.json({ status: 'success', data: await patientOwnProfileService.removePhoto(user.id) });
+  },
+
+  async getMyAdmissions(req: Request, res: Response): Promise<void> {
+    const user = assertPatientUser(req);
+    res.setHeader('Cache-Control', 'private, no-store');
+    res.json({ status: 'success', data: await patientAdmissionsService.getMyAdmissions(user.id) });
   },
 
   async listDoctors(req: Request, res: Response): Promise<void> {

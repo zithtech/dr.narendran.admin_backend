@@ -5,6 +5,7 @@ import { logger } from '@/lib/logger.js';
 import { parseDeleteType } from '@/modules/chat/chat.controller.js';
 import * as chatRepo from '@/modules/chat/chat.repository.js';
 import { chatService } from '@/modules/chat/chat.service.js';
+import { guardChatSocket, socketMayChat } from '@/modules/chat/chatAccess.js';
 import { notificationService } from '@/modules/notifications/notification.service.js';
 import { NotificationType } from '@/modules/notifications/notification.types.js';
 
@@ -20,6 +21,9 @@ export function registerChatSocketHandlers(io: Server, socket: Socket): void {
     socket.disconnect(true);
     return;
   }
+
+  // Every chat event needs the CHAT permission, as on the HTTP routes.
+  guardChatSocket(socket);
 
   // Multi-device presence tracking
   presenceManager.addUserSocket(userId, socket.id);
@@ -38,6 +42,7 @@ export function registerChatSocketHandlers(io: Server, socket: Socket): void {
   // Catch up undelivered messages for this newly connected user
   void (async () => {
     try {
+      if (!(await socketMayChat(socket, 'read'))) return;
       const resolved = await chatService.resolveUserIdentity(userId, userRole);
       const recipientIds = resolved.senderType === 'PATIENT'
         ? (resolved.patientIds || [resolved.patientId || userId])

@@ -9,7 +9,18 @@ vi.mock('nodemailer', () => ({ default: { createTransport: () => ({ sendMail }) 
 import fs from 'node:fs';
 import { Readable } from 'node:stream';
 
+import type { NextFunction, Request, Response } from 'express';
 import request from 'supertest';
+
+// The proxy needs a signed-in user; these tests are about what it serves, not about login.
+vi.mock('@/http/middleware/authenticate.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@/http/middleware/authenticate.js')>();
+  const signedIn = (req: Request, _res: Response, next: NextFunction) => {
+    req.user = { id: 'u1', email: 'u@example.test', role: 'admin', tokenVersion: 1 } as never;
+    next();
+  };
+  return { ...actual, requireAuth: signedIn, requireMediaAuth: signedIn };
+});
 
 import { buildApp } from '@/http/app.js';
 import { LabReferralEmailService } from '@/modules/labs/labReferralEmail.service.js';
@@ -189,7 +200,9 @@ describe('image proxy', () => {
     const fetchMock = vi.spyOn(globalThis, 'fetch').mockImplementation(() =>
       Promise.resolve(new Response('file', { headers: { 'content-type': 'image/png' } })),
     );
-    const url = `${S3}/prescriptions/d/p.png${EXPIRED}`;
+    // Only a link to our own bucket is fetched (see proxySsrf.test.ts for other hosts).
+    const ownBucket = `https://${(s3Service as any).bucketName}.s3.amazonaws.com`;
+    const url = `${ownBucket}/prescriptions/d/p.png${EXPIRED}`;
     const res = await get(url);
     expect(res.status).toBe(200);
     expect(res.headers['cache-control']).toBe('private, no-store');
@@ -205,7 +218,12 @@ describe('image proxy', () => {
 
   it('never reads a file from the server', async () => {
     const read = vi.mocked(s3Service.getObjectStream).mockRejectedValue(new Error('NoSuchKey'));
-    for (const ref of ['../package.json', 'package.json', '/etc/hosts', '/uploads/../package.json']) {
+    // Traversal is refused before any lookup; anything else is only looked up in S3.
+    for (const ref of ['../package.json', '/uploads/../package.json']) {
+      expect((await get(ref)).status).toBe(400);
+    }
+    expect(read).not.toHaveBeenCalled();
+    for (const ref of ['package.json', '/etc/hosts']) {
       expect((await get(ref)).status).toBe(404);
     }
     expect(read).toHaveBeenCalled();

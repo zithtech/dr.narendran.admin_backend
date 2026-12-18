@@ -1,6 +1,6 @@
 import {Router} from 'express';
 
-import {requireAuth} from '@/http/middleware/authenticate.js';
+import {requireAuth, requireMediaAuth} from '@/http/middleware/authenticate.js';
 import {requireAnyPermission, requirePermission} from '@/http/middleware/rbac.middleware.js';
 import { uploadSingle } from '@/http/middleware/uploadSingle.js';
 import { PATIENT_DOCUMENT_FILE_TYPES } from '@/modules/chat/fileValidation.js';
@@ -28,7 +28,7 @@ export const patientsRouter = Router();
 patientsRouter.post('/upload-image', requireAuth, parseProfileImage, uploadProfileImage);
 patientsRouter.delete('/upload-image', requireAuth, discardProfileImage);
 // Authenticated proxy for patient images
-patientsRouter.get('/proxy-image', requireAuth, proxyImage);
+patientsRouter.get('/proxy-image', requireMediaAuth, proxyImage);
 
 // Authenticated Patient Medical History, Timeline & Summary (Must be defined before /:id)
 patientsRouter.get('/me/medical-history/pdf', requireAuth, MedicalTimelineController.downloadMedicalHistoryPdf);

@@ -71,6 +71,8 @@ vi.mock('@/http/middleware/authenticate.js', () => ({
     };
     next();
   },
+  // proxy-image route only; not exercised here.
+  requireMediaAuth: (_req: Request, _res: Response, next: NextFunction) => next(),
 }));
 
 const ok = vi.hoisted(

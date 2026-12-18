@@ -178,10 +178,18 @@ describe('Patient Medical History Schemas', () => {
       expect(parsed.current_medical_info?.pain_level).toBe(3);
     });
 
-    it('defaults optional nested structures when omitted', () => {
-      const minimalPayload = {};
-      const parsed = createPatientMedicalHistorySchema.parse(minimalPayload);
+    // Omitted sections stay out of the payload (the repository saves them as {});
+    // a section that is sent gets its list fields defaulted.
+    it('leaves omitted sections out and defaults the lists of a section that is sent', () => {
+      const minimal = createPatientMedicalHistorySchema.parse({});
+      expect(minimal.previous_medical_history).toBeUndefined();
+      expect(minimal.family_medical_history).toBeUndefined();
 
+      const parsed = createPatientMedicalHistorySchema.parse({
+        previous_medical_history: {},
+        family_medical_history: {},
+        reproductive_history: {},
+      });
       expect(parsed.previous_medical_history?.chronic_diseases).toEqual([]);
       expect(parsed.previous_medical_history?.previous_diseases).toEqual([]);
       expect(parsed.family_medical_history?.members).toEqual([]);
@@ -209,6 +217,12 @@ describe('Patient Medical History Schemas', () => {
         },
       };
       expect(() => createPatientMedicalHistorySchema.parse(invalidPayload)).toThrow();
+      expect(() =>
+        createPatientMedicalHistorySchema.parse({ current_medical_info: { pain_level: -1 } }),
+      ).toThrow();
+      for (const pain_level of [0, 10, '7', '', null]) {
+        expect(() => createPatientMedicalHistorySchema.parse({ current_medical_info: { pain_level } })).not.toThrow();
+      }
     });
   });
 

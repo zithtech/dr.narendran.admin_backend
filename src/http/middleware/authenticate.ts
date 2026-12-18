@@ -153,6 +153,35 @@ export const requireAuth: RequestHandler = (req, _res, next) => {
 };
 
 /**
+ * `requireAuth` for media GET routes only (image proxies), which browsers load
+ * through `<img src>` and links and so cannot send an Authorization header.
+ *
+ * Accepts the header as usual; without one, takes the token from `?token=`
+ * (the web admin adds it only for these paths: see the frontend's
+ * utils/mediaAuth.ts). Every other route stays header-only. Request logging
+ * records the path without the query string, so the token is not logged here.
+ *
+ * The response is marked cross-origin readable so that, when the API is on a
+ * different origin from the app, a failure still reaches the page as its real
+ * status instead of being masked by helmet's same-origin CORP header.
+ */
+export const requireMediaAuth: RequestHandler = (req, res, next) => {
+  res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
+
+  const header = req.headers.authorization;
+  const queryToken = req.query['token'];
+  if (
+    (typeof header !== 'string' || header.length === 0) &&
+    typeof queryToken === 'string' &&
+    queryToken.length > 0
+  ) {
+    req.headers.authorization = `Bearer ${queryToken}`;
+  }
+
+  requireAuth(req, res, next);
+};
+
+/**
  * Requires one of `roles`. Must be mounted AFTER `requireAuth`.
  *
  * The missing-`req.user` case is a 401 rather than a 403 because it can only

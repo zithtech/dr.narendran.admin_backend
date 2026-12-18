@@ -1,15 +1,16 @@
-import type { Readable } from 'node:stream';
+import type {Readable} from 'node:stream';
 
-import { GetObjectCommand, PutObjectCommand, S3 } from '@aws-sdk/client-s3';
-import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
+import {GetObjectCommand, PutObjectCommand, S3} from '@aws-sdk/client-s3';
+import {getSignedUrl} from '@aws-sdk/s3-request-presigner';
 
-import { env } from '@/config/env.js';
-import { ServiceUnavailableError } from '@/http/errors.js';
-import { logger } from '@/lib/logger.js';
-import { mimeTypeFromFileName } from '@/modules/chat/fileValidation.js';
-import { READ_URL_TTL_SECONDS } from '@/modules/s3/fileAccess.js';
+import {env} from '@/config/env.js';
+import {ServiceUnavailableError} from '@/http/errors.js';
+import {logger} from '@/lib/logger.js';
+import {mimeTypeFromFileName} from '@/modules/chat/fileValidation.js';
+import {READ_URL_TTL_SECONDS} from '@/modules/s3/fileAccess.js';
 
-const STORAGE_UNAVAILABLE = 'The file could not be saved to storage. Please try again.';
+const STORAGE_UNAVAILABLE =
+  'The file could not be saved to storage. Please try again.';
 
 function getContentTypeFromKey(key: string): string {
   return mimeTypeFromFileName(key) ?? 'application/octet-stream';
@@ -60,6 +61,69 @@ export class S3Service {
   }
 
   /**
+   * True only for an https URL that addresses an object in OUR bucket, by exact
+   * host (and bucket path for path-style URLs). Used before the server fetches a
+   * URL it was handed, so it can never be pointed at another host (SSRF): a
+   * substring or suffix match such as "*.amazonaws.com" would let any bucket,
+   * EC2 host or lookalike through.
+   */
+  isOwnBucketUrl(rawUrl: string): boolean {
+    const bucket = this.bucketName.toLowerCase();
+    if (!bucket) return false;
+
+    let url: URL;
+    try {
+      url = new URL(rawUrl);
+    } catch {
+      return false;
+    }
+    if (url.protocol !== 'https:' || url.username || url.password || url.port)
+      return false;
+
+    const host = url.hostname.toLowerCase();
+    const inBucketPath =
+      url.pathname.startsWith(`/${bucket}/`) &&
+      url.pathname.length > bucket.length + 2;
+    const hasKey = url.pathname.length > 1;
+
+    if (this.isR2) {
+      const endpointHost = (() => {
+        const raw =
+          env.R2_ENDPOINT ||
+          (env.R2_ACCOUNT_ID
+            ? `https://${env.R2_ACCOUNT_ID}.r2.cloudflarestorage.com`
+            : '');
+        try {
+          return raw ? new URL(raw).hostname.toLowerCase() : '';
+        } catch {
+          return '';
+        }
+      })();
+      if (!endpointHost) return false;
+      return (
+        (host === endpointHost && inBucketPath) ||
+        (host === `${bucket}.${endpointHost}` && hasKey)
+      );
+    }
+
+    const region = (env.AWS_REGION || 'ap-south-2').toLowerCase();
+    const virtualHosts = [
+      `${bucket}.s3.${region}.amazonaws.com`,
+      `${bucket}.s3-${region}.amazonaws.com`,
+      `${bucket}.s3.amazonaws.com`,
+    ];
+    const pathHosts = [
+      `s3.${region}.amazonaws.com`,
+      `s3-${region}.amazonaws.com`,
+      's3.amazonaws.com',
+    ];
+    return (
+      (virtualHosts.includes(host) && hasKey) ||
+      (pathHosts.includes(host) && inBucketPath)
+    );
+  }
+
+  /**
    * Upload a Buffer to Cloudflare R2 / AWS S3. Throws when the upload fails: a
    * record must never point at a file that was not stored.
    */
@@ -67,7 +131,7 @@ export class S3Service {
     key: string,
     buffer: Buffer,
     contentType = 'application/pdf',
-  ): Promise<{ fileUrl: string; key: string }> {
+  ): Promise<{fileUrl: string; key: string}> {
     try {
       const command = new PutObjectCommand({
         Bucket: this.bucketName,
@@ -89,10 +153,10 @@ export class S3Service {
         fileUrl = `https://${this.bucketName}.s3.${region}.amazonaws.com/${key}`;
       }
 
-      return { fileUrl, key };
+      return {fileUrl, key};
     } catch (err) {
-      logger.error({ err, key }, 'Object storage upload failed');
-      throw new ServiceUnavailableError(STORAGE_UNAVAILABLE, { cause: err });
+      logger.error({err, key}, 'Object storage upload failed');
+      throw new ServiceUnavailableError(STORAGE_UNAVAILABLE, {cause: err});
     }
   }
 
@@ -100,14 +164,14 @@ export class S3Service {
     key: string,
     contentType: string,
     expiresIn = 60,
-  ): Promise<{ uploadUrl: string; fileUrl: string; key: string }> {
+  ): Promise<{uploadUrl: string; fileUrl: string; key: string}> {
     const command = new PutObjectCommand({
       Bucket: this.bucketName,
       Key: key,
       ContentType: contentType,
     });
 
-    const uploadUrl = await getSignedUrl(this.s3, command, { expiresIn });
+    const uploadUrl = await getSignedUrl(this.s3, command, {expiresIn});
     const region = env.AWS_REGION || 'ap-south-2';
     let fileUrl: string;
     if (this.isR2) {
@@ -118,7 +182,7 @@ export class S3Service {
       fileUrl = `https://${this.bucketName}.s3.${region}.amazonaws.com/${key}`;
     }
 
-    return { uploadUrl, fileUrl, key };
+    return {uploadUrl, fileUrl, key};
   }
 
   /**
@@ -128,7 +192,10 @@ export class S3Service {
    * for, so do not save it or email it: save the key or the plain `fileUrl` and
    * sign on read. R2_PUBLIC_URL is not used here: those links never expire.
    */
-  async getReadUrl(rawKey: string, expiresIn = READ_URL_TTL_SECONDS): Promise<string> {
+  async getReadUrl(
+    rawKey: string,
+    expiresIn = READ_URL_TTL_SECONDS,
+  ): Promise<string> {
     let key = rawKey.replace(/^\/+/, '');
     if (this.bucketName && key.startsWith(`${this.bucketName}/`)) {
       key = key.slice(this.bucketName.length + 1);
@@ -139,7 +206,9 @@ export class S3Service {
       Key: key,
       ResponseCacheControl: 'private, no-store',
       // A type we do not accept (e.g. an old SVG) must download, not open as a page.
-      ...(mimeTypeFromFileName(key) ? {} : { ResponseContentDisposition: 'attachment' }),
+      ...(mimeTypeFromFileName(key)
+        ? {}
+        : {ResponseContentDisposition: 'attachment'}),
     });
     return getSignedUrl(this.s3, command, {
       expiresIn: Math.min(expiresIn, READ_URL_TTL_SECONDS),
@@ -151,7 +220,7 @@ export class S3Service {
    */
   async getObjectStream(
     key: string,
-  ): Promise<{ stream: Readable; contentType: string }> {
+  ): Promise<{stream: Readable; contentType: string}> {
     const command = new GetObjectCommand({
       Bucket: this.bucketName,
       Key: key,
@@ -174,7 +243,7 @@ export class S3Service {
         Key: key,
       });
     } catch (err) {
-      logger.warn({ err, key }, 'Object storage delete failed');
+      logger.warn({err, key}, 'Object storage delete failed');
     }
   }
 }

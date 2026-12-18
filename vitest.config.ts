@@ -33,6 +33,7 @@ export default defineConfig({
      */
     env: {
       NODE_ENV: 'test',
+      PORT: '4000',
       DATABASE_URL: 'postgresql://unused:unused@127.0.0.1:5432/unused_dev',
       TEST_DATABASE_URL:
         'postgresql://unused:unused@127.0.0.1:5432/unused_test',

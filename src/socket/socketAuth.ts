@@ -1,5 +1,6 @@
 import type { Socket } from 'socket.io';
 
+import { tenantScopeFromToken } from '@/db/tenantContext.js';
 import { toClientMessage } from '@/http/toAppError.js';
 import { logger } from '@/lib/logger.js';
 import { verifyAccessToken } from '@/modules/auth/tokens.js';
@@ -49,10 +50,12 @@ export async function socketAuthMiddleware(
     // Explicitly set canonical userId and role on socket.data
     socket.data.userId = current.id;
     socket.data.role = current.role;
+    socket.data.tenantScope = tenantScopeFromToken(payload);
     socket.data.user = {
       id: current.id,
       email: current.email,
       role: current.role,
+      rbacRole: current.rbacRole,
       patientId: identity.patientId,
       doctorId: identity.doctorId,
       userAccountId: identity.userAccountId || current.id,

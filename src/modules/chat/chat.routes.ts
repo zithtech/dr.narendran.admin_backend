@@ -5,7 +5,7 @@ import { uploadSingle } from '@/http/middleware/uploadSingle.js';
 import { ADMIN_CHAT_FILE_TYPES } from '@/modules/chat/fileValidation.js';
 
 import { chatController } from './chat.controller.js';
-import { requireChatPermission } from './chatAccess.js';
+import { requireChatPermission, requirePatientDirectory } from './chatAccess.js';
 
 export const chatRouter: Router = Router();
 
@@ -29,6 +29,8 @@ chatRouter.get(
   '/patients',
   requireAuth,
   canReadChat,
+  // The whole patient list: not opened by a support permission alone.
+  requirePatientDirectory,
   chatController.getPatients,
 );
 chatRouter.get(

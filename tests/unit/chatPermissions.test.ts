@@ -31,6 +31,7 @@ vi.mock('@/modules/chat/chat.controller.js', () => ({
 }));
 
 import { chatRouter } from '@/modules/chat/chat.routes.js';
+import { chatService } from '@/modules/chat/chat.service.js';
 import { guardChatSocket } from '@/modules/chat/chatAccess.js';
 import { invalidateEffectiveAccessCache } from '@/modules/rbac/rbac.service.js';
 
@@ -79,6 +80,51 @@ describe('chat API', () => {
     grant(SUPPORT);
     expect([await list(), await start(), await remove()]).toEqual([200, 200, 403]);
   });
+
+  it('never lets a support permission override Chat cleared in the role', async () => {
+    state.user = { id: 'u2', email: 's@example.test', role: 'staff', rbacRole: 'Front Desk' };
+    grant({ module_slug: 'CHAT' }, SUPPORT, { module_slug: 'PATIENT_SUPPORT', can_read: true, can_create: true });
+    expect([await list(), await start(), await remove()]).toEqual([403, 403, 403]);
+  });
+});
+
+describe('patient directory', () => {
+  const patients = async () => (await request(app).get('/chat/patients')).status;
+  const staff = { id: 'u2', email: 's@example.test', role: 'staff', rbacRole: 'Front Desk' };
+
+  it('is closed to staff who read chat only through a support permission', async () => {
+    state.user = staff;
+    grant(SUPPORT);
+    expect(await list()).toBe(200);
+    expect(await patients()).toBe(403);
+  });
+
+  it('is open to staff granted Chat itself, or the Patients module', async () => {
+    state.user = staff;
+    grant({ module_slug: 'CHAT', can_read: true });
+    expect(await patients()).toBe(200);
+    grant(SUPPORT, { module_slug: 'PATIENTS', can_read: true });
+    expect(await patients()).toBe(200);
+  });
+
+  it('is closed to patients, who may still use their own chat', async () => {
+    expect(await list()).toBe(200);
+    expect(await patients()).toBe(403);
+  });
+
+  it('leaves patients out of the recipient list for a caller without it', async () => {
+    const getPatients = vi.spyOn(chatService, 'getPatients').mockResolvedValue([{ id: 'p1' } as never]);
+    vi.spyOn(chatService, 'getDoctors').mockResolvedValue([]);
+    vi.spyOn(chatService, 'getOtherUsers').mockResolvedValue([]);
+    const call = (category: string | undefined, includePatients: boolean) =>
+      chatService.getRecipients('u2', 'admin', category, undefined, undefined, { includePatients });
+
+    await expect(call(undefined, false)).resolves.toEqual({ doctors: [], patients: [], others: [] });
+    await expect(call('patients', false)).rejects.toThrow(/patient list/);
+    expect(getPatients).not.toHaveBeenCalled();
+    await expect(call(undefined, true)).resolves.toMatchObject({ patients: [{ id: 'p1' }] });
+    vi.restoreAllMocks();
+  });
 });
 
 describe('chat socket', () => {
@@ -86,7 +132,15 @@ describe('chat socket', () => {
   const connect = (user: Record<string, string>) => {
     let middleware: Middleware | undefined;
     const emit = vi.fn();
-    guardChatSocket({ data: { user }, emit, use: (fn: Middleware) => (middleware = fn) } as never);
+    const rooms = new Set<string>(['s1']);
+    guardChatSocket({
+      id: 's1',
+      data: { user },
+      rooms,
+      leave: (room: string) => rooms.delete(room),
+      emit,
+      use: (fn: Middleware) => (middleware = fn),
+    } as never);
     const passed: string[] = [];
     const send = (event: string, callback?: unknown) =>
       middleware?.([event, {}, ...(callback ? [callback] : [])], () => passed.push(event));
@@ -132,6 +186,14 @@ describe('chat socket', () => {
       'chat:error',
       expect.objectContaining({ message: expect.stringContaining('delete permission') }),
     );
+  });
+
+  it('closes the socket to staff whose Chat is cleared, whatever their support permission', async () => {
+    grant({ module_slug: 'CHAT' }, SUPPORT);
+    const { send, passed } = connect({ role: 'staff', rbacRole: 'Front Desk' });
+    for (const event of ['chat:join', 'chat:send']) send(event);
+    await settle();
+    expect(passed).toEqual([]);
   });
 
   it('lets a staff role with Chat Read only view, and a super admin do everything', async () => {

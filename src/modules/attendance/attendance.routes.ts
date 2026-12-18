@@ -14,6 +14,10 @@ attendanceRouter.use(requireAuth);
 // ----------------------------------------------------
 // Being signed in is not enough: the role needs DOCTOR_ATTENDANCE or ATTENDANCE.
 // Read shows the user's own attendance; Create records punches and requests.
+// A row on DOCTOR_ATTENDANCE that grants anything decides alone; otherwise
+// ATTENDANCE opens it, even with an all-off DOCTOR_ATTENDANCE row (older role
+// saves wrote one for every unticked module). The web admin applies the same
+// rule: useOwnAttendanceAccess in PermissionContext.tsx.
 const viewOwnAttendance = requirePermission('DOCTOR_ATTENDANCE', 'read', ['ATTENDANCE']);
 const recordOwnAttendance = requirePermission('DOCTOR_ATTENDANCE', 'create', ['ATTENDANCE']);
 

@@ -40,6 +40,9 @@ declare global {
        * auth middleware. Never derived from the body, query or headers.
        */
       tenantScope?: import('@/db/tenantContext.js').TenantScope;
+
+      /** The verified session behind `req.user`, set by `requireAuth`; used to issue media tokens. */
+      authSession?: import('@/modules/auth/tokens.js').MediaTokenSubject;
     }
   }
 }

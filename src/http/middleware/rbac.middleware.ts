@@ -10,7 +10,11 @@ import {
 } from '@/db/tenantContext.js';
 import {ForbiddenError, UnauthorizedError} from '@/http/errors.js';
 import {verifyAccessToken} from '@/modules/auth/tokens.js';
-import {rbacService, type RbacAction} from '@/modules/rbac/rbac.service.js';
+import {
+  type PermissionCheckOptions,
+  rbacService,
+  type RbacAction,
+} from '@/modules/rbac/rbac.service.js';
 import * as usersRepository from '@/modules/users/users.repository.js';
 
 /** Authorization header only - see extractBearerToken in authenticate.ts. */
@@ -141,8 +145,9 @@ export function requirePermission(
   moduleSlug: string,
   action: RbacAction,
   alternateSlugs?: string[],
+  options?: PermissionCheckOptions,
 ): RequestHandler {
-  return permissionGuard(moduleSlug, action, alternateSlugs, false);
+  return permissionGuard(moduleSlug, action, alternateSlugs, false, options);
 }
 
 function permissionGuard(
@@ -150,6 +155,7 @@ function permissionGuard(
   action: RbacAction,
   alternateSlugs: string[] | undefined,
   allowPatients: boolean,
+  options: PermissionCheckOptions = {},
 ): RequestHandler {
   return (req, _res, next) => {
     void (async () => {
@@ -163,6 +169,7 @@ function permissionGuard(
             moduleSlug,
             action,
             alternateSlugs,
+            options,
           ),
         );
 
@@ -189,8 +196,9 @@ export function requirePermissionOrPatient(
   moduleSlug: string,
   action: RbacAction,
   alternateSlugs?: string[],
+  options?: PermissionCheckOptions,
 ): RequestHandler {
-  return permissionGuard(moduleSlug, action, alternateSlugs, true);
+  return permissionGuard(moduleSlug, action, alternateSlugs, true, options);
 }
 
 /**

@@ -236,7 +236,7 @@ describe('PDF rendering security controls', () => {
         headers: { authorization: 'Bearer valid-token' },
       });
       expect(forbiddenRes.status).toBe(403);
-      expect(mockHasPermission).toHaveBeenCalledWith('Doctor', 'PRESCRIPTIONS', 'manage', undefined);
+      expect(mockHasPermission).toHaveBeenCalledWith('Doctor', 'PRESCRIPTIONS', 'manage', undefined, {});
     });
 
     it('rejects authenticated users without permission with 403', async () => {

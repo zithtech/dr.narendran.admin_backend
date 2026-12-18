@@ -3,11 +3,14 @@ import type { Server as HttpServer } from 'node:http';
 import { Server } from 'socket.io';
 
 import { env } from '@/config/env.js';
+import { logger } from '@/lib/logger.js';
+import { sweepChatSockets } from '@/modules/chat/chatAccess.js';
 import {
   sendInitialUnreadCount,
   startNotificationRealtime,
 } from '@/modules/notifications/notification.realtime.js';
 import { notificationService } from '@/modules/notifications/notification.service.js';
+import { onEffectiveAccessChange } from '@/modules/rbac/rbac.service.js';
 
 import { startChatRelay } from './chatRelay.js';
 import { registerChatSocketHandlers } from './chatSocket.js';
@@ -66,6 +69,14 @@ export function initSocket(httpServer: HttpServer): Server {
 
   // Live notification events (from this backend and the other one) to connected sockets.
   startNotificationRealtime(io);
+
+  // A role edited here takes effect on open connections at once; elsewhere, at
+  // the next chat event (every one is checked against the current permission).
+  onEffectiveAccessChange(() => {
+    sweepChatSockets(io.of('/')).catch((err: unknown) => {
+      logger.warn({ err }, '[Chat] Could not re-check connections after a role change');
+    });
+  });
 
   ioInstance = io;
   return io;

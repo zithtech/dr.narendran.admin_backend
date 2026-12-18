@@ -471,13 +471,41 @@ export interface EffectiveAccess {
    * No fallback may grant these.
    */
   disabledModules: string[];
+  /**
+   * Modules the role's matrix has a row for with every action off: an explicit
+   * denial (the role editor's Clear), as opposed to no row (package default).
+   */
+  deniedModules?: string[];
+}
+
+export interface PermissionCheckOptions {
+  /** A module denied on purpose is not opened by its alternates (see hasPermission). */
+  respectDenial?: boolean;
 }
 
 const EFFECTIVE_ACCESS_TTL_MS = 10_000;
 const effectiveAccessCache = new Map<string, { at: number; value: EffectiveAccess }>();
 
+const accessChangeListeners = new Set<() => void>();
+
+/**
+ * Runs `listener` whenever roles or Default Packages change in this process,
+ * e.g. to re-check live connections. Returns a function that removes it.
+ */
+export function onEffectiveAccessChange(listener: () => void): () => void {
+  accessChangeListeners.add(listener);
+  return () => accessChangeListeners.delete(listener);
+}
+
 export function invalidateEffectiveAccessCache(): void {
   effectiveAccessCache.clear();
+  for (const listener of accessChangeListeners) {
+    try {
+      listener();
+    } catch {
+      // A listener must never fail the role change that triggered it.
+    }
+  }
 }
 
 let portalConfigsEnsured = false;
@@ -989,16 +1017,32 @@ export const rbacService = {
         .map((row) => String(row.module_slug).trim().toUpperCase())
         .sort(),
       disabledModules: [...disabledModules].sort(),
+      deniedModules: [...explicit]
+        .filter(([, row]) => !grantsAnything(row))
+        .map(([slug]) => slug)
+        .sort(),
     };
     effectiveAccessCache.set(cacheKey, { at: Date.now(), value });
     return value;
   },
 
+  /**
+   * Whether the role may perform `action` on `moduleSlug`. The rule, shared with
+   * the web admin (PermissionContext's canWithFallback):
+   *  1. A row on the module that grants anything decides alone: its actions only.
+   *  2. With `respectDenial`, a module denied on purpose (every action cleared in
+   *     the matrix, or off in the Default Package) stays closed: no stand-in.
+   *  3. Otherwise any of `alternateSlugs` that grants the action opens it.
+   * Without `respectDenial` step 2 is skipped, as before; roles saved by older
+   * builds have all-off rows for modules nobody ticked, so it is opted into per
+   * module pair once that is known to be safe.
+   */
   async hasPermission(
     roleName: string,
     moduleSlug: string,
     action: RbacAction,
-    alternateSlugs?: string[]
+    alternateSlugs?: string[],
+    options: PermissionCheckOptions = {},
   ): Promise<boolean> {
     const cleanRole = (roleName || '').trim();
     if (!cleanRole || !moduleSlug) return false;
@@ -1014,6 +1058,13 @@ export const rbacService = {
     // A configured row on the module itself is authoritative: alternates never widen it.
     if (direct && grantsAnything(direct)) {
       return satisfiesPermissionAction(direct, action);
+    }
+
+    if (
+      options.respectDenial &&
+      (access.disabledModules.includes(targetSlug) || (access.deniedModules ?? []).includes(targetSlug))
+    ) {
+      return false;
     }
 
     if (

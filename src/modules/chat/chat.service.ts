@@ -571,6 +571,8 @@ export class ChatService {
     category?: string,
     search?: string,
     speciality?: string,
+    /** Whether the caller may see the whole patient list (see mayListPatientDirectory). */
+    { includePatients = false }: { includePatients?: boolean } = {},
   ): Promise<CategorizedRecipients | ChatRecipient[]> {
     const normCategory = category?.toLowerCase()?.trim();
 
@@ -579,6 +581,9 @@ export class ChatService {
         return this.getDoctors(speciality, search, callerId, callerRole);
       }
       if (normCategory === 'patients') {
+        if (!includePatients) {
+          throw new ForbiddenError('You do not have permission to browse the patient list.');
+        }
         return this.getPatients(search, callerId, callerRole);
       }
       if (normCategory === 'others' || normCategory === 'admins') {
@@ -593,7 +598,7 @@ export class ChatService {
     if (isAdmin) {
       const [doctors, patients, others] = await Promise.all([
         this.getDoctors(speciality, search, callerId, callerRole),
-        this.getPatients(search, callerId, callerRole),
+        includePatients ? this.getPatients(search, callerId, callerRole) : Promise.resolve([]),
         this.getOtherUsers(search, callerId, callerRole),
       ]);
       return { doctors, patients, others };

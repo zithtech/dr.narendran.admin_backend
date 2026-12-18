@@ -4,6 +4,7 @@ import { z } from 'zod';
 import { BadRequestError, UnauthorizedError, ValidationError } from '@/http/errors.js';
 
 import { chatService } from './chat.service.js';
+import { mayListPatientDirectory } from './chatAccess.js';
 
 /** The `search` (or `q`) query parameter, if it is a single string. */
 function searchParam(req: Request): string | undefined {
@@ -124,6 +125,7 @@ export class ChatController {
         category,
         search,
         speciality,
+        { includePatients: await mayListPatientDirectory(req.user!) },
       );
 
       res.status(200).json({

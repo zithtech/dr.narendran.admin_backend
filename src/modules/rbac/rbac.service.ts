@@ -26,6 +26,13 @@ export interface ModuleDefinition {
 }
 
 export const AVAILABLE_MODULES: ModuleDefinition[] = [
+  {
+    slug: 'DASHBOARD',
+    name: 'Dashboard',
+    category: 'Dashboard',
+    description: 'Overview and quick actions',
+  },
+
   // Facility Management
   {
     slug: 'HOSPITALS',
@@ -896,7 +903,7 @@ export const rbacService = {
       fullAccess: false,
       modules: [],
       permissions: [],
-      knownModules: ['DASHBOARD', ...AVAILABLE_MODULES.map((m) => m.slug)],
+      knownModules: AVAILABLE_MODULES.map((m) => m.slug),
       disabledModules: [],
     };
     if (!cleanRole) return empty;

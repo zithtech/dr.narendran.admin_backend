@@ -12,11 +12,16 @@ attendanceRouter.use(requireAuth);
 // ----------------------------------------------------
 // 1. Self-Service Routes (Doctor & Staff Personal App)
 // ----------------------------------------------------
-attendanceRouter.get('/today-status', controller.getTodayStatus);
-attendanceRouter.post('/punch', controller.punch);
-attendanceRouter.get('/my-history', controller.getMyHistory);
-attendanceRouter.post('/regularize', controller.submitRegularization);
-attendanceRouter.get('/my-requests', controller.getMyRegularizations);
+// Being signed in is not enough: the role needs DOCTOR_ATTENDANCE or ATTENDANCE.
+// Read shows the user's own attendance; Create records punches and requests.
+const viewOwnAttendance = requirePermission('DOCTOR_ATTENDANCE', 'read', ['ATTENDANCE']);
+const recordOwnAttendance = requirePermission('DOCTOR_ATTENDANCE', 'create', ['ATTENDANCE']);
+
+attendanceRouter.get('/today-status', viewOwnAttendance, controller.getTodayStatus);
+attendanceRouter.post('/punch', recordOwnAttendance, controller.punch);
+attendanceRouter.get('/my-history', viewOwnAttendance, controller.getMyHistory);
+attendanceRouter.post('/regularize', recordOwnAttendance, controller.submitRegularization);
+attendanceRouter.get('/my-requests', viewOwnAttendance, controller.getMyRegularizations);
 
 // ----------------------------------------------------
 // 2. Admin Operations Routes

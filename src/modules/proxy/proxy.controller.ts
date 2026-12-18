@@ -1,20 +1,39 @@
-import type { Request, Response } from 'express';
+import type {Request, Response} from 'express';
 
-import { setFileResponseHeaders } from '@/http/fileResponse.js';
-import { logger } from '@/lib/logger.js';
-import { isPrivateKey } from '@/modules/s3/fileAccess.js';
-import { storageKeyCandidates, storageKeyFromUrl } from '@/modules/s3/signStoredUrl.js';
-import { openStoredFile, sendStoredFile } from '@/modules/s3/storedFile.js';
+import {setFileResponseHeaders} from '@/http/fileResponse.js';
+import {logger} from '@/lib/logger.js';
+import {isPrivateKey} from '@/modules/s3/fileAccess.js';
+import {s3Service} from '@/modules/s3/s3.service.js';
+import {
+  storageKeyCandidates,
+  storageKeyFromUrl,
+} from '@/modules/s3/signStoredUrl.js';
+import {openStoredFile, sendStoredFile} from '@/modules/s3/storedFile.js';
 
-const SIGNED_S3_URL = /^https?:\/\/.*[?&]X-Amz-Signature=/i;
+const SIGNED_S3_URL = /[?&]X-Amz-Signature=/i;
+/** Any "scheme:" prefix: http, https, file, ftp, gopher, data, ... */
+const HAS_SCHEME = /^[a-z][a-z0-9+.-]*:/i;
+/** A signed object is streamed through memory; refuse anything larger. */
+const MAX_SIGNED_FETCH_BYTES = 25 * 1024 * 1024;
+const SIGNED_FETCH_TIMEOUT_MS = 15_000;
 
 /**
- * Universal Image Proxy
- * Fetches and streams images from AWS S3, Google Drive, or any external URL
- * bypassing CORS, hotlink protection, and private bucket access issues.
+ * Storage proxy: streams files from OUR bucket only.
  *
- * There is no login here, so medical files (see isPrivateKey) are only served
- * through a signed S3 link, which S3 itself checks. Photos and logos are served to anyone.
+ * It never fetches a URL on a caller's behalf. The server can reach hosts the
+ * caller cannot (cloud metadata at 169.254.169.254, localhost, the private
+ * network), so fetching caller-supplied URLs is server-side request forgery.
+ * Accepted references are:
+ *
+ *  - a storage key, or a storage / old /uploads URL that maps to one: read
+ *    from our bucket with the SDK (the URL's host is never contacted).
+ *    Medical files (isPrivateKey) are refused here, as before;
+ *  - a presigned link to a medical file, fetched only when it addresses our
+ *    own bucket by exact host (s3Service.isOwnBucketUrl), with redirects
+ *    refused, so S3 itself checks the signature and expiry.
+ *
+ * Any other absolute URL (other sites, Google Drive, internal hosts, file:)
+ * gets 400. The web admin loads third-party images directly, not through here.
  */
 export async function proxyImage(req: Request, res: Response): Promise<void> {
   const urlParam = req.query['url'] || req.query['key'] || req.params['key'];
@@ -32,7 +51,11 @@ export async function proxyImage(req: Request, res: Response): Promise<void> {
   // Links saved by older builds can wrap one proxy URL inside another
   // (…/api/proxy/image?url=https://<api>/api/proxy/image?url=…). Unwrap them so
   // the image is read from storage instead of the API calling itself.
-  for (let depth = 0; depth < 5 && /\/api\/proxy\/image\?/i.test(rawUrl); depth++) {
+  for (
+    let depth = 0;
+    depth < 5 && /\/api\/proxy\/image\?/i.test(rawUrl);
+    depth++
+  ) {
     let inner: string | null;
     try {
       const parsed = new URL(rawUrl, 'http://localhost');
@@ -44,116 +67,75 @@ export async function proxyImage(req: Request, res: Response): Promise<void> {
     rawUrl = inner.trim();
   }
 
-  // Handle Google Drive file share links
-  const gDriveMatch = rawUrl.match(/drive\.google\.com\/(?:file\/d\/|open\?id=)([a-zA-Z0-9_-]+)/i);
-  if (gDriveMatch && gDriveMatch[1]) {
-    rawUrl = `https://lh3.googleusercontent.com/d/${gDriveMatch[1]}`;
+  // An absolute URL must be http(s) and one of ours: a storage URL that maps to
+  // a key, or an old /uploads link. Nothing else is looked up, let alone fetched.
+  if (
+    HAS_SCHEME.test(rawUrl) &&
+    (!/^https?:\/\//i.test(rawUrl) ||
+      (!storageKeyFromUrl(rawUrl) && storageKeyCandidates(rawUrl).length === 0))
+  ) {
+    res
+      .status(400)
+      .send("Only files from this service's storage can be loaded here.");
+    return;
   }
 
-  // 1. Files in our storage
-  const isSignedS3Url = SIGNED_S3_URL.test(rawUrl);
   if (storageKeyCandidates(rawUrl).some(isPrivateKey)) {
-    // A signed link is fetched below as it is, so S3 refuses an expired one.
-    if (!isSignedS3Url) {
+    // Medical files need a live signed link to our own bucket; S3 checks it.
+    if (!SIGNED_S3_URL.test(rawUrl) || !s3Service.isOwnBucketUrl(rawUrl)) {
       res.status(403).send('This link is invalid or has expired.');
       return;
     }
-  } else {
-    const file = await openStoredFile(rawUrl);
-    if (file) {
-      sendStoredFile(res, file);
-      return;
-    }
-    if (!/^https?:\/\//i.test(rawUrl) || storageKeyFromUrl(rawUrl)) {
-      res.status(404).send('Image not found');
-      return;
-    }
+    await sendSignedObject(rawUrl, res);
+    return;
   }
 
-  // 2. External HTTP/HTTPS URL handling
-  const externalCacheControl = isSignedS3Url
-    ? 'private, no-store'
-    : 'private, max-age=3600';
-  try {
-    const parsed = new URL(rawUrl);
-    if (!['http:', 'https:'].includes(parsed.protocol)) {
-      res.status(400).send('Unsupported protocol');
-      return;
-    }
+  const file = await openStoredFile(rawUrl);
+  if (file) {
+    sendStoredFile(res, file);
+    return;
+  }
+  res.status(404).send('Image not found');
+}
 
-    const response = await fetch(rawUrl, {
-      headers: {
-        'User-Agent':
-          'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36',
-        Accept: 'image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8',
-        Referer: parsed.origin,
-      },
-      redirect: 'follow',
+/** Streams a presigned object from our bucket. Caller has checked the host. */
+async function sendSignedObject(
+  signedUrl: string,
+  res: Response,
+): Promise<void> {
+  try {
+    const response = await fetch(signedUrl, {
+      // A redirect could lead anywhere; our bucket never needs one.
+      redirect: 'error',
+      signal: AbortSignal.timeout(SIGNED_FETCH_TIMEOUT_MS),
     });
 
     if (!response.ok) {
-      res.status(response.status).send(`Failed to fetch image: ${response.statusText}`);
+      // 403 from S3 = bad or expired signature; do not echo S3's body.
+      res
+        .status(response.status === 404 ? 404 : 403)
+        .send('This link is invalid or has expired.');
       return;
     }
 
-    const contentType = response.headers.get('content-type') || 'image/jpeg';
-
-    // If an HTML preview/share page is returned, attempt to extract image meta tags or Google Image share target
-    if (contentType.includes('text/html')) {
-      const htmlText = await response.text();
-      let extractedUrl: string | null = null;
-
-      // Check Google Image search redirect/embed param
-      const imgUrlMatch = htmlText.match(/imgurl=([^&"'\s<>]+)/i);
-      if (imgUrlMatch && imgUrlMatch[1]) {
-        extractedUrl = decodeURIComponent(imgUrlMatch[1]);
-      } else {
-        const ogMatch =
-          htmlText.match(/<meta\s+[^>]*property=["']og:image["'][^>]*content=["']([^"']+)["']/i) ||
-          htmlText.match(/<meta\s+[^>]*content=["']([^"']+)["'][^>]*property=["']og:image["']/i);
-        if (ogMatch && ogMatch[1]) {
-          extractedUrl = ogMatch[1].replace(/&amp;/g, '&');
-        }
-      }
-
-      if (extractedUrl) {
-        try {
-          const imgRes = await fetch(extractedUrl, {
-            headers: {
-              'User-Agent':
-                'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36',
-              Accept: 'image/*',
-            },
-            redirect: 'follow',
-          });
-          if (imgRes.ok) {
-            const imgType = imgRes.headers.get('content-type') || 'image/jpeg';
-            const buffer = Buffer.from(await imgRes.arrayBuffer());
-            setFileResponseHeaders(res, imgType);
-            res.setHeader('Cache-Control', externalCacheControl);
-            res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
-            res.setHeader('Access-Control-Allow-Origin', '*');
-            res.send(buffer);
-            return;
-          }
-        } catch {
-          // ignore
-        }
-      }
-      res.status(400).send('URL returned HTML without an embeddable image');
+    const declaredLength = Number(response.headers.get('content-length') ?? 0);
+    if (declaredLength > MAX_SIGNED_FETCH_BYTES) {
+      res.status(413).send('File is too large to preview.');
+      return;
+    }
+    const buffer = Buffer.from(await response.arrayBuffer());
+    if (buffer.length > MAX_SIGNED_FETCH_BYTES) {
+      res.status(413).send('File is too large to preview.');
       return;
     }
 
-    const arrayBuffer = await response.arrayBuffer();
-    const buffer = Buffer.from(arrayBuffer);
-
-    setFileResponseHeaders(res, contentType);
-    res.setHeader('Cache-Control', externalCacheControl);
+    setFileResponseHeaders(res, response.headers.get('content-type'));
+    res.setHeader('Cache-Control', 'private, no-store');
     res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
     res.setHeader('Access-Control-Allow-Origin', '*');
     res.send(buffer);
   } catch (err) {
-    logger.error({ err }, '[Proxy] Fetch failed');
-    res.status(502).send('Proxy fetch failed');
+    logger.error({err}, '[Proxy] Signed storage fetch failed');
+    res.status(502).send('Could not load the file from storage.');
   }
 }

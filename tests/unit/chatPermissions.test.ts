@@ -1,0 +1,146 @@
+import express, { type NextFunction, type Request, type Response } from 'express';
+import request from 'supertest';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+
+const state = vi.hoisted((): { rows: Record<string, unknown>[]; user: Record<string, string> } => ({
+  rows: [] as Record<string, unknown>[],
+  user: { id: 'u1', email: 'u@example.test', role: 'patient' },
+}));
+
+vi.mock('@/db/pool.js', () => ({
+  pool: {
+    connect: vi.fn(),
+    // Real RBAC service over an in-memory role that has only state.rows.
+    query: vi.fn((sql: string) => {
+      if (sql.includes('FROM rbac_roles WHERE')) {
+        return Promise.resolve({ rows: [{ name: 'Role', is_system_role: false }] });
+      }
+      if (sql.includes('FROM rbac_role_permissions')) return Promise.resolve({ rows: state.rows });
+      return Promise.resolve({ rows: [] });
+    }),
+  },
+}));
+vi.mock('@/http/middleware/authenticate.js', () => ({
+  requireAuth: (req: Request, _res: Response, next: NextFunction) => {
+    req.user = state.user as never;
+    next();
+  },
+}));
+vi.mock('@/modules/chat/chat.controller.js', () => ({
+  chatController: new Proxy({}, { get: () => (_req: Request, res: Response) => res.json({ ok: true }) }),
+}));
+
+import { chatRouter } from '@/modules/chat/chat.routes.js';
+import { guardChatSocket } from '@/modules/chat/chatAccess.js';
+import { invalidateEffectiveAccessCache } from '@/modules/rbac/rbac.service.js';
+
+const app = express();
+app.use(express.json());
+app.use('/chat', chatRouter);
+app.use((err: { statusCode?: number; status?: number; message: string }, _req: Request, res: Response, _next: NextFunction) => {
+  res.status(err.statusCode ?? err.status ?? 500).json({ error: err.message });
+});
+
+const grant = (...rows: Record<string, unknown>[]) => {
+  state.rows = rows;
+  invalidateEffectiveAccessCache();
+};
+const list = async () => (await request(app).get('/chat/conversations')).status;
+const start = async () => (await request(app).post('/chat/conversations').send({})).status;
+const remove = async () => (await request(app).delete('/chat/conversations/c1/messages/m1')).status;
+
+const SUPPORT = { module_slug: 'SUPPORT', can_read: true, can_create: true };
+
+beforeEach(() => {
+  state.user = { id: 'u1', email: 'u@example.test', role: 'patient' };
+  grant();
+});
+
+describe('chat API', () => {
+  it('refuses a patient without Chat, even with a support permission', async () => {
+    expect([await list(), await start(), await remove()]).toEqual([403, 403, 403]);
+    grant(SUPPORT);
+    expect([await list(), await start(), await remove()]).toEqual([403, 403, 403]);
+  });
+
+  it('gives a patient exactly the Chat actions that are granted', async () => {
+    grant({ module_slug: 'CHAT', can_read: true });
+    expect([await list(), await start(), await remove()]).toEqual([200, 403, 403]);
+    grant({ module_slug: 'CHAT', can_read: true, can_create: true });
+    expect([await list(), await start(), await remove()]).toEqual([200, 200, 403]);
+    grant({ module_slug: 'CHAT', can_read: true, can_delete: true });
+    expect(await remove()).toBe(200);
+  });
+
+  it('keeps the support fallback for staff', async () => {
+    state.user = { id: 'u2', email: 's@example.test', role: 'staff', rbacRole: 'Front Desk' };
+    grant(SUPPORT);
+    expect([await list(), await start(), await remove()]).toEqual([200, 200, 403]);
+  });
+});
+
+describe('chat socket', () => {
+  type Middleware = (packet: unknown[], next: () => void) => void;
+  const connect = (user: Record<string, string>) => {
+    let middleware: Middleware | undefined;
+    const emit = vi.fn();
+    guardChatSocket({ data: { user }, emit, use: (fn: Middleware) => (middleware = fn) } as never);
+    const passed: string[] = [];
+    const send = (event: string, callback?: unknown) =>
+      middleware?.([event, {}, ...(callback ? [callback] : [])], () => passed.push(event));
+    return { send, passed, emit };
+  };
+  const settle = () => new Promise((resolve) => setTimeout(resolve, 20));
+
+  it('stops a patient without Chat and says why', async () => {
+    const { send, passed, emit } = connect(state.user);
+    const callback = vi.fn();
+    for (const event of ['chat:join', 'CHAT_OPENED', 'chat:read', 'chat:typing:start', 'chat:delete']) send(event);
+    send('chat:send', callback);
+    await settle();
+    expect(passed).toEqual([]);
+    expect(callback).toHaveBeenCalledWith({ success: false, error: expect.stringContaining('create permission') });
+    expect(emit).toHaveBeenCalledWith('chat:error', expect.objectContaining({ code: 'FORBIDDEN' }));
+  });
+
+  it('follows the permission while connected and keeps the order of events', async () => {
+    grant({ module_slug: 'CHAT', can_read: true, can_create: true });
+    const { send, passed } = connect(state.user);
+    for (const event of ['chat:join', 'chat:send', 'chat:leave']) send(event);
+    await settle();
+    expect(passed).toEqual(['chat:join', 'chat:send', 'chat:leave']);
+    grant();
+    send('chat:send');
+    await settle();
+    expect(passed).toHaveLength(3);
+  });
+
+  it('checks staff too: nothing without a permission, support opens it except deleting', async () => {
+    const { send, passed, emit } = connect({ role: 'staff', rbacRole: 'Front Desk' });
+    const events = ['chat:join', 'chat:send', 'chat:delete'];
+    for (const event of events) send(event);
+    await settle();
+    expect(passed).toEqual([]);
+    grant(SUPPORT);
+    for (const event of events) send(event);
+    await settle();
+    expect(passed).toEqual(['chat:join', 'chat:send']);
+    expect(emit).toHaveBeenLastCalledWith(
+      'chat:error',
+      expect.objectContaining({ message: expect.stringContaining('delete permission') }),
+    );
+  });
+
+  it('lets a staff role with Chat Read only view, and a super admin do everything', async () => {
+    grant({ module_slug: 'CHAT', can_read: true }, SUPPORT);
+    const reader = connect({ role: 'staff', rbacRole: 'Front Desk' });
+    const admin = connect({ role: 'SUPER_ADMIN' });
+    for (const event of ['chat:join', 'chat:send', 'chat:delete']) {
+      reader.send(event);
+      admin.send(event);
+    }
+    await settle();
+    expect(reader.passed).toEqual(['chat:join']);
+    expect(admin.passed).toEqual(['chat:join', 'chat:send', 'chat:delete']);
+  });
+});

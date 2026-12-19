@@ -96,6 +96,11 @@ async function assertCapacity(client: PoolClient, room: Room, exceptBedId: strin
 /**
  * Bed types and tags must be this hospital's; ones newly given to the bed must be active.
  * The bed type must be one used in the room's type, and every tag one its type allows.
+ *
+ * The type and tags are locked FOR SHARE first, in statements of their own, and read
+ * after: a change to the type's room types or tags (bedCatalog.ts, which locks the type
+ * FOR UPDATE) either finishes before and is seen here, or waits until this bed is saved
+ * and then sees the bed. Taken after the room and bed, as lockRoom describes.
  */
 async function assertCatalog(
   client: PoolClient,
@@ -104,6 +109,19 @@ async function assertCatalog(
   data: BedInput,
   current: { bed_type_id: string | null; tag_ids: string[] } | null,
 ): Promise<void> {
+  if (data.bed_type_id) {
+    await client.query('SELECT 1 FROM bed_types WHERE id = $1 AND tenant_id = $2 FOR SHARE', [
+      data.bed_type_id,
+      scope.tenantId,
+    ]);
+  }
+  if (data.tag_ids.length > 0) {
+    await client.query(
+      `SELECT 1 FROM bed_tags WHERE id = ANY($1::uuid[]) AND tenant_id = $2
+        ORDER BY id FOR SHARE`,
+      [data.tag_ids, scope.tenantId],
+    );
+  }
   if (!data.bed_type_id) {
     if (data.tag_ids.length > 0) {
       throw new ValidationError('Please select a bed type before adding bed tags.');

@@ -8,10 +8,18 @@ const db = vi.hoisted(() => ({
 }));
 
 vi.mock('@/db/pool.js', () => {
+  const reply = (sql: string) =>
+    db.replies.find(([fragment]) => sql.includes(fragment))?.[1];
   const query = vi.fn((sql: string, params: unknown[] = []) => {
     db.calls.push({sql, params});
-    const rows =
-      db.replies.find(([fragment]) => sql.includes(fragment))?.[1] ?? [];
+    let rows = reply(sql);
+    if (!rows && sql.includes('SELECT ward_id FROM rooms')) {
+      // lockRoom finds the ward before locking the room: the same room, unless a test says otherwise.
+      rows = (reply('FOR UPDATE OF r') ?? []).map(r => ({
+        ward_id: (r as {ward_id: string | null}).ward_id,
+      }));
+    }
+    rows ??= [];
     return Promise.resolve({rows, rowCount: rows.length});
   });
   return {
@@ -97,6 +105,8 @@ const LOCK_BOOKING = 'SELECT id, branch_id, patient_id, room_id, bed_id';
 const GET_BOOKING = 'FROM bed_bookings k';
 const ROOM_BEDS = 'AS max_row';
 const PATIENT_CHECK = 'AS same_hospital';
+const LOCK_BED_TYPE =
+  'SELECT 1 FROM bed_types WHERE id = $1 AND tenant_id = $2 FOR UPDATE';
 
 beforeEach(() => {
   db.replies = [];
@@ -199,10 +209,14 @@ describe('validation', () => {
     expect(roomSchema.safeParse({...validRoom, floor: undefined}).success).toBe(
       false,
     );
-    // The description was removed from rooms: one still sent is dropped, not saved.
+    // A room keeps its description: sent, it is saved; left out, the room keeps its own.
     expect(
-      roomSchema.parse({...validRoom, description: 'Old note'}),
-    ).not.toHaveProperty('description');
+      roomSchema.parse({...validRoom, description: ' Old note '}).description,
+    ).toBe('Old note');
+    expect(roomSchema.parse(validRoom).description).toBeUndefined();
+    expect(
+      roomSchema.parse({...validRoom, description: ''}).description,
+    ).toBeNull();
     expect(roomSchema.safeParse({...validRoom, capacity: 0}).success).toBe(
       false,
     );
@@ -447,6 +461,85 @@ describe('rooms', () => {
     expect(ran('INSERT INTO rooms')).toBe(false);
   });
 
+  it('is locked after its ward, as everywhere: ward, then room, then bed', async () => {
+    db.replies = [
+      [LOCK_ROOM, [room()]],
+      [LOCK_BED, [bed()]],
+      [PATIENT_CHECK, [{same_hospital: true}]],
+      ['INSERT INTO bed_bookings', [{id: BOOKING}]],
+      [GET_BOOKING, [{id: BOOKING}]],
+    ];
+    await bedBookingsService.createBooking(
+      scope,
+      createBookingInput.parse({
+        patient_id: PATIENT,
+        branch_id: BRANCH,
+        room_id: ROOM,
+        bed_id: BED,
+        admission_date: '2026-12-11T10:00:00Z',
+        admission_type: 'Emergency',
+      }),
+    );
+    const order = db.calls.map(({sql}) => sql);
+    const ward = order.findIndex(sql =>
+      sql.includes('FROM wards WHERE id = $1 FOR SHARE'),
+    );
+    const roomLock = order.findIndex(sql => sql.includes(LOCK_ROOM));
+    const bedLock = order.findIndex(sql => sql.includes(LOCK_BED));
+    expect(db.calls[ward]?.params).toEqual([WARD]);
+    expect(ward).toBeGreaterThan(-1);
+    expect(roomLock).toBeGreaterThan(ward);
+    expect(bedLock).toBeGreaterThan(roomLock);
+  });
+
+  it('locks the ward a room moves to, then the room', async () => {
+    const OTHER_WARD = 'abaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+    db.replies = [
+      [LOCK_ROOM, [room()]],
+      [ROOM_BEDS, beds()],
+      ['SELECT status FROM wards', [{status: 'Active'}]],
+      [GET_BOOKING, [{id: BOOKING}]],
+    ];
+    await roomsService
+      .updateRoom(scope, ROOM, {...data, ward_id: OTHER_WARD})
+      .catch(() => undefined);
+    const order = db.calls.map(({sql}) => sql);
+    const target = db.calls.findIndex(
+      ({sql, params}) => sql.includes('FOR SHARE') && params[0] === OTHER_WARD,
+    );
+    expect(target).toBeGreaterThan(-1);
+    expect(order.findIndex(sql => sql.includes(LOCK_ROOM))).toBeGreaterThan(
+      target,
+    );
+    expect(ran('UPDATE rooms')).toBe(true);
+  });
+
+  it("returns a room's description and keeps it when an update leaves it out", async () => {
+    await roomsService.listRooms(scope, {});
+    expect(call('FROM rooms r')?.sql).toContain('r.description');
+
+    db.calls = [];
+    db.replies = [
+      [LOCK_ROOM, [room()]],
+      [ROOM_BEDS, beds()],
+    ];
+    await roomsService.updateRoom(scope, ROOM, data).catch(() => undefined);
+    const update = call('UPDATE rooms');
+    expect(update?.sql).toContain(
+      'CASE WHEN $13::boolean THEN description ELSE $14 END',
+    );
+    expect(update?.params.slice(-2)).toEqual([true, null]);
+
+    db.calls = [];
+    await roomsService
+      .updateRoom(scope, ROOM, {...data, description: 'East wing'})
+      .catch(() => undefined);
+    expect(call('UPDATE rooms')?.params.slice(-2)).toEqual([
+      false,
+      'East wing',
+    ]);
+  });
+
   it('cannot be made inactive while a bed is occupied', async () => {
     db.replies = [
       [LOCK_ROOM, [room()]],
@@ -643,11 +736,35 @@ describe('beds', () => {
 
 describe('bed types and tags', () => {
   it('cannot delete a bed type that beds use', async () => {
-    db.replies = [['FROM bed_types c', [{id: BED_TYPE, bed_count: 2}]]];
+    db.replies = [
+      [LOCK_BED_TYPE, [{}]],
+      ['AS bed_count FROM beds', [{bed_count: 2}]],
+    ];
     await expect(bedTypesService.remove(scope, BED_TYPE)).rejects.toThrow(
       'Mark it Inactive',
     );
     expect(ran('DELETE FROM bed_types')).toBe(false);
+  });
+
+  it('counts the beds of a bed type under its lock before deleting it', async () => {
+    db.replies = [
+      [LOCK_BED_TYPE, [{}]],
+      ['AS bed_count FROM beds', [{bed_count: 0}]],
+    ];
+    await bedTypesService.remove(scope, BED_TYPE);
+    const order = db.calls.map(({sql}) => sql);
+    const lock = order.findIndex(sql => sql.includes(LOCK_BED_TYPE));
+    const count = order.findIndex(sql =>
+      sql.includes('AS bed_count FROM beds'),
+    );
+    const remove = order.findIndex(sql =>
+      sql.includes('DELETE FROM bed_types'),
+    );
+    expect(order[0]).toBe('BEGIN');
+    expect(lock).toBeGreaterThan(0);
+    expect(count).toBeGreaterThan(lock);
+    expect(remove).toBeGreaterThan(count);
+    expect(order.at(-1)).toBe('COMMIT');
   });
 
   const type = {
@@ -680,8 +797,36 @@ describe('bed types and tags', () => {
     expect(ran('INSERT INTO bed_types')).toBe(false);
   });
 
+  it('locks the bed type before checking the beds that use it', async () => {
+    db.replies = [
+      [LOCK_BED_TYPE, [{}]],
+      ['FROM bed_tags WHERE id = ANY', [{n: 1}]],
+      ['UPDATE bed_types', [{}]],
+      ['FROM bed_types c', [{id: BED_TYPE}]],
+    ];
+    await bedTypesService.update(scope, BED_TYPE, type);
+    const order = db.calls.map(({sql}) => sql);
+    const lock = order.findIndex(sql => sql.includes(LOCK_BED_TYPE));
+    expect(lock).toBeGreaterThan(-1);
+    expect(
+      order.findIndex(sql => sql.includes('JOIN rooms r')),
+    ).toBeGreaterThan(lock);
+    expect(
+      order.findIndex(sql => sql.includes('UPDATE bed_types')),
+    ).toBeGreaterThan(lock);
+
+    // A bed type that is gone is not found, and nothing is saved.
+    db.calls = [];
+    db.replies = [];
+    await expect(bedTypesService.update(scope, BED_TYPE, type)).rejects.toThrow(
+      'not found',
+    );
+    expect(ran('UPDATE bed_types')).toBe(false);
+  });
+
   it('cannot drop a room type or tag its beds still use', async () => {
     db.replies = [
+      [LOCK_BED_TYPE, [{}]],
       ['FROM bed_tags WHERE id = ANY', [{n: 1}]],
       ['JOIN rooms r', [{room_type: 'General', beds: 2}]],
     ];
@@ -689,6 +834,7 @@ describe('bed types and tags', () => {
       'room types you removed (2 in General rooms)',
     );
     db.replies = [
+      [LOCK_BED_TYPE, [{}]],
       ['FROM bed_tags WHERE id = ANY', [{n: 1}]],
       ['FROM bed_tag_links l', [{name: 'Ventilator', beds: 1}]],
     ];
@@ -793,7 +939,19 @@ describe('admission', () => {
     db.replies = [...freeBed(), ['FROM hospital_staff s', [{'?column?': 1}]]];
     await bedBookingsService.createBooking(scope, withNurse);
     expect(call('FROM hospital_staff s')?.sql).toContain("LIKE '%nurse%'");
-    expect(call('FROM hospital_staff s')?.params).toEqual([NURSE, BRANCH]);
+    expect(call('FROM hospital_staff s')?.params).toEqual([
+      NURSE,
+      BRANCH,
+      TENANT,
+    ]);
+    // One of no branch must still be of the branch's hospital, and the branch of the tenant.
+    expect(call('FROM hospital_staff s')?.sql).toContain(
+      's.branch_id IS NULL AND s.hospital_id = b.hospital_id',
+    );
+    expect(call('FROM hospital_staff s')?.sql).toContain('b.tenant_id = $3');
+    expect(call('FROM hospital_staff s')?.sql).not.toContain(
+      'OR s.branch_id IS NULL)',
+    );
     expect(call('INSERT INTO bed_bookings')?.params.at(-1)).toBe(NURSE);
 
     // Someone who is not an active nurse of this branch is refused.
@@ -817,7 +975,12 @@ describe('admission', () => {
     const query = call('FROM hospital_staff s');
     expect(query?.sql).toContain("LIKE '%nurse%'");
     expect(query?.sql).toContain("= 'ACTIVE'");
-    expect(query?.params).toEqual([null, BRANCH]);
+    expect(query?.params).toEqual([null, BRANCH, TENANT]);
+    // Nurses of no branch only when they are of this branch's hospital.
+    expect(query?.sql).toContain(
+      's.branch_id IS NULL AND s.hospital_id = b.hospital_id',
+    );
+    expect(query?.sql).toContain('b.tenant_id = $3');
   });
 
   it('admits into the bed through a bed assignment, with history', async () => {
@@ -926,6 +1089,55 @@ describe('admission', () => {
     await expect(
       bedBookingsService.admitBooking(scope, BOOKING, place),
     ).rejects.toThrow('is admitted, so the booking cannot be admitted');
+  });
+
+  it('does not admit from the queue after the expected discharge', async () => {
+    const waiting = booking({
+      booking_status: 'Requested',
+      room_id: null,
+      bed_id: null,
+      discharge_planned_date: new Date('2026-12-10T10:00:00Z'),
+    });
+    db.replies = [
+      [LOCK_BOOKING, [waiting]],
+      [LOCK_ROOM, [room()]],
+      [LOCK_BED, [bed()]],
+      [GET_BOOKING, [{id: BOOKING}]],
+    ];
+    await expect(
+      bedBookingsService.admitBooking(scope, BOOKING, {
+        room_id: ROOM,
+        bed_id: BED,
+        admission_date: '2026-12-11T10:00:00Z',
+      }),
+    ).rejects.toThrow('cannot be after the expected discharge date');
+    expect(ran(`SET booking_status = 'Active'`)).toBe(false);
+    expect(ran('INSERT INTO bed_assignments')).toBe(false);
+
+    // On or before the expected discharge, the patient is admitted.
+    await bedBookingsService.admitBooking(scope, BOOKING, {
+      room_id: ROOM,
+      bed_id: BED,
+      admission_date: '2026-12-10T10:00:00Z',
+    });
+    expect(ran(`SET booking_status = 'Active'`)).toBe(true);
+  });
+});
+
+describe('admission history', () => {
+  it('shows staff which patient a corrected admission moved from and to', async () => {
+    db.replies = [[GET_BOOKING, [{id: BOOKING}]]];
+    await bedBookingsService.getHistory(scope, BOOKING);
+    const events = call('FROM bed_booking_events e');
+    expect(events?.sql).toContain('e.from_patient_id');
+    expect(events?.sql).toContain('e.to_patient_id');
+  });
+
+  it("never gives the patient portal another patient's details", async () => {
+    db.replies = [[GET_BOOKING, [{id: BOOKING}]]];
+    await bedBookingsService.listPatientAdmissions(TENANT, PATIENT);
+    const events = call('FROM bed_booking_events e');
+    expect(events?.sql).not.toContain('patient');
   });
 });
 
@@ -1065,6 +1277,11 @@ describe('editing an admission', () => {
     expect(call('INSERT INTO bed_booking_events')?.params).toContain(
       'Patient corrected',
     );
+    // The audit trail says whose admission it was, and whose it became.
+    expect(call('INSERT INTO bed_booking_events')?.params.slice(-2)).toEqual([
+      PATIENT,
+      OTHER_PATIENT,
+    ]);
 
     db.calls = [];
     db.replies.splice(1, 0, [

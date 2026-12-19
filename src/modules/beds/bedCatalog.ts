@@ -44,6 +44,10 @@ export type BedTypeInput = z.infer<typeof bedTypeSchema>;
 /** The SQL of one list: entries, with how many beds use each. */
 interface CatalogSql {
   select: string;
+  /** Locks one entry FOR UPDATE. */
+  lock: string;
+  /** Beds using one entry; run after the lock, as a statement of its own, so it sees them all. */
+  bedCount: string;
   insert: string;
   update: string;
   remove: string;
@@ -62,6 +66,8 @@ const BED_TYPE_SQL: CatalogSql = {
            VALUES ($1, $2, $3, $4, $5) RETURNING id`,
   update: `UPDATE bed_types SET name = $3, description = $4, status = $5, room_types = $6, updated_at = NOW()
             WHERE id = $1 AND tenant_id = $2`,
+  lock: 'SELECT 1 FROM bed_types WHERE id = $1 AND tenant_id = $2 FOR UPDATE',
+  bedCount: 'SELECT COUNT(*)::int AS bed_count FROM beds WHERE bed_type_id = $1',
   remove: 'DELETE FROM bed_types WHERE id = $1 AND tenant_id = $2',
 };
 
@@ -78,6 +84,8 @@ const BED_TAG_SQL: CatalogSql = {
     'INSERT INTO bed_tags (tenant_id, name, description, status) VALUES ($1, $2, $3, $4) RETURNING id',
   update: `UPDATE bed_tags SET name = $3, description = $4, status = $5, updated_at = NOW()
             WHERE id = $1 AND tenant_id = $2`,
+  lock: 'SELECT 1 FROM bed_tags WHERE id = $1 AND tenant_id = $2 FOR UPDATE',
+  bedCount: 'SELECT COUNT(*)::int AS bed_count FROM bed_tag_links WHERE tag_id = $1',
   remove: 'DELETE FROM bed_tags WHERE id = $1 AND tenant_id = $2',
 };
 
@@ -131,6 +139,10 @@ function catalogService<T extends CatalogInput>(
 
     async update(scope: WardScope, id: string, data: T) {
       await withTransaction(async (client) => {
+        // Locked before anything is checked: beds being saved hold their type and tags
+        // FOR SHARE (beds.service.ts), so the checks below see every bed that uses it.
+        const locked = await client.query(sql.lock, [id, scope.tenantId]);
+        if (!locked.rowCount) throw new NotFoundError(notFound);
         await extension.beforeSave?.(client, scope, id, data);
         const { rowCount } = await client.query(sql.update, [
           id,
@@ -147,11 +159,16 @@ function catalogService<T extends CatalogInput>(
     },
 
     async remove(scope: WardScope, id: string): Promise<void> {
-      const entry = (await get(scope, id)) as { bed_count: number };
-      if (entry.bed_count > 0) {
-        throw new ConflictError(`This ${label} is used by beds. Mark it Inactive instead.`);
-      }
-      await pool.query(sql.remove, [id, scope.tenantId]);
+      await withTransaction(async (client) => {
+        // Counted under the lock, so no bed can take the entry between the count and the delete.
+        const { rowCount } = await client.query(sql.lock, [id, scope.tenantId]);
+        if (!rowCount) throw new NotFoundError(notFound);
+        const { rows } = await client.query<{ bed_count: number }>(sql.bedCount, [id]);
+        if (rows[0]!.bed_count > 0) {
+          throw new ConflictError(`This ${label} is used by beds. Mark it Inactive instead.`);
+        }
+        await client.query(sql.remove, [id, scope.tenantId]);
+      });
     },
   };
 }

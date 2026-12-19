@@ -90,8 +90,13 @@ const BOOKING_SELECT = `
      AND ($10::uuid IS NULL OR r.ward_id = $10)
    ORDER BY k.created_at DESC`;
 
-const HISTORY_EVENTS = `
-  SELECT e.id, e.event_type, e.reason, e.performed_by_name, e.occurred_at,
+const historyEvents = (patients: boolean) => `
+  SELECT e.id, e.event_type, e.reason, e.performed_by_name, e.occurred_at,${
+    patients
+      ? `
+         e.from_patient_id, fp.name AS from_patient_name, e.to_patient_id, tp.name AS to_patient_name,`
+      : ''
+  }
          fb.bed_number AS from_bed_number, fr.room_number AS from_room_number, fw.ward_name AS from_ward_name,
          tb.bed_number AS to_bed_number, tr.room_number AS to_room_number, tw.ward_name AS to_ward_name
     FROM bed_booking_events e
@@ -100,9 +105,20 @@ const HISTORY_EVENTS = `
     LEFT JOIN wards fw ON fw.id = fr.ward_id
     LEFT JOIN beds tb ON tb.id = e.to_bed_id
     LEFT JOIN rooms tr ON tr.id = tb.room_id
-    LEFT JOIN wards tw ON tw.id = tr.ward_id
+    LEFT JOIN wards tw ON tw.id = tr.ward_id${
+      patients
+        ? `
+    LEFT JOIN patients fp ON fp.id = e.from_patient_id
+    LEFT JOIN patients tp ON tp.id = e.to_patient_id`
+        : ''
+    }
    WHERE e.booking_id = $1 AND e.tenant_id = $2
    ORDER BY e.occurred_at, e.id`;
+
+/** For the patient portal: no other patient's details, even on a corrected admission. */
+const HISTORY_EVENTS = historyEvents(false);
+/** For staff: also which patient a corrected admission was moved from and to. */
+const STAFF_HISTORY_EVENTS = historyEvents(true);
 
 const HISTORY_ASSIGNMENTS = `
   SELECT a.id, a.started_at, a.ended_at, a.end_reason, a.transfer_reason, a.created_by_name, a.ended_by_name,
@@ -294,17 +310,26 @@ async function assertDoctor(
 /** Staff Management records whose role is a nurse (Senior Nurse, Junior Nurse, …). */
 const NURSE_ROLE = `LOWER(s.role) LIKE '%nurse%'`;
 
+/**
+ * A nurse who can work in branch b: one of the branch, or one of no branch but of the
+ * branch's hospital. hospital_staff has no tenant_id, so the branch (b, of the tenant)
+ * is what keeps nurses of other hospitals and tenants out.
+ */
+const NURSE_OF_BRANCH = `${NURSE_ROLE} AND UPPER(COALESCE(s.status, 'ACTIVE')) = 'ACTIVE'
+  AND (s.branch_id = b.id OR (s.branch_id IS NULL AND s.hospital_id = b.hospital_id))`;
+
 async function assertNurse(
   client: PoolClient,
+  scope: WardScope,
   nurseId: string | null | undefined,
   branchId: string,
 ) {
   if (!nurseId) return;
   const {rows} = await client.query(
     `SELECT 1 FROM hospital_staff s
-      WHERE s.id = $1 AND ${NURSE_ROLE} AND UPPER(COALESCE(s.status, 'ACTIVE')) = 'ACTIVE'
-        AND (s.branch_id = $2 OR s.branch_id IS NULL)`,
-    [nurseId, branchId],
+       JOIN hospital_branches b ON b.id = $2 AND b.tenant_id = $3
+      WHERE s.id = $1 AND ${NURSE_OF_BRANCH}`,
+    [nurseId, branchId, scope.tenantId],
   );
   if (rows.length === 0)
     throw new ValidationError('Please select an active nurse of this branch.');
@@ -319,12 +344,15 @@ async function addEvent(
     from?: string | null;
     to?: string | null;
     reason?: string | null;
+    /** A patient correction: the patient the admission was recorded for, and the right one. */
+    patient?: {from: string; to: string} | undefined;
   } = {},
 ) {
   await client.query(
     `INSERT INTO bed_booking_events
-       (tenant_id, branch_id, booking_id, event_type, from_bed_id, to_bed_id, reason, performed_by, performed_by_name)
-     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
+       (tenant_id, branch_id, booking_id, event_type, from_bed_id, to_bed_id, reason, performed_by, performed_by_name,
+        from_patient_id, to_patient_id)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)`,
     [
       scope.tenantId,
       booking.branch_id,
@@ -335,6 +363,8 @@ async function addEvent(
       details.reason ?? null,
       scope.userId ?? null,
       scope.userName ?? null,
+      details.patient?.from ?? null,
+      details.patient?.to ?? null,
     ],
   );
 }
@@ -461,12 +491,11 @@ export const bedBookingsService = {
     const {rows} = await pool.query(
       `SELECT s.id, s.name, s.role, s.phone, s.staff_code
          FROM hospital_staff s
-        WHERE ${NURSE_ROLE}
+         JOIN hospital_branches b ON b.id = $2 AND b.tenant_id = $3
+        WHERE ${NURSE_OF_BRANCH}
           AND ($1::uuid IS NULL OR $1::uuid = $2::uuid)
-          AND (s.branch_id = $2 OR s.branch_id IS NULL)
-          AND UPPER(COALESCE(s.status, 'ACTIVE')) = 'ACTIVE'
         ORDER BY s.name`,
-      [scope.branchId, branchId],
+      [scope.branchId, branchId, scope.tenantId],
     );
     return rows;
   },
@@ -488,7 +517,7 @@ export const bedBookingsService = {
       const branchId = place?.room.branch_id ?? data.branch_id;
       await assertPatient(client, scope, data.patient_id, branchId);
       await assertDoctor(client, scope, data.attending_doctor_id, branchId);
-      await assertNurse(client, data.assigned_nurse_id, branchId);
+      await assertNurse(client, scope, data.assigned_nurse_id, branchId);
       const admissionNumber = await nextAdmissionNumber(client, scope.tenantId);
 
       const {rows} = await client.query<{id: string}>(
@@ -555,7 +584,7 @@ export const bedBookingsService = {
         data.attending_doctor_id,
         booking.branch_id,
       );
-      await assertNurse(client, data.assigned_nurse_id, booking.branch_id);
+      await assertNurse(client, scope, data.assigned_nurse_id, booking.branch_id);
       const waiting = booking.booking_status === 'Requested';
       const newDate = new Date(data.admission_date);
       // Left out, the expected discharge stays as it is (older clients do not send it).
@@ -683,6 +712,9 @@ export const bedBookingsService = {
       await addEvent(client, scope, booking, 'Edited', {
         ...(place && !waiting ? {from: booking.bed_id, to: place.bed.id} : {}),
         reason: corrections.length ? corrections.join('. ') : null,
+        patient: patientChanged
+          ? {from: booking.patient_id, to: data.patient_id!}
+          : undefined,
       });
     });
     return getBooking(scope, id);
@@ -698,6 +730,14 @@ export const bedBookingsService = {
         ['Requested'],
         'admitted',
       );
+      if (
+        booking.discharge_planned_date &&
+        new Date(data.admission_date) > booking.discharge_planned_date
+      ) {
+        throw new ValidationError(
+          'The admission date cannot be after the expected discharge date. Change the expected discharge in Edit first, or pick an earlier admission date.',
+        );
+      }
       const {bed} = await lockFreeBed(
         client,
         scope,
@@ -928,7 +968,7 @@ export const bedBookingsService = {
   async getHistory(scope: WardScope, id: string) {
     await getBooking(scope, id);
     const [events, assignments] = await Promise.all([
-      pool.query(HISTORY_EVENTS, [id, scope.tenantId]),
+      pool.query(STAFF_HISTORY_EVENTS, [id, scope.tenantId]),
       pool.query(HISTORY_ASSIGNMENTS, [id, scope.tenantId]),
     ]);
     return {events: events.rows, assignments: assignments.rows};

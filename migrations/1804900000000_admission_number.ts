@@ -9,14 +9,18 @@ export async function up(pgm: MigrationBuilder): Promise<void> {
   pgm.sql(`
     ALTER TABLE bed_bookings ADD COLUMN IF NOT EXISTS admission_number VARCHAR(30);
 
-    WITH numbered AS (
-      SELECT id,
-             'ADM-' || EXTRACT(YEAR FROM created_at)::int || '-' ||
-             LPAD(ROW_NUMBER() OVER (
+    -- At least five digits, never fewer: LPAD alone would cut 100000 down to 10000 and
+    -- give two admissions the same number. The backend counts on past 99999 the same way.
+    WITH ranked AS (
+      SELECT id, EXTRACT(YEAR FROM created_at)::int AS year,
+             ROW_NUMBER() OVER (
                PARTITION BY tenant_id, EXTRACT(YEAR FROM created_at)
                ORDER BY created_at, id
-             )::text, 5, '0') AS admission_number
+             )::text AS n
         FROM bed_bookings
+    ), numbered AS (
+      SELECT id, 'ADM-' || year || '-' || LPAD(n, GREATEST(5, LENGTH(n)), '0') AS admission_number
+        FROM ranked
     )
     UPDATE bed_bookings k
        SET admission_number = numbered.admission_number

@@ -24,8 +24,8 @@ export interface Room {
 const ROOM_SELECT = `
   SELECT r.id, b.hospital_id, h.name AS hospital_name, r.branch_id, b.name AS branch_name,
          r.ward_id, w.ward_name, w.ward_code, w.status AS ward_status,
-         r.room_number, r.room_name, r.room_type, r.floor, r.capacity, r.layout_rows, r.layout_columns,
-         r.status, r.created_at, r.updated_at,
+         r.room_number, r.room_name, r.room_type, r.floor, r.description, r.capacity, r.layout_rows,
+         r.layout_columns, r.status, r.created_at, r.updated_at,
          COUNT(d.id)::int AS bed_count,
          COUNT(d.id) FILTER (WHERE d.status = 'Active')::int AS active_beds,
          COUNT(d.id) FILTER (WHERE ${BED_BOOKABLE})::int AS available_beds,
@@ -46,19 +46,47 @@ const ROOM_SELECT = `
    GROUP BY r.id, b.id, h.id, w.id
    ORDER BY r.created_at DESC`;
 
-/** The room, locked until the transaction ends. Always lock the room before its beds. */
+/**
+ * Holds a ward FOR SHARE until the transaction ends: it cannot be made inactive (or
+ * changed) meanwhile, and a change already under way is waited for, so its status read
+ * after this is the current one. Taken before any room or bed: see lockRoom.
+ */
+export async function lockWardShared(client: PoolClient, wardId: string | null): Promise<void> {
+  if (!wardId) return;
+  await client.query('SELECT 1 FROM wards WHERE id = $1 FOR SHARE', [wardId]);
+}
+
+/**
+ * The room, locked until the transaction ends, together with its ward. Locks are always
+ * taken in the order ward -> room -> bed -> bed type and tags, by every path, so a ward
+ * being made inactive and a patient being put in one of its beds wait for each other
+ * instead of both going ahead, and no two paths can deadlock.
+ */
 export async function lockRoom(client: PoolClient, scope: WardScope, id: string): Promise<Room> {
-  const { rows } = await client.query<Room>(
-    `SELECT r.id, r.branch_id, r.ward_id, r.status, w.status AS ward_status,
-            r.room_type, r.capacity, r.layout_rows, r.layout_columns
-       FROM rooms r
-       LEFT JOIN wards w ON w.id = r.ward_id
-      WHERE r.id = $1 AND r.tenant_id = $2 AND ($3::uuid IS NULL OR r.branch_id = $3)
-      FOR UPDATE OF r`,
-    [id, scope.tenantId, scope.branchId],
-  );
-  if (!rows[0]) throw new NotFoundError('Room');
-  return rows[0];
+  // The ward comes first, so it is looked up before the room is locked; a room moved to
+  // another ward in between is noticed below and its new ward locked in turn.
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    const { rows: found } = await client.query<{ ward_id: string | null }>(
+      `SELECT ward_id FROM rooms
+        WHERE id = $1 AND tenant_id = $2 AND ($3::uuid IS NULL OR branch_id = $3)`,
+      [id, scope.tenantId, scope.branchId],
+    );
+    if (!found[0]) throw new NotFoundError('Room');
+    await lockWardShared(client, found[0].ward_id);
+
+    const { rows } = await client.query<Room>(
+      `SELECT r.id, r.branch_id, r.ward_id, r.status, w.status AS ward_status,
+              r.room_type, r.capacity, r.layout_rows, r.layout_columns
+         FROM rooms r
+         LEFT JOIN wards w ON w.id = r.ward_id
+        WHERE r.id = $1 AND r.tenant_id = $2 AND ($3::uuid IS NULL OR r.branch_id = $3)
+        FOR UPDATE OF r`,
+      [id, scope.tenantId, scope.branchId],
+    );
+    if (!rows[0]) throw new NotFoundError('Room');
+    if (rows[0].ward_id === found[0].ward_id) return rows[0];
+  }
+  throw new ConflictError('This room was just moved to another ward. Please try again.');
 }
 
 /** The branch must be an active branch of the chosen hospital that this login may work in. */
@@ -173,11 +201,12 @@ export const roomsService = {
   async createRoom(scope: WardScope, data: RoomInput) {
     const id = await withTransaction(async (client) => {
       await assertBranch(client, scope, data);
+      await lockWardShared(client, data.ward_id);
       await assertWard(client, scope, data.branch_id, data.ward_id);
       const { rows } = await client.query<{ id: string }>(
         `INSERT INTO rooms (tenant_id, branch_id, ward_id, room_number, room_name, room_type, floor,
-                            capacity, layout_rows, layout_columns, status)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) RETURNING id`,
+                            capacity, layout_rows, layout_columns, status, description)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12) RETURNING id`,
         [
           scope.tenantId,
           data.branch_id,
@@ -190,6 +219,7 @@ export const roomsService = {
           data.layout_rows,
           data.layout_columns,
           data.status,
+          data.description ?? null,
         ],
       );
       return rows[0]!.id;
@@ -199,6 +229,8 @@ export const roomsService = {
 
   async updateRoom(scope: WardScope, id: string, data: RoomInput) {
     await withTransaction(async (client) => {
+      // Ward before room: the ward the room moves to cannot be made inactive meanwhile.
+      await lockWardShared(client, data.ward_id);
       const room = await lockRoom(client, scope, id);
       const beds = await roomBeds(client, id);
 
@@ -220,6 +252,14 @@ export const roomsService = {
         );
       }
       if (data.room_type !== room.room_type) {
+        // The bed types are held until the room is saved, so none can stop being used in
+        // the new room type in between (see bedCatalog.ts).
+        await client.query(
+          `SELECT t.id FROM bed_types t
+            WHERE t.id IN (SELECT d.bed_type_id FROM beds d WHERE d.room_id = $1)
+            ORDER BY t.id FOR SHARE`,
+          [id],
+        );
         // Each bed's type must be one used in the new room type.
         const { rows: misfits } = await client.query<{ name: string; beds: number }>(
           `SELECT t.name, COUNT(*)::int AS beds
@@ -246,7 +286,9 @@ export const roomsService = {
         `UPDATE rooms
             SET branch_id = $3, ward_id = $4, room_number = $5, room_name = $6, room_type = $7,
                 floor = $8, capacity = $9, layout_rows = $10, layout_columns = $11,
-                status = $12, updated_at = NOW()
+                status = $12,
+                description = CASE WHEN $13::boolean THEN description ELSE $14 END,
+                updated_at = NOW()
           WHERE id = $1 AND tenant_id = $2`,
         [
           id,
@@ -261,6 +303,9 @@ export const roomsService = {
           data.layout_rows,
           data.layout_columns,
           data.status,
+          // Left out (the room form no longer has it), the description stays as it is.
+          data.description === undefined,
+          data.description ?? null,
         ],
       );
     });

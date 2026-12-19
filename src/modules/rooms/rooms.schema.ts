@@ -65,6 +65,16 @@ export const roomSchema = z
     layout_rows: wholeNumber('Rows', 1, MAX_LAYOUT_SIZE),
     layout_columns: wholeNumber('Columns', 1, MAX_LAYOUT_SIZE),
     status: z.enum(ROOM_STATUSES, 'Please select a valid status').default('Active'),
+    /**
+     * Kept for rooms that have one. Left out, an update keeps the room's description
+     * (undefined here); blank clears it.
+     */
+    description: z
+      .string()
+      .trim()
+      .max(1000, 'Description cannot exceed 1000 characters')
+      .nullish()
+      .transform((v) => (v === undefined ? undefined : v || null)),
   })
   .superRefine((room, ctx) => {
     const rule = ROOM_TYPE_RULES[room.room_type];

@@ -5,18 +5,30 @@ import type { MigrationBuilder } from 'node-pg-migrate';
  * (to admit -> admitted -> to discharge -> discharged) with bed assignment history.
  *
  * Existing data is carried over, never dropped:
- * - every room gets a capacity and a one-row layout holding its current beds;
- * - every bed gets a position in that row and keeps its type through bed_types;
+ * - every room gets a capacity and a layout holding its current beds: one row of up to 50,
+ *   or rows of at most 50 for bigger rooms;
+ * - every bed gets a position in that layout and keeps its type through bed_types;
  * - bed status now only says whether the bed is in use (Active / Inactive);
  *   Maintenance beds become Inactive with the Maintenance tag, and occupancy is
  *   worked out from the open bed assignment;
  * - every booking gets the bed assignment and history it implies.
+ *
+ * Before anything changes, the data is checked for what the new rules cannot hold, and
+ * the migration stops with a list instead of changing or deleting clinical records:
+ * - a patient with more than one open (Active) booking: a patient now has one open
+ *   admission, and which of them is real is for the hospital to say;
+ * - a room with more than 500 beds, the largest capacity.
+ * sql/audit_admissions_migration_1804600000000.sql lists them, read-only, with what to do.
+ *
+ * Rolling back refuses while there are admissions the old schema cannot hold (waiting
+ * or cancelled requests without a bed) rather than deleting them.
  *
  * New tables repeat tenant_id (and branch_id where it applies) with composite
  * foreign keys, as rooms / beds / bed_bookings already do. Row level security is
  * added by the existing trg_enforce_tenant_isolation event trigger.
  */
 export async function up(pgm: MigrationBuilder): Promise<void> {
+  pgm.sql(PREFLIGHT_SQL);
   pgm.sql(`
     -- Wards ---------------------------------------------------------------
     CREATE TABLE IF NOT EXISTS wards (
@@ -44,9 +56,15 @@ export async function up(pgm: MigrationBuilder): Promise<void> {
       ADD COLUMN IF NOT EXISTS layout_rows INTEGER,
       ADD COLUMN IF NOT EXISTS layout_columns INTEGER;
 
+    -- Up to 50 beds: one row of them. More: as few rows as hold them at 50 a row, the
+    -- beds spread evenly over the rows. Capacity is the layout's positions, so the room
+    -- can be edited as it is (rows x columns = capacity), and is never below its beds.
     UPDATE rooms r
-       SET capacity = GREATEST(n.beds, 1), layout_rows = 1, layout_columns = GREATEST(n.beds, 1)
-      FROM (SELECT r2.id, COUNT(d.id)::int AS beds
+       SET layout_rows = n.layout_rows,
+           layout_columns = CEIL(n.beds::numeric / n.layout_rows)::int,
+           capacity = n.layout_rows * CEIL(n.beds::numeric / n.layout_rows)::int
+      FROM (SELECT r2.id, GREATEST(COUNT(d.id), 1)::int AS beds,
+                   CEIL(GREATEST(COUNT(d.id), 1)::numeric / 50)::int AS layout_rows
               FROM rooms r2 LEFT JOIN beds d ON d.room_id = r2.id
              GROUP BY r2.id) n
      WHERE n.id = r.id AND r.capacity IS NULL;
@@ -125,10 +143,13 @@ export async function up(pgm: MigrationBuilder): Promise<void> {
       FROM bed_types t
      WHERE t.tenant_id = d.tenant_id AND LOWER(t.name) = LOWER(d.bed_type) AND d.bed_type_id IS NULL;
 
-    UPDATE beds d SET row_position = 1, column_position = p.col
-      FROM (SELECT id, ROW_NUMBER() OVER (PARTITION BY room_id ORDER BY created_at, id)::int AS col
-              FROM beds) p
-     WHERE p.id = d.id AND d.row_position IS NULL;
+    -- Beds fill their room's layout row by row, in the order they were added.
+    UPDATE beds d
+       SET row_position = (p.n - 1) / r.layout_columns + 1,
+           column_position = (p.n - 1) % r.layout_columns + 1
+      FROM (SELECT id, ROW_NUMBER() OVER (PARTITION BY room_id ORDER BY created_at, id)::int AS n
+              FROM beds) p, rooms r
+     WHERE p.id = d.id AND r.id = d.room_id AND d.row_position IS NULL;
 
     CREATE TABLE IF NOT EXISTS bed_tag_links (
       bed_id UUID NOT NULL REFERENCES beds(id) ON DELETE CASCADE,
@@ -317,12 +338,11 @@ export async function up(pgm: MigrationBuilder): Promise<void> {
 }
 
 export async function down(pgm: MigrationBuilder): Promise<void> {
+  pgm.sql(ROLLBACK_GUARD_SQL);
   pgm.sql(`
     DROP TABLE IF EXISTS bed_booking_events;
     DROP TABLE IF EXISTS bed_assignments;
 
-    -- Bookings that only exist in the new workflow have no place in the old one.
-    DELETE FROM bed_bookings WHERE bed_id IS NULL;
     UPDATE bed_bookings SET booking_status = 'Active' WHERE booking_status = 'DischargeRequested';
     DROP INDEX IF EXISTS uq_bed_bookings_open_patient;
     DROP INDEX IF EXISTS idx_bed_bookings_doctor;
@@ -394,3 +414,64 @@ export async function down(pgm: MigrationBuilder): Promise<void> {
     DROP TABLE IF EXISTS wards;
   `);
 }
+
+/**
+ * Stops the migration, before it changes anything, when existing data breaks a rule it
+ * adds. The whole migration runs in one transaction, so nothing is left half done.
+ */
+export const PREFLIGHT_SQL = `
+DO $preflight$
+DECLARE
+  patient_list TEXT;
+  room_list TEXT;
+BEGIN
+  SELECT string_agg(format('patient %s (tenant %s): %s open bookings', patient_id, tenant_id, n), '; ')
+    INTO patient_list
+    FROM (SELECT tenant_id, patient_id, COUNT(*) AS n
+            FROM bed_bookings
+           WHERE booking_status = 'Active'
+           GROUP BY tenant_id, patient_id
+          HAVING COUNT(*) > 1
+           ORDER BY tenant_id, patient_id
+           LIMIT 20) x;
+  IF patient_list IS NOT NULL THEN
+    RAISE EXCEPTION 'Admissions migration stopped: some patients have more than one open bed booking, and a patient may now have only one open admission. Nothing was changed.'
+      USING DETAIL = patient_list,
+            HINT = 'List them with sql/audit_admissions_migration_1804600000000.sql. For each patient, discharge (with the real discharge date) or cancel the bookings that are not the current stay, then run the migration again.';
+  END IF;
+
+  SELECT string_agg(format('room %s (tenant %s): %s beds', room_id, tenant_id, n), '; ')
+    INTO room_list
+    FROM (SELECT d.room_id, d.tenant_id, COUNT(*) AS n
+            FROM beds d
+           GROUP BY d.room_id, d.tenant_id
+          HAVING COUNT(*) > 500
+           ORDER BY d.tenant_id, d.room_id
+           LIMIT 20) x;
+  IF room_list IS NOT NULL THEN
+    RAISE EXCEPTION 'Admissions migration stopped: some rooms have more than 500 beds, the largest room capacity. Nothing was changed.'
+      USING DETAIL = room_list,
+            HINT = 'List them with sql/audit_admissions_migration_1804600000000.sql. Split each into rooms of at most 500 beds, then run the migration again.';
+  END IF;
+END
+$preflight$;
+`;
+
+/**
+ * Refuses the rollback while admissions exist that the old schema cannot hold: requests
+ * waiting for a bed, and requests cancelled before getting one. The old bed_bookings
+ * needs a bed on every row, and deleting them would lose clinical records.
+ */
+export const ROLLBACK_GUARD_SQL = `
+DO $guard$
+DECLARE
+  bedless INTEGER;
+BEGIN
+  SELECT COUNT(*) INTO bedless FROM bed_bookings WHERE bed_id IS NULL;
+  IF bedless > 0 THEN
+    RAISE EXCEPTION 'Rollback refused: % admission record(s) have no bed (waiting or cancelled requests), which the previous schema cannot hold. Nothing was changed.', bedless
+      USING HINT = 'Export these rows (SELECT * FROM bed_bookings WHERE bed_id IS NULL) and decide what to keep before rolling back; this rollback will not delete them.';
+  END IF;
+END
+$guard$;
+`;

@@ -1131,6 +1131,8 @@ describe('admission history', () => {
     const events = call('FROM bed_booking_events e');
     expect(events?.sql).toContain('e.from_patient_id');
     expect(events?.sql).toContain('e.to_patient_id');
+    expect(events?.sql).toContain('AS from_patient_code');
+    expect(events?.sql).toContain('AS to_patient_code');
   });
 
   it("never gives the patient portal another patient's details", async () => {

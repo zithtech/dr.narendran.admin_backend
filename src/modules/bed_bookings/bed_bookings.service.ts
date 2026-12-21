@@ -94,7 +94,8 @@ const historyEvents = (patients: boolean) => `
   SELECT e.id, e.event_type, e.reason, e.performed_by_name, e.occurred_at,${
     patients
       ? `
-         e.from_patient_id, fp.name AS from_patient_name, e.to_patient_id, tp.name AS to_patient_name,`
+         e.from_patient_id, fp.name AS from_patient_name, COALESCE(fp.patient_code, fp.patient_id) AS from_patient_code,
+         e.to_patient_id, tp.name AS to_patient_name, COALESCE(tp.patient_code, tp.patient_id) AS to_patient_code,`
       : ''
   }
          fb.bed_number AS from_bed_number, fr.room_number AS from_room_number, fw.ward_name AS from_ward_name,

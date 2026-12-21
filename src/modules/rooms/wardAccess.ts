@@ -9,6 +9,9 @@ export interface WardScope {
   tenantId: string;
   /** Set when the login belongs to one branch; null means every branch of the tenant. */
   branchId: string | null;
+  /** The signed-in user, recorded on admission history. */
+  userId?: string | undefined;
+  userName?: string | undefined;
 }
 
 /**
@@ -22,6 +25,8 @@ async function getDatabaseTenant(): Promise<string | null> {
   );
   return rows[0]?.id ?? null;
 }
+
+const FULL_NAME = `NULLIF(TRIM(CONCAT_WS(' ', first_name, last_name)), '')`;
 
 /**
  * Resolves the tenant and branch of the signed-in user. The app's database login
@@ -38,15 +43,20 @@ export async function getWardScope(req: Request): Promise<WardScope> {
   const { rows } = await pool.query<{
     tenant_id: string | null;
     username: string;
+    display_name: string | null;
     is_system_admin: boolean;
   }>(
-    `SELECT tenant_id, username, FALSE AS is_system_admin FROM user_accounts WHERE id = $1
+    `SELECT tenant_id, username, ${FULL_NAME} AS display_name, FALSE AS is_system_admin
+       FROM user_accounts WHERE id = $1
      UNION ALL
-     SELECT tenant_id, username, UPPER(role) = 'SUPER_ADMIN' FROM admin_users WHERE id = $1
+     SELECT tenant_id, username, COALESCE(NULLIF(TRIM(name), ''), ${FULL_NAME}), UPPER(role) = 'SUPER_ADMIN'
+       FROM admin_users WHERE id = $1
      UNION ALL
-     SELECT NULL, email, TRUE FROM master_admin_users WHERE id = $1
+     SELECT NULL, email, COALESCE(NULLIF(TRIM(name), ''), ${FULL_NAME}), TRUE
+       FROM master_admin_users WHERE id = $1
      UNION ALL
-     SELECT tenant_id, username, FALSE FROM tenant_admin_master_login WHERE id = $1
+     SELECT tenant_id, username, NULLIF(TRIM(name), ''), FALSE
+       FROM tenant_admin_master_login WHERE id = $1
      LIMIT 1`,
     [user.id],
   );
@@ -56,7 +66,11 @@ export async function getWardScope(req: Request): Promise<WardScope> {
   if (!account || !tenantId) {
     throw new ForbiddenError('Your account is not linked to a hospital.');
   }
-  if (user.role === 'admin') return { tenantId, branchId: null };
+  const who = {
+    userId: user.id,
+    userName: account.display_name ?? account.username,
+  };
+  if (user.role === 'admin') return { tenantId, branchId: null, ...who };
 
   const { rows: profiles } = await pool.query<{ branch_id: string }>(
     `SELECT branch_id FROM doctors
@@ -67,20 +81,36 @@ export async function getWardScope(req: Request): Promise<WardScope> {
      LIMIT 1`,
     [user.id, tenantId, account.username],
   );
-  return { tenantId, branchId: profiles[0]?.branch_id ?? null };
+  return { tenantId, branchId: profiles[0]?.branch_id ?? null, ...who };
 }
 
-/** Turns constraint violations on the rooms / beds / bookings tables into clear messages. */
+const HAS_HISTORY = (thing: string) =>
+  `This ${thing} has admission history, so it cannot be deleted or moved to another branch. Mark it Inactive instead.`;
+
+/** Turns constraint violations on the ward tables into clear messages. */
 export function wardDatabaseError(error: unknown): Error {
   return mapDatabaseError(error, {
+    uq_wards_branch_code: 'This ward code already exists in the selected branch.',
+    uq_wards_branch_name: 'This ward name already exists in the selected branch.',
     uq_rooms_branch_number: 'This room number already exists in the selected branch.',
     uq_beds_room_number: 'This bed number already exists in the selected room.',
+    uq_beds_room_position: 'Another bed already uses this position in the room.',
+    uq_bed_types_name: 'A bed type with this name already exists.',
+    uq_bed_tags_name: 'A bed tag with this name already exists.',
     uq_bed_bookings_active_bed: 'This bed has just been booked for another patient.',
+    uq_bed_assignments_open_bed: 'This bed has just been booked for another patient.',
+    uq_bed_bookings_open_patient:
+      'This patient already has an open admission. Transfer or discharge them instead.',
+    fk_rooms_ward: 'This ward has rooms. Move or delete its rooms first.',
     fk_beds_room: 'This room has beds, so it cannot be deleted or moved to another branch.',
-    fk_bed_bookings_room:
-      'This room has booking history, so it cannot be deleted or moved to another branch. Mark it Inactive instead.',
-    fk_bed_bookings_bed:
-      'This bed has booking history, so it cannot be deleted or moved to another branch. Mark it Inactive instead.',
+    fk_beds_bed_type: 'This bed type is used by beds. Mark it Inactive instead.',
+    fk_bed_tag_links_tag: 'This bed tag is used by beds. Mark it Inactive instead.',
+    fk_bed_bookings_room: HAS_HISTORY('room'),
+    fk_bed_bookings_bed: HAS_HISTORY('bed'),
+    fk_bed_assignments_room: HAS_HISTORY('room'),
+    fk_bed_assignments_bed: HAS_HISTORY('bed'),
+    bed_booking_events_from_bed_id_fkey: HAS_HISTORY('bed'),
+    bed_booking_events_to_bed_id_fkey: HAS_HISTORY('bed'),
   });
 }
 
@@ -95,7 +125,10 @@ export function wardDeleteBlockedMessage(error: unknown): string | null {
     case 'rooms_branch_id_fkey':
     case 'beds_branch_id_fkey':
     case 'bed_bookings_branch_id_fkey':
-      return 'A branch with rooms cannot be deleted. Delete its rooms first.';
+    case 'wards_branch_id_fkey':
+    case 'bed_assignments_branch_id_fkey':
+    case 'bed_booking_events_branch_id_fkey':
+      return 'A branch with wards or rooms cannot be deleted. Delete its rooms first.';
     default:
       return null;
   }

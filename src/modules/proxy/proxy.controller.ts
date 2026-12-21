@@ -2,7 +2,7 @@ import type {Request, Response} from 'express';
 
 import {setFileResponseHeaders} from '@/http/fileResponse.js';
 import {logger} from '@/lib/logger.js';
-import {isPrivateKey} from '@/modules/s3/fileAccess.js';
+import {isImageKey, isPrivateKey} from '@/modules/s3/fileAccess.js';
 import {s3Service} from '@/modules/s3/s3.service.js';
 import {
   storageKeyCandidates,
@@ -31,6 +31,9 @@ const SIGNED_FETCH_TIMEOUT_MS = 15_000;
  *  - a presigned link to a medical file, fetched only when it addresses our
  *    own bucket by exact host (s3Service.isOwnBucketUrl), with redirects
  *    refused, so S3 itself checks the signature and expiry.
+ *
+ * A request signed in by the token in its URL (requireMediaAuth) gets images from
+ * the photo and logo folders only (isImageKey), never a medical file.
  *
  * Any other absolute URL (other sites, Google Drive, internal hosts, file:)
  * gets 400. The web admin loads third-party images directly, not through here.
@@ -88,6 +91,11 @@ export async function proxyImage(req: Request, res: Response): Promise<void> {
   }
 
   if (storageKeyCandidates(rawUrl).some(isPrivateKey)) {
+    // Never with the token of an image URL, not even through a signed link.
+    if (req.isMediaUrlToken) {
+      res.status(403).send('This link can only open images.');
+      return;
+    }
     // Medical files need a live signed link to our own bucket; S3 checks it.
     if (!SIGNED_S3_URL.test(rawUrl) || !s3Service.isOwnBucketUrl(rawUrl)) {
       res.status(403).send('This link is invalid or has expired.');
@@ -99,6 +107,14 @@ export async function proxyImage(req: Request, res: Response): Promise<void> {
 
   const file = await openStoredFile(rawUrl);
   if (file) {
+    if (
+      req.isMediaUrlToken &&
+      !(isImageKey(file.key) && /^image\//i.test(file.contentType))
+    ) {
+      file.stream.destroy();
+      res.status(403).send('This link can only open images.');
+      return;
+    }
     sendStoredFile(res, file);
     return;
   }

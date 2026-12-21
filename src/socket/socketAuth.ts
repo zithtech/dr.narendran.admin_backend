@@ -5,7 +5,8 @@ import { toClientMessage } from '@/http/toAppError.js';
 import { logger } from '@/lib/logger.js';
 import { verifyAccessToken } from '@/modules/auth/tokens.js';
 import { chatService } from '@/modules/chat/chat.service.js';
-import * as usersRepository from '@/modules/users/users.repository.js';
+
+import { findSessionAccount } from './socketIdentity.js';
 
 export async function socketAuthMiddleware(
   socket: Socket,
@@ -33,13 +34,9 @@ export async function socketAuthMiddleware(
 
     const payload = verifyAccessToken(token);
 
-    const current = await usersRepository.findAuthContextById(payload.sub);
+    const current = await findSessionAccount(payload);
     if (!current) {
       return next(new Error('Session is no longer valid'));
-    }
-
-    if (current.tokenVersion !== payload.tokenVersion) {
-      return next(new Error('Session has been revoked'));
     }
 
     const identity = await chatService.resolveUserIdentity(
@@ -51,6 +48,9 @@ export async function socketAuthMiddleware(
     socket.data.userId = current.id;
     socket.data.role = current.role;
     socket.data.tenantScope = tenantScopeFromToken(payload);
+    // For checking the account again while connected (refreshSocketIdentity).
+    socket.data.session = payload;
+    socket.data.identityCheckedAt = Date.now();
     socket.data.user = {
       id: current.id,
       email: current.email,

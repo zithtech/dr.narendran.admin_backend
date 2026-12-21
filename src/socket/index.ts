@@ -11,11 +11,13 @@ import {
 } from '@/modules/notifications/notification.realtime.js';
 import { notificationService } from '@/modules/notifications/notification.service.js';
 import { onEffectiveAccessChange } from '@/modules/rbac/rbac.service.js';
+import { onAccountChange } from '@/modules/users/accountChanges.js';
 
 import { startChatRelay } from './chatRelay.js';
 import { registerChatSocketHandlers } from './chatSocket.js';
 import { presenceManager } from './presenceManager.js';
 import { socketAuthMiddleware } from './socketAuth.js';
+import { disconnectWhenExpired } from './socketIdentity.js';
 
 let ioInstance: Server | null = null;
 
@@ -57,6 +59,9 @@ export function initSocket(httpServer: HttpServer): Server {
   io.on('connection', socket => {
     registerChatSocketHandlers(io, socket);
 
+    const session = socket.data.session as { expiresAt?: number } | undefined;
+    if (session?.expiresAt) disconnectWhenExpired(socket, session.expiresAt * 1000);
+
     // Bring the bell up to date on every (re)connect.
     const user = socket.data.user as { id?: string; role?: string } | undefined;
     if (user?.id && user.role) {
@@ -75,6 +80,13 @@ export function initSocket(httpServer: HttpServer): Server {
   onEffectiveAccessChange(() => {
     sweepChatSockets(io.of('/')).catch((err: unknown) => {
       logger.warn({ err }, '[Chat] Could not re-check connections after a role change');
+    });
+  });
+
+  // The same when an account is given another role, switched off or deleted.
+  onAccountChange(accountId => {
+    sweepChatSockets(io.of('/'), accountId).catch((err: unknown) => {
+      logger.warn({ err }, '[Chat] Could not re-check connections after an account change');
     });
   });
 

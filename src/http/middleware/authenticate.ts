@@ -4,6 +4,7 @@ import jwt from 'jsonwebtoken';
 import {env} from '@/config/env.js';
 import {runWithTenantScope, tenantScopeFromToken} from '@/db/tenantContext.js';
 import {ForbiddenError, UnauthorizedError} from '@/http/errors.js';
+import {isCurrentPasswordVersion} from '@/modules/auth/passwordVersion.js';
 import {
   type AccessTokenPayload,
   verifyAccessToken,
@@ -77,6 +78,7 @@ export const requireAuth: RequestHandler = (req, _res, next) => {
             id?: unknown;
             role?: unknown;
             isClientPortal?: unknown;
+            pv?: unknown;
           };
 
           if (
@@ -86,7 +88,7 @@ export const requireAuth: RequestHandler = (req, _res, next) => {
             typeof decoded.id === 'string' &&
             typeof decoded.role === 'string'
           ) {
-            await signInClientPortal(req, decoded.id, next);
+            await signInClientPortal(req, decoded.id, decoded.pv, next);
             return;
           }
         } catch (portalErr) {
@@ -151,6 +153,7 @@ async function signInWithAccessToken(
 async function signInClientPortal(
   req: Request,
   portalUserId: string,
+  passwordVersion: unknown,
   next: NextFunction,
 ): Promise<void> {
   // Client-portal tokens carry no tenant: confine them to the home tenant
@@ -163,7 +166,11 @@ async function signInClientPortal(
   await runWithTenantScope(portalScope, async () => {
     const current =
       await usersRepository.findClientPortalAuthContextById(portalUserId);
-    if (!current) {
+    // Gone, switched off, or the password was changed after this token was issued.
+    if (
+      !current?.passwordVersion ||
+      !isCurrentPasswordVersion(passwordVersion, current.passwordVersion)
+    ) {
       throw new UnauthorizedError('Your session is no longer valid.');
     }
     req.user = {
@@ -172,7 +179,11 @@ async function signInClientPortal(
       role: current.role,
       ...(current.rbacRole ? {rbacRole: current.rbacRole} : {}),
     };
-    req.authSession = {kind: 'client-portal', sub: current.id};
+    req.authSession = {
+      kind: 'client-portal',
+      sub: current.id,
+      passwordVersion: current.passwordVersion,
+    };
     next();
   });
 }
@@ -182,8 +193,8 @@ async function signInClientPortal(
  * through `<img src>` and links and so cannot send an Authorization header.
  *
  * Accepts the header as usual. Without one, takes a MEDIA token from `?token=`
- * (see signMediaToken): short-lived, valid only on these routes, revoked with
- * its session. A session token in the URL is refused, as everywhere else: a
+ * (see signMediaToken): short-lived, valid only on these routes and only for
+ * images, checked against the account on every use. A session token in the URL is refused, as everywhere else: a
  * URL is kept by logs and history. Request logging records the path without
  * the query string.
  *
@@ -207,8 +218,15 @@ export const requireMediaAuth: RequestHandler = (req, res, next) => {
         throw new UnauthorizedError('Authentication required.');
       }
       const subject = verifyMediaToken(queryToken);
+      // A URL is kept by logs and history, so its token opens images only (see proxyImage).
+      req.isMediaUrlToken = true;
       if (subject.kind === 'client-portal') {
-        await signInClientPortal(req, subject.sub, next);
+        await signInClientPortal(
+          req,
+          subject.sub,
+          subject.passwordVersion,
+          next,
+        );
       } else {
         const {kind: _kind, ...payload} = subject;
         await signInWithAccessToken(req, payload, next);

@@ -1,5 +1,6 @@
 import { mapDatabaseError } from '@/db/errors.js';
 import { query, queryOne } from '@/db/query.js';
+import { passwordVersionOf } from '@/modules/auth/passwordVersion.js';
 
 import {
   MASTER_ADMIN_ROLE,
@@ -261,13 +262,20 @@ export async function findAuthContextById(
 
   // 1. First try user_accounts (admin/main branch users)
   try {
-    const fromAccounts = await queryOne<{id: string; email: string; role: string}>(
-      `SELECT id, username AS "email", role
+    const fromAccounts = await queryOne<{
+      id: string;
+      email: string;
+      role: string;
+      status?: string | null;
+    }>(
+      `SELECT id, username AS "email", role, status
        FROM user_accounts
        WHERE id = $1`,
       [id],
     );
     if (fromAccounts) {
+      // Switched off or deleted: the login is over, whatever other tables hold.
+      if ((fromAccounts.status ?? 'ACTIVE').toUpperCase() !== 'ACTIVE') return null;
       return await toUserAuthContext(fromAccounts.id, fromAccounts.email, fromAccounts.role, 0);
     }
   } catch (_err) {
@@ -353,8 +361,13 @@ export async function findClientPortalAuthContextById(
   id: string,
 ): Promise<UserAuthContext | null> {
   try {
-    const row = await queryOne<{id: string; email: string; role: string | null}>(
-      `SELECT id, username AS "email", role
+    const row = await queryOne<{
+      id: string;
+      email: string;
+      role: string | null;
+      passwordHash: string;
+    }>(
+      `SELECT id, username AS "email", role, password_hash AS "passwordHash"
        FROM client_portals
        WHERE id = $1 AND status = 'ACTIVE'`,
       [id],
@@ -367,6 +380,7 @@ export async function findClientPortalAuthContextById(
       role: 'client_portal',
       ...(rbacRole ? {rbacRole} : {}),
       tokenVersion: 0,
+      passwordVersion: passwordVersionOf(row.passwordHash),
     };
   } catch (_err) {
     return null;

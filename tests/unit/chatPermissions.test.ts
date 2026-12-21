@@ -2,8 +2,13 @@ import express, { type NextFunction, type Request, type Response } from 'express
 import request from 'supertest';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
-const state = vi.hoisted((): { rows: Record<string, unknown>[]; user: Record<string, string> } => ({
+const state = vi.hoisted((): {
+  rows: Record<string, unknown>[];
+  user: Record<string, string>;
+  account: Record<string, string>;
+} => ({
   rows: [] as Record<string, unknown>[],
+  account: {},
   user: { id: 'u1', email: 'u@example.test', role: 'patient' },
 }));
 
@@ -26,13 +31,17 @@ vi.mock('@/http/middleware/authenticate.js', () => ({
     next();
   },
 }));
+// The account behind a socket, as stored now.
+vi.mock('@/modules/users/users.repository.js', () => ({
+  findAuthContextById: vi.fn(() => Promise.resolve({ tokenVersion: 0, ...state.account })),
+}));
 vi.mock('@/modules/chat/chat.controller.js', () => ({
   chatController: new Proxy({}, { get: () => (_req: Request, res: Response) => res.json({ ok: true }) }),
 }));
 
 import { chatRouter } from '@/modules/chat/chat.routes.js';
 import { chatService } from '@/modules/chat/chat.service.js';
-import { guardChatSocket } from '@/modules/chat/chatAccess.js';
+import { guardChatSocket, mayListPatientDirectory } from '@/modules/chat/chatAccess.js';
 import { invalidateEffectiveAccessCache } from '@/modules/rbac/rbac.service.js';
 
 const app = express();
@@ -107,6 +116,14 @@ describe('patient directory', () => {
     expect(await patients()).toBe(200);
   });
 
+  it('is closed when Patients is switched off for the role, whatever Chat allows', async () => {
+    state.user = staff;
+    grant({ module_slug: 'CHAT', can_read: true, can_create: true }, { module_slug: 'PATIENTS' });
+    expect(await list()).toBe(200);
+    expect(await patients()).toBe(403);
+    await expect(mayListPatientDirectory(staff)).resolves.toBe(false);
+  });
+
   it('is closed to patients, who may still use their own chat', async () => {
     expect(await list()).toBe(200);
     expect(await patients()).toBe(403);
@@ -135,7 +152,11 @@ describe('chat socket', () => {
     const rooms = new Set<string>(['s1']);
     guardChatSocket({
       id: 's1',
-      data: { user },
+      data: {
+        user,
+        session: { sub: 'u1', email: '', role: user['role'], tokenVersion: 0 },
+        identityCheckedAt: Date.now(),
+      },
       rooms,
       leave: (room: string) => rooms.delete(room),
       emit,

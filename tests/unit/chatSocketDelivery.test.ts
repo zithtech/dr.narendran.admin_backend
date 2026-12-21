@@ -2,7 +2,18 @@ import { Server } from 'socket.io';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 /* Each role gets the permission rows in state.roles; the real RBAC service reads them. */
-const state = vi.hoisted((): { roles: Record<string, Record<string, unknown>[]> } => ({ roles: {} }));
+const state = vi.hoisted((): {
+  roles: Record<string, Record<string, unknown>[]>;
+  /** The stored accounts, by id. */
+  accounts: Record<string, { role: string; rbacRole?: string; tokenVersion: number }>;
+} => ({ roles: {}, accounts: {} }));
+
+vi.mock('@/modules/users/users.repository.js', () => ({
+  findAuthContextById: vi.fn((id: string) => {
+    const account = state.accounts[id];
+    return Promise.resolve(account ? { id, email: '', ...account } : null);
+  }),
+}));
 
 vi.mock('@/db/pool.js', () => ({
   pool: {
@@ -21,7 +32,9 @@ vi.mock('@/db/pool.js', () => ({
 
 import { sweepChatSockets } from '@/modules/chat/chatAccess.js';
 import { invalidateEffectiveAccessCache } from '@/modules/rbac/rbac.service.js';
+import * as usersRepository from '@/modules/users/users.repository.js';
 import { deliverRelayedEvent, startChatRelay } from '@/socket/chatRelay.js';
+import { disconnectWhenExpired, IDENTITY_TTL_MS, refreshSocketIdentity } from '@/socket/socketIdentity.js';
 
 const READER = { module_slug: 'CHAT', can_read: true, can_create: true };
 
@@ -39,16 +52,29 @@ interface TestSocket {
   rooms: Set<string>;
   chat: unknown[][];
   notifications: ReturnType<typeof vi.fn>;
+  connected: () => boolean;
+  /** Pretends the account was last read `ms` ago. */
+  age: (ms: number) => void;
+  raw: never;
 }
 
 function connect(id: string, rbacRole: string, rooms: string[]): TestSocket {
   const chat: unknown[][] = [];
   const notifications = vi.fn();
   const socketRooms = new Set([id, ...rooms]);
+  state.accounts[id] = { role: 'staff', rbacRole, tokenVersion: 0 };
   const socket = {
     id,
     connected: true,
-    data: { user: { id, role: 'staff', rbacRole } },
+    data: {
+      userId: id,
+      user: { id, role: 'staff', rbacRole },
+      session: { sub: id, email: '', role: 'staff', tokenVersion: 0 },
+      identityCheckedAt: Date.now(),
+    },
+    disconnect: () => {
+      socket.connected = false;
+    },
     rooms: socketRooms,
     emit: (...args: unknown[]) => chat.push(args),
     leave: (room: string) => {
@@ -59,7 +85,17 @@ function connect(id: string, rbacRole: string, rooms: string[]): TestSocket {
   };
   nsp.sockets.set(id, socket as never);
   nsp.adapter.addAll(id, socketRooms);
-  return { id, rooms: socketRooms, chat, notifications };
+  return {
+    id,
+    rooms: socketRooms,
+    chat,
+    notifications,
+    connected: () => socket.connected,
+    age: (ms) => {
+      socket.data.identityCheckedAt = Date.now() - ms;
+    },
+    raw: socket as never,
+  };
 }
 
 const roles = (next: Record<string, Record<string, unknown>[]>) => {
@@ -75,6 +111,8 @@ beforeEach(() => {
     nsp.sockets.delete(id);
   }
   roles({ Reader: [READER], Clerk: [] });
+  state.accounts = {};
+  vi.mocked(usersRepository.findAuthContextById).mockClear();
 });
 
 describe('chat delivery to sockets', () => {
@@ -163,5 +201,102 @@ describe('chat delivery to sockets', () => {
 
     expect(reader.chat).toEqual([]);
     expect(events(other)).toEqual(['chat:typing']);
+  });
+});
+
+describe('a connected socket follows its account', () => {
+  const rooms = ['user_x', 'conversation_c1'];
+  const say = async (message: string) => {
+    io.to('conversation_c1').emit('chat:message', { message });
+    await settle();
+  };
+
+  it('stops getting chat as soon as the account is given a role without Chat', async () => {
+    const reader = connect('s-reader', 'Reader', rooms);
+    const other = connect('s-other', 'Reader', rooms);
+    await say('before');
+    expect(reader.chat).toHaveLength(1);
+
+    state.accounts['s-reader'] = { role: 'staff', rbacRole: 'Clerk', tokenVersion: 0 };
+    await sweepChatSockets(nsp, 's-reader');
+    await say('after');
+
+    expect(reader.chat).toHaveLength(1);
+    expect(reader.rooms.has('conversation_c1')).toBe(false);
+    expect(reader.connected()).toBe(true);
+    expect(other.chat).toHaveLength(2);
+    // Only the changed account was read again.
+    expect(vi.mocked(usersRepository.findAuthContextById).mock.calls.map(([id]) => id)).toEqual(['s-reader']);
+  });
+
+  it('notices a role changed by another process at the first event after the account goes stale', async () => {
+    const reader = connect('s-reader', 'Reader', rooms);
+    state.accounts['s-reader'] = { role: 'staff', rbacRole: 'Clerk', tokenVersion: 0 };
+    reader.age(IDENTITY_TTL_MS);
+    await say('after');
+    expect(reader.chat).toEqual([]);
+  });
+
+  it('gains chat when the new role has it', async () => {
+    const clerk = connect('s-clerk', 'Clerk', rooms);
+    state.accounts['s-clerk'] = { role: 'staff', rbacRole: 'Reader', tokenVersion: 0 };
+    await sweepChatSockets(nsp, 's-clerk');
+    await say('welcome');
+    expect(clerk.chat).toHaveLength(1);
+  });
+
+  it.each([
+    ['deleted or switched off', undefined],
+    ['revoked', { role: 'staff', rbacRole: 'Reader', tokenVersion: 1 }],
+    ['given another main role', { role: 'doctor', rbacRole: 'doctor', tokenVersion: 0 }],
+  ])('is disconnected when the account is %s', async (_what, account) => {
+    const reader = connect('s-reader', 'Reader', rooms);
+    if (account) state.accounts['s-reader'] = account;
+    else delete state.accounts['s-reader'];
+    await sweepChatSockets(nsp, 's-reader');
+    await say('after');
+    expect(reader.connected()).toBe(false);
+    expect(reader.chat).toEqual([]);
+  });
+
+  it('gets nothing while the account cannot be read, but stays connected', async () => {
+    const reader = connect('s-reader', 'Reader', rooms);
+    vi.mocked(usersRepository.findAuthContextById).mockRejectedValueOnce(new Error('db down'));
+    reader.age(IDENTITY_TTL_MS);
+    await say('lost');
+    expect(reader.chat).toEqual([]);
+    expect(reader.connected()).toBe(true);
+  });
+
+  it('reads the account once for a burst of events, and ignores an older answer that comes late', async () => {
+    const reader = connect('s-reader', 'Reader', rooms);
+    reader.age(IDENTITY_TTL_MS);
+    let answerOld: (account: unknown) => void = () => undefined;
+    vi.mocked(usersRepository.findAuthContextById).mockReturnValueOnce(
+      new Promise((resolve) => (answerOld = resolve)) as never,
+    );
+    const old = [refreshSocketIdentity(reader.raw), refreshSocketIdentity(reader.raw)];
+    expect(usersRepository.findAuthContextById).toHaveBeenCalledTimes(1);
+
+    state.accounts['s-reader'] = { role: 'staff', rbacRole: 'Clerk', tokenVersion: 0 };
+    await expect(refreshSocketIdentity(reader.raw, { force: true })).resolves.toBe(true);
+    answerOld({ id: 's-reader', email: '', role: 'staff', rbacRole: 'Reader', tokenVersion: 0 });
+    await Promise.all(old);
+
+    await say('after');
+    expect(reader.chat).toEqual([]);
+  });
+});
+
+describe('disconnectWhenExpired', () => {
+  it('ends the connection when its login token expires', () => {
+    vi.useFakeTimers();
+    const disconnect = vi.fn();
+    disconnectWhenExpired({ on: vi.fn(), disconnect } as never, Date.now() + 60_000);
+    vi.advanceTimersByTime(59_000);
+    expect(disconnect).not.toHaveBeenCalled();
+    vi.advanceTimersByTime(1_000);
+    expect(disconnect).toHaveBeenCalledOnce();
+    vi.useRealTimers();
   });
 });

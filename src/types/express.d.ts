@@ -43,6 +43,9 @@ declare global {
 
       /** The verified session behind `req.user`, set by `requireAuth`; used to issue media tokens. */
       authSession?: import('@/modules/auth/tokens.js').MediaTokenSubject;
+
+      /** Signed in by a media token in the URL, which opens images only. Set by `requireMediaAuth`. */
+      isMediaUrlToken?: boolean;
     }
   }
 }

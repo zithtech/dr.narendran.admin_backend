@@ -14,7 +14,8 @@ const payload = {
 
 describe('signAccessToken / verifyAccessToken', () => {
   it('round-trips a payload', () => {
-    expect(verifyAccessToken(signAccessToken(payload))).toEqual(payload);
+    const verified = verifyAccessToken(signAccessToken(payload));
+    expect(verified).toEqual({...payload, expiresAt: expect.any(Number)});
   });
 
   it('rejects a token signed with a different secret', () => {

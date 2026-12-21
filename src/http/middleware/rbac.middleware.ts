@@ -5,15 +5,16 @@ import {env} from '@/config/env.js';
 import {
   getTenantScope,
   runWithTenantScope,
-  tenantScopeFromToken,
   type TenantScope,
+  tenantScopeFromToken,
 } from '@/db/tenantContext.js';
 import {ForbiddenError, UnauthorizedError} from '@/http/errors.js';
+import {isCurrentPasswordVersion} from '@/modules/auth/passwordVersion.js';
 import {verifyAccessToken} from '@/modules/auth/tokens.js';
 import {
   type PermissionCheckOptions,
-  rbacService,
   type RbacAction,
+  rbacService,
 } from '@/modules/rbac/rbac.service.js';
 import * as usersRepository from '@/modules/users/users.repository.js';
 
@@ -83,6 +84,7 @@ async function resolveAuthenticatedUser(
         role?: unknown;
         email?: unknown;
         isClientPortal?: unknown;
+        pv?: unknown;
       };
 
       if (
@@ -101,7 +103,11 @@ async function resolveAuthenticatedUser(
         const current = await runWithTenantScope(portalScope, () =>
           usersRepository.findClientPortalAuthContextById(decoded.id as string),
         );
-        if (!current) {
+        // Also ends sessions from before the last password change.
+        if (
+          !current ||
+          !isCurrentPasswordVersion(decoded.pv, current.passwordVersion)
+        ) {
           throw new UnauthorizedError('Your session is no longer valid.');
         }
         req.tenantScope = portalScope;

@@ -6,6 +6,7 @@ import {
   replaceInitialCredentialIfHeld,
   storeInitialCredential,
 } from '@/modules/onboarding/onboardingCredential.js';
+import {notifyAccountChange} from '@/modules/users/accountChanges.js';
 
 export interface CreateUserAccountInput {
   username: string;
@@ -128,6 +129,7 @@ export class UserAccountsService {
         if (rows[0]) {
           // Only while the onboarding email is still waiting to go out.
           await replaceInitialCredentialIfHeld(String(data.id), data.password);
+          notifyAccountChange(data.id);
         }
         return rows[0] || null;
       } else {
@@ -137,6 +139,7 @@ export class UserAccountsService {
            WHERE id = $4 RETURNING id, username, role, status, created_at, updated_at`,
           [data.username, canonicalRole, data.status, data.id],
         );
+        if (rows[0]) notifyAccountChange(data.id);
         return rows[0] || null;
       }
     } finally {
@@ -151,7 +154,9 @@ export class UserAccountsService {
         'DELETE FROM user_accounts WHERE id = $1',
         [id],
       );
-      return rowCount !== null && rowCount > 0;
+      const deleted = rowCount !== null && rowCount > 0;
+      if (deleted) notifyAccountChange(id);
+      return deleted;
     } finally {
       client.release();
     }

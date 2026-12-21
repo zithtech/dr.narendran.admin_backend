@@ -34,6 +34,8 @@ export default defineConfig({
     env: {
       NODE_ENV: 'test',
       PORT: '4000',
+      // Fixed, so a developer's own .env does not change what the storage tests expect.
+      AWS_REGION: 'ap-south-2',
       DATABASE_URL: 'postgresql://unused:unused@127.0.0.1:5432/unused_dev',
       TEST_DATABASE_URL:
         'postgresql://unused:unused@127.0.0.1:5432/unused_test',

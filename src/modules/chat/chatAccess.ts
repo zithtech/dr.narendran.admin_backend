@@ -6,6 +6,7 @@ import { requirePermissionOrPatient } from '@/http/middleware/rbac.middleware.js
 import { logger } from '@/lib/logger.js';
 import { rbacService, resolvePortalType } from '@/modules/rbac/rbac.service.js';
 import { presenceManager } from '@/socket/presenceManager.js';
+import { refreshSocketIdentity } from '@/socket/socketIdentity.js';
 
 type ChatAction = 'read' | 'create' | 'delete';
 
@@ -60,15 +61,20 @@ export function requireChatPermission(action: ChatAction): RequestHandler {
 }
 
 /**
- * Whether this login may browse the whole patient list from chat. Reading chat
- * through a support permission is not enough: the role needs CHAT itself (no
- * stand-in modules) or the Patients module. Patients and doctors never may.
+ * Whether this login may browse the whole patient list from chat. The policy:
+ *  - PATIENTS read opens it.
+ *  - PATIENTS denied (cleared in the role, or off in its Default Package) closes
+ *    it: Chat must not show a list the admin switched off. Existing conversations
+ *    are not affected.
+ *  - With PATIENTS neither granted nor denied, CHAT read itself opens it. A
+ *    support permission standing in for CHAT does not.
+ * Patient logins never may. The web admin applies the same rule (ChatPage.tsx).
  */
 export async function mayListPatientDirectory(user: ChatLogin): Promise<boolean> {
   if (isPatientLogin(user)) return false;
-  const role = roleNameOf(user);
-  if (await rbacService.hasPermission(role, 'CHAT', 'read')) return true;
-  return rbacService.hasPermission(role, 'PATIENTS', 'read');
+  return rbacService.hasPermission(roleNameOf(user), 'PATIENTS', 'read', ['CHAT'], {
+    respectDenial: true,
+  });
 }
 
 /** The patient directory guard for HTTP routes; use after requireChatPermission. */
@@ -93,8 +99,16 @@ export const requirePatientDirectory: RequestHandler = (req, res, next) => {
   })();
 };
 
-/** Whether this socket's login may use chat: the same rules as the HTTP routes, checked now. */
-export async function socketMayChat(socket: Socket, action: ChatAction): Promise<boolean> {
+/**
+ * Whether this socket's login may use chat: the same rules as the HTTP routes,
+ * checked now, for the role the account has now (see refreshSocketIdentity).
+ */
+export async function socketMayChat(
+  socket: Socket,
+  action: ChatAction,
+  options?: { force?: boolean },
+): Promise<boolean> {
+  if (!(await refreshSocketIdentity(socket, options))) return false;
   const user = socket.data.user as ChatLogin | undefined;
   if (!user) return false;
   const scope = (socket.data.tenantScope as TenantScope | undefined) ?? NO_TENANT;
@@ -206,13 +220,16 @@ export function deliverChatEvent(socket: Socket, data: readonly unknown[]): void
 }
 
 /**
- * Re-checks every connected socket, e.g. after a role's permissions changed:
- * sockets that may no longer read chat leave their conversations at once.
+ * Re-checks connected sockets, e.g. after a role's permissions changed: sockets
+ * that may no longer read chat leave their conversations at once. With
+ * `accountId`, only that account's sockets, e.g. after it got another role.
  */
-export async function sweepChatSockets(nsp: Namespace): Promise<void> {
+export async function sweepChatSockets(nsp: Namespace, accountId?: string): Promise<void> {
   await Promise.all(
-    [...nsp.sockets.values()].map(async (socket) => {
-      if (!(await socketMayChat(socket, 'read'))) revokeChatSubscriptions(socket);
-    }),
+    [...nsp.sockets.values()]
+      .filter((socket) => accountId === undefined || socket.data.userId === accountId)
+      .map(async (socket) => {
+        if (!(await socketMayChat(socket, 'read', { force: true }))) revokeChatSubscriptions(socket);
+      }),
   );
 }

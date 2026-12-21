@@ -1,5 +1,6 @@
 import { pool } from '@/db/pool.js';
 import { ConflictError, NotFoundError, ValidationError } from '@/http/errors.js';
+import type { ChangeSource } from '@/modules/users/accountChanges.js';
 
 export interface PermissionInput {
   module_slug: string;
@@ -486,22 +487,27 @@ export interface PermissionCheckOptions {
 const EFFECTIVE_ACCESS_TTL_MS = 10_000;
 const effectiveAccessCache = new Map<string, { at: number; value: EffectiveAccess }>();
 
-const accessChangeListeners = new Set<() => void>();
+/** Counts invalidations, so an answer read before one is not cached after it. */
+let accessGeneration = 0;
+
+type AccessChangeListener = (source: ChangeSource) => void;
+const accessChangeListeners = new Set<AccessChangeListener>();
 
 /**
- * Runs `listener` whenever roles or Default Packages change in this process,
- * e.g. to re-check live connections. Returns a function that removes it.
+ * Runs `listener` whenever roles or Default Packages change, here or in another
+ * process, e.g. to re-check live connections. Returns a function that removes it.
  */
-export function onEffectiveAccessChange(listener: () => void): () => void {
+export function onEffectiveAccessChange(listener: AccessChangeListener): () => void {
   accessChangeListeners.add(listener);
   return () => accessChangeListeners.delete(listener);
 }
 
-export function invalidateEffectiveAccessCache(): void {
+export function invalidateEffectiveAccessCache(source: ChangeSource = 'local'): void {
+  accessGeneration += 1;
   effectiveAccessCache.clear();
   for (const listener of accessChangeListeners) {
     try {
-      listener();
+      listener(source);
     } catch {
       // A listener must never fail the role change that triggered it.
     }
@@ -876,6 +882,11 @@ export const rbacService = {
     if (cached && Date.now() - cached.at < EFFECTIVE_ACCESS_TTL_MS) {
       return cached.value;
     }
+    const generation = accessGeneration;
+    const remember = (value: EffectiveAccess) => {
+      if (generation === accessGeneration) effectiveAccessCache.set(cacheKey, { at: Date.now(), value });
+      return value;
+    };
 
     const portalType = resolvePortalType(cleanRole);
     const empty: EffectiveAccess = {
@@ -914,8 +925,7 @@ export const rbacService = {
           normalizePermissionRow({ module_slug: m.slug, ...FULL_ACCESS_ROW }),
         ),
       };
-      effectiveAccessCache.set(cacheKey, { at: Date.now(), value });
-      return value;
+      return remember(value);
     }
 
     const explicit = new Map<string, PermissionInput>();
@@ -1022,8 +1032,7 @@ export const rbacService = {
         .map(([slug]) => slug)
         .sort(),
     };
-    effectiveAccessCache.set(cacheKey, { at: Date.now(), value });
-    return value;
+    return remember(value);
   },
 
   /**

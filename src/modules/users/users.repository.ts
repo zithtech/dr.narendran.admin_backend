@@ -2,6 +2,7 @@ import { mapDatabaseError } from '@/db/errors.js';
 import { query, queryOne } from '@/db/query.js';
 import { passwordVersionOf } from '@/modules/auth/passwordVersion.js';
 
+import { notifyAccountChange } from './accountChanges.js';
 import {
   MASTER_ADMIN_ROLE,
   type AuthRole,
@@ -418,7 +419,7 @@ export async function update(
   data: UpdateUserData,
 ): Promise<User | null> {
   try {
-    return await queryOne<User>(
+    const updated = await queryOne<User>(
       `UPDATE user_accounts
        SET username   = COALESCE($2, username),
            role       = COALESCE($3, role),
@@ -427,6 +428,8 @@ export async function update(
        RETURNING ${USER_COLUMNS}`,
       [id, data.email ?? null, data.role ?? null],
     );
+    if (updated) notifyAccountChange(id);
+    return updated;
   } catch (error) {
     throw mapDatabaseError(error, CONSTRAINT_MESSAGES);
   }
@@ -441,6 +444,7 @@ export async function softDelete(id: string): Promise<boolean> {
     [id],
   );
 
+  if (rows.length > 0) notifyAccountChange(id);
   return rows.length > 0;
 }
 

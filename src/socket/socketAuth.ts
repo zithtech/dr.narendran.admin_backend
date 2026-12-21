@@ -1,12 +1,21 @@
 import type { Socket } from 'socket.io';
 
 import { tenantScopeFromToken } from '@/db/tenantContext.js';
+import { UnauthorizedError } from '@/http/errors.js';
 import { toClientMessage } from '@/http/toAppError.js';
 import { logger } from '@/lib/logger.js';
 import { verifyAccessToken } from '@/modules/auth/tokens.js';
 import { chatService } from '@/modules/chat/chat.service.js';
 
 import { findSessionAccount } from './socketIdentity.js';
+
+/**
+ * A refused connection. The code tells the client whether to give up
+ * (UNAUTHORIZED: this login will never be accepted) or to try again later.
+ */
+function refusal(message: string, code: 'UNAUTHORIZED' | 'UNAVAILABLE' = 'UNAUTHORIZED'): Error {
+  return Object.assign(new Error(message), { data: { code } });
+}
 
 export async function socketAuthMiddleware(
   socket: Socket,
@@ -21,7 +30,7 @@ export async function socketAuthMiddleware(
       headersObj?.['authorization'];
 
     if (!rawToken || typeof rawToken !== 'string') {
-      return next(new Error('Authentication required'));
+      return next(refusal('Authentication required'));
     }
 
     const token = rawToken.startsWith('Bearer ')
@@ -29,14 +38,14 @@ export async function socketAuthMiddleware(
       : rawToken.trim();
 
     if (!token) {
-      return next(new Error('Invalid token'));
+      return next(refusal('Invalid token'));
     }
 
     const payload = verifyAccessToken(token);
 
     const current = await findSessionAccount(payload);
     if (!current) {
-      return next(new Error('Session is no longer valid'));
+      return next(refusal('Session is no longer valid'));
     }
 
     const identity = await chatService.resolveUserIdentity(
@@ -66,6 +75,11 @@ export async function socketAuthMiddleware(
     next();
   } catch (err) {
     logger.warn({ err }, '[Socket] Authentication failed');
-    next(new Error(toClientMessage(err, 'Authentication failed')));
+    next(
+      err instanceof UnauthorizedError
+        ? refusal(toClientMessage(err, 'Authentication failed'))
+        : // e.g. the database did not answer: says nothing about the login.
+          refusal('Temporarily unavailable', 'UNAVAILABLE'),
+    );
   }
 }

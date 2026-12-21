@@ -9,6 +9,8 @@ import {query} from '@/db/query.js';
 import {logger} from '@/lib/logger.js';
 import {deliverChatEvent, isChatEventName} from '@/modules/chat/chatAccess.js';
 
+import {ACCESS_CHANNEL, receiveAccessEvent, resyncAccess} from './accessRelay.js';
+
 /**
  * Chat events across the two backends.
  *
@@ -262,6 +264,20 @@ export function deliverRelayedEvent(event: RelayedEvent): void {
   );
 }
 
+/** Handles a Postgres notification: a chat event, or an access change (accessRelay.ts). */
+export function handleNotification(msg: {
+  channel: string;
+  payload?: string | undefined;
+}): void {
+  if (msg.channel === ACCESS_CHANNEL) {
+    receiveAccessEvent(msg.payload);
+    return;
+  }
+  if (msg.channel !== CHAT_RELAY_CHANNEL) return;
+  const event = receiveRelayedPart(msg.payload);
+  if (event) deliverRelayedEvent(event);
+}
+
 function scheduleReconnect(): void {
   if (stopped || retryTimer) return;
   const delay = retryMs;
@@ -284,11 +300,7 @@ async function connect(): Promise<void> {
     application_name: 'drnarendran-chat-relay',
     keepAlive: true,
   });
-  listener.on('notification', msg => {
-    if (msg.channel !== CHAT_RELAY_CHANNEL) return;
-    const event = receiveRelayedPart(msg.payload);
-    if (event) deliverRelayedEvent(event);
-  });
+  listener.on('notification', handleNotification);
   const onLost = (err?: unknown) => {
     if (client === listener) client = null;
     listener.removeAllListeners();
@@ -303,8 +315,10 @@ async function connect(): Promise<void> {
   try {
     await listener.connect();
     await listener.query(`LISTEN ${CHAT_RELAY_CHANNEL}`);
+    await listener.query(`LISTEN ${ACCESS_CHANNEL}`);
     client = listener;
     retryMs = 1_000;
+    resyncAccess();
     logger.info('[ChatRelay] Listening for chat events from other backends');
   } catch (err) {
     onLost(err);

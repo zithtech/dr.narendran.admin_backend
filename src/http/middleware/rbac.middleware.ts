@@ -5,12 +5,17 @@ import {env} from '@/config/env.js';
 import {
   getTenantScope,
   runWithTenantScope,
-  tenantScopeFromToken,
   type TenantScope,
+  tenantScopeFromToken,
 } from '@/db/tenantContext.js';
 import {ForbiddenError, UnauthorizedError} from '@/http/errors.js';
+import {isCurrentPasswordVersion} from '@/modules/auth/passwordVersion.js';
 import {verifyAccessToken} from '@/modules/auth/tokens.js';
-import {rbacService, type RbacAction} from '@/modules/rbac/rbac.service.js';
+import {
+  type PermissionCheckOptions,
+  type RbacAction,
+  rbacService,
+} from '@/modules/rbac/rbac.service.js';
 import * as usersRepository from '@/modules/users/users.repository.js';
 
 /** Authorization header only - see extractBearerToken in authenticate.ts. */
@@ -79,6 +84,7 @@ async function resolveAuthenticatedUser(
         role?: unknown;
         email?: unknown;
         isClientPortal?: unknown;
+        pv?: unknown;
       };
 
       if (
@@ -97,7 +103,11 @@ async function resolveAuthenticatedUser(
         const current = await runWithTenantScope(portalScope, () =>
           usersRepository.findClientPortalAuthContextById(decoded.id as string),
         );
-        if (!current) {
+        // Also ends sessions from before the last password change.
+        if (
+          !current ||
+          !isCurrentPasswordVersion(decoded.pv, current.passwordVersion)
+        ) {
           throw new UnauthorizedError('Your session is no longer valid.');
         }
         req.tenantScope = portalScope;
@@ -141,8 +151,9 @@ export function requirePermission(
   moduleSlug: string,
   action: RbacAction,
   alternateSlugs?: string[],
+  options?: PermissionCheckOptions,
 ): RequestHandler {
-  return permissionGuard(moduleSlug, action, alternateSlugs, false);
+  return permissionGuard(moduleSlug, action, alternateSlugs, false, options);
 }
 
 function permissionGuard(
@@ -150,6 +161,7 @@ function permissionGuard(
   action: RbacAction,
   alternateSlugs: string[] | undefined,
   allowPatients: boolean,
+  options: PermissionCheckOptions = {},
 ): RequestHandler {
   return (req, _res, next) => {
     void (async () => {
@@ -163,6 +175,7 @@ function permissionGuard(
             moduleSlug,
             action,
             alternateSlugs,
+            options,
           ),
         );
 
@@ -189,8 +202,9 @@ export function requirePermissionOrPatient(
   moduleSlug: string,
   action: RbacAction,
   alternateSlugs?: string[],
+  options?: PermissionCheckOptions,
 ): RequestHandler {
-  return permissionGuard(moduleSlug, action, alternateSlugs, true);
+  return permissionGuard(moduleSlug, action, alternateSlugs, true, options);
 }
 
 /**

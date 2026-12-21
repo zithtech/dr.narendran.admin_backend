@@ -7,6 +7,9 @@ import type {Namespace, Server} from 'socket.io';
 import {env} from '@/config/env.js';
 import {query} from '@/db/query.js';
 import {logger} from '@/lib/logger.js';
+import {deliverChatEvent, isChatEventName} from '@/modules/chat/chatAccess.js';
+
+import {ACCESS_CHANNEL, receiveAccessEvent, resyncAccess} from './accessRelay.js';
 
 /**
  * Chat events across the two backends.
@@ -71,6 +74,8 @@ interface BroadcastOpts {
 }
 interface AdapterLike {
   nsp: Namespace;
+  rooms: Map<string, Set<string>>;
+  sids: Map<string, Set<string>>;
   broadcast(packet: Packet, opts: BroadcastOpts): void;
 }
 type AdapterClass = new (nsp: Namespace) => AdapterLike;
@@ -201,15 +206,76 @@ async function publish(event: RelayedEvent): Promise<void> {
   );
 }
 
+/** This process's sockets a broadcast addresses: in any of `rooms` (all when none), not in `except`. */
+function socketsFor(adapter: AdapterLike, opts: BroadcastOpts) {
+  const excluded = new Set<string>();
+  for (const room of opts.except ?? []) {
+    for (const id of adapter.rooms.get(room) ?? []) excluded.add(id);
+  }
+  const ids = new Set<string>();
+  if (opts.rooms.size === 0) {
+    for (const id of adapter.sids.keys()) ids.add(id);
+  } else {
+    for (const room of opts.rooms) {
+      for (const id of adapter.rooms.get(room) ?? []) ids.add(id);
+    }
+  }
+  return [...ids]
+    .filter(id => !excluded.has(id))
+    .flatMap(id => {
+      const socket = adapter.nsp.sockets.get(id);
+      return socket ? [socket] : [];
+    });
+}
+
+/**
+ * Sends a broadcast to this process's sockets. A chat event goes to each
+ * addressed socket separately, and only if that socket's login may read chat
+ * now: personal rooms are shared with notifications, and a permission may have
+ * been revoked since the socket joined a conversation. Anything else is sent
+ * as Socket.IO normally does.
+ */
+function broadcastLocally(
+  adapter: AdapterLike,
+  packet: Packet,
+  opts: BroadcastOpts,
+): void {
+  if (
+    packet.type === EVENT_PACKET &&
+    Array.isArray(packet.data) &&
+    isChatEventName(packet.data[0])
+  ) {
+    for (const socket of socketsFor(adapter, opts)) {
+      deliverChatEvent(socket, packet.data);
+    }
+    return;
+  }
+  baseBroadcast?.call(adapter, packet, opts);
+}
+
 /** Emit a relayed event to this process's sockets, without publishing it again. */
 export function deliverRelayedEvent(event: RelayedEvent): void {
   if (!io || !baseBroadcast) return;
   const adapter = io.of('/').adapter as unknown as AdapterLike;
-  baseBroadcast.call(
+  broadcastLocally(
     adapter,
     {type: EVENT_PACKET, data: event.data, nsp: '/'},
     {rooms: new Set(event.rooms), except: new Set<string>()},
   );
+}
+
+/** Handles a Postgres notification: a chat event, or an access change (accessRelay.ts). */
+export function handleNotification(msg: {
+  channel: string;
+  payload?: string | undefined;
+}): void {
+  if (msg.channel === ACCESS_CHANNEL) {
+    receiveAccessEvent(msg.payload);
+    return;
+  }
+  if (msg.channel !== CHAT_RELAY_CHANNEL) return;
+  const event = receiveRelayedPart(msg.payload);
+  if (event) deliverRelayedEvent(event);
 }
 
 function scheduleReconnect(): void {
@@ -234,11 +300,7 @@ async function connect(): Promise<void> {
     application_name: 'drnarendran-chat-relay',
     keepAlive: true,
   });
-  listener.on('notification', msg => {
-    if (msg.channel !== CHAT_RELAY_CHANNEL) return;
-    const event = receiveRelayedPart(msg.payload);
-    if (event) deliverRelayedEvent(event);
-  });
+  listener.on('notification', handleNotification);
   const onLost = (err?: unknown) => {
     if (client === listener) client = null;
     listener.removeAllListeners();
@@ -253,8 +315,10 @@ async function connect(): Promise<void> {
   try {
     await listener.connect();
     await listener.query(`LISTEN ${CHAT_RELAY_CHANNEL}`);
+    await listener.query(`LISTEN ${ACCESS_CHANNEL}`);
     client = listener;
     retryMs = 1_000;
+    resyncAccess();
     logger.info('[ChatRelay] Listening for chat events from other backends');
   } catch (err) {
     onLost(err);
@@ -274,7 +338,7 @@ export function startChatRelay(server: Server): void {
   class ChatRelayAdapter extends Base {
     override broadcast(packet: Packet, opts: BroadcastOpts): void {
       const event = relayableEvent(packet, opts);
-      base.call(this, packet, opts);
+      broadcastLocally(this, packet, opts);
       if (event) {
         publish(event).catch((err: unknown) => {
           logger.warn(

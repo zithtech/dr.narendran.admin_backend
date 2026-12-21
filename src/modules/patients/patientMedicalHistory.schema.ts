@@ -143,7 +143,8 @@ export const currentMedicalInfoSchema = z.object({
   chief_complaint: z.string().trim().optional().nullable(),
   current_symptoms: z.string().trim().optional().nullable(),
   duration_of_symptoms: z.string().trim().optional().nullable(),
-  pain_level: z.union([z.null(), z.coerce.number(), z.string()]).optional().nullable(),
+  // A blank field may arrive as '' or null; any value given must be on the 0-10 scale.
+  pain_level: z.union([z.null(), z.literal(''), z.coerce.number().min(0).max(10)]).optional().nullable(),
   current_diagnosis: z.string().trim().optional().nullable(),
   differential_diagnosis: z.string().trim().optional().nullable(),
   treatment_strategy: z.string().trim().optional().nullable(),

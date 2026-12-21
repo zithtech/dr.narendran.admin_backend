@@ -105,11 +105,10 @@ describe('patientSchema validation', () => {
       }
     });
 
-    it('rejects name containing numbers', () => {
-      const res = patientSchema.safeParse({ ...baseValidPatient, name: 'Jane 123' });
-      expect(res.success).toBe(false);
-      if (!res.success && res.error) {
-        expect(res.error.issues[0]?.message).toContain('only contain letters');
+    // Numbers, underscores and brackets are allowed (e.g. "Baby of Jane (2)").
+    it('accepts names with numbers, underscores and brackets', () => {
+      for (const name of ['Jane 123', 'Baby of Jane (2)', 'Jane_Doe']) {
+        expect(patientSchema.safeParse({ ...baseValidPatient, name }).success).toBe(true);
       }
     });
 

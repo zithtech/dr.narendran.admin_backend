@@ -7,6 +7,7 @@ vi.mock('@/modules/users/users.repository.js');
 import {env} from '@/config/env.js';
 import {buildApp} from '@/http/app.js';
 import {ConflictError} from '@/http/errors.js';
+import {passwordVersionOf} from '@/modules/auth/passwordVersion.js';
 import * as usersRepository from '@/modules/users/users.repository.js';
 
 import {
@@ -339,7 +340,13 @@ describe('Client-portal tokens keep a restricted identity', () => {
 
   function portalToken(): string {
     return jwt.sign(
-      {id: PORTAL_ID, role: 'Lab Staff', email: 'lab@example.com', isClientPortal: true},
+      {
+        id: PORTAL_ID,
+        role: 'Lab Staff',
+        email: 'lab@example.com',
+        isClientPortal: true,
+        pv: passwordVersionOf('hash'),
+      },
       env.JWT_SECRET,
       {algorithm: 'HS256', expiresIn: '1h'},
     );
@@ -356,6 +363,7 @@ describe('Client-portal tokens keep a restricted identity', () => {
       role: 'client_portal',
       rbacRole: 'Lab Staff',
       tokenVersion: 0,
+      passwordVersion: passwordVersionOf('hash'),
     });
   });
 

@@ -319,8 +319,9 @@ describe('Medical Timeline API', () => {
       .set(...bearer(tokenFor({ id: ALICE_ID })));
 
     expect(res.status).toBe(200);
-    const testEvent = res.body.timeline[0];
-    expect(testEvent.type).toBe('LAB_TEST_ORDERED');
+    // Investigations also list the report itself, which is newer, so find the order.
+    const testEvent = res.body.timeline.find((e: { type: string }) => e.type === 'LAB_TEST_ORDERED');
+    expect(testEvent).toBeDefined();
     expect(testEvent.details.test_name).toBe('Complete Blood Count (CBC)');
     expect(testEvent.details.status).toBe('REPORT_AVAILABLE');
   });

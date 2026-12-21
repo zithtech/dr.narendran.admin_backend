@@ -1,6 +1,8 @@
 import { mapDatabaseError } from '@/db/errors.js';
 import { query, queryOne } from '@/db/query.js';
+import { passwordVersionOf } from '@/modules/auth/passwordVersion.js';
 
+import { notifyAccountChange } from './accountChanges.js';
 import {
   MASTER_ADMIN_ROLE,
   type AuthRole,
@@ -261,13 +263,20 @@ export async function findAuthContextById(
 
   // 1. First try user_accounts (admin/main branch users)
   try {
-    const fromAccounts = await queryOne<{id: string; email: string; role: string}>(
-      `SELECT id, username AS "email", role
+    const fromAccounts = await queryOne<{
+      id: string;
+      email: string;
+      role: string;
+      status?: string | null;
+    }>(
+      `SELECT id, username AS "email", role, status
        FROM user_accounts
        WHERE id = $1`,
       [id],
     );
     if (fromAccounts) {
+      // Switched off or deleted: the login is over, whatever other tables hold.
+      if ((fromAccounts.status ?? 'ACTIVE').toUpperCase() !== 'ACTIVE') return null;
       return await toUserAuthContext(fromAccounts.id, fromAccounts.email, fromAccounts.role, 0);
     }
   } catch (_err) {
@@ -353,8 +362,13 @@ export async function findClientPortalAuthContextById(
   id: string,
 ): Promise<UserAuthContext | null> {
   try {
-    const row = await queryOne<{id: string; email: string; role: string | null}>(
-      `SELECT id, username AS "email", role
+    const row = await queryOne<{
+      id: string;
+      email: string;
+      role: string | null;
+      passwordHash: string;
+    }>(
+      `SELECT id, username AS "email", role, password_hash AS "passwordHash"
        FROM client_portals
        WHERE id = $1 AND status = 'ACTIVE'`,
       [id],
@@ -367,6 +381,7 @@ export async function findClientPortalAuthContextById(
       role: 'client_portal',
       ...(rbacRole ? {rbacRole} : {}),
       tokenVersion: 0,
+      passwordVersion: passwordVersionOf(row.passwordHash),
     };
   } catch (_err) {
     return null;
@@ -404,7 +419,7 @@ export async function update(
   data: UpdateUserData,
 ): Promise<User | null> {
   try {
-    return await queryOne<User>(
+    const updated = await queryOne<User>(
       `UPDATE user_accounts
        SET username   = COALESCE($2, username),
            role       = COALESCE($3, role),
@@ -413,6 +428,8 @@ export async function update(
        RETURNING ${USER_COLUMNS}`,
       [id, data.email ?? null, data.role ?? null],
     );
+    if (updated) notifyAccountChange(id);
+    return updated;
   } catch (error) {
     throw mapDatabaseError(error, CONSTRAINT_MESSAGES);
   }
@@ -427,6 +444,7 @@ export async function softDelete(id: string): Promise<boolean> {
     [id],
   );
 
+  if (rows.length > 0) notifyAccountChange(id);
   return rows.length > 0;
 }
 

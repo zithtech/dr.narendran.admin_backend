@@ -1,11 +1,11 @@
 import { Router } from 'express';
 
 import { requireAuth } from '@/http/middleware/authenticate.js';
-import { requirePermissionOrPatient } from '@/http/middleware/rbac.middleware.js';
 import { uploadSingle } from '@/http/middleware/uploadSingle.js';
 import { ADMIN_CHAT_FILE_TYPES } from '@/modules/chat/fileValidation.js';
 
 import { chatController } from './chat.controller.js';
+import { requireChatPermission, requirePatientDirectory } from './chatAccess.js';
 
 export const chatRouter: Router = Router();
 
@@ -14,9 +14,10 @@ const uploadFile = uploadSingle('file', {
   maxBytes: 15 * 1024 * 1024,
 });
 
-const canReadChat = requirePermissionOrPatient('CHAT', 'read');
-const canCreateChat = requirePermissionOrPatient('CHAT', 'create');
-const canDeleteChat = requirePermissionOrPatient('CHAT', 'delete');
+// The live chat socket applies the same rules; see chatAccess.ts.
+const canReadChat = requireChatPermission('read');
+const canCreateChat = requireChatPermission('create');
+const canDeleteChat = requireChatPermission('delete');
 
 chatRouter.get(
   '/doctors',
@@ -28,6 +29,8 @@ chatRouter.get(
   '/patients',
   requireAuth,
   canReadChat,
+  // The whole patient list: not opened by a support permission alone.
+  requirePatientDirectory,
   chatController.getPatients,
 );
 chatRouter.get(

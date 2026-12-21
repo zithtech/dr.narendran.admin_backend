@@ -8,6 +8,7 @@ import type { PoolClient } from 'pg';
 import { env } from '@/config/env.js';
 import { pool } from '@/db/pool.js';
 import { ConflictError, NotFoundError, UnauthorizedError, ValidationError } from '@/http/errors.js';
+import { passwordVersionOf } from '@/modules/auth/passwordVersion.js';
 import { type EmailDelivery, labPortalService } from '@/modules/lab_portal/lab_portal.service.js';
 import { buildClientPortalLoginUrl, type PortalUrlContext } from '@/utils/portalUrl.js';
 
@@ -599,6 +600,8 @@ export const clientPortalsService = {
           role: user.role,
           email: user.username,
           isClientPortal: true,
+          // Ends this session when the password is changed or reset.
+          pv: passwordVersionOf(user.password_hash),
         },
         env.JWT_SECRET,
         { expiresIn: env.WEB_SESSION_EXPIRES_IN as any }

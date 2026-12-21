@@ -20,6 +20,7 @@ vi.mock('@/modules/auth/patientAccount.js', () => ({
 
 import { query, queryOne } from '@/db/query.js';
 import { buildApp } from '@/http/app.js';
+import { setSmsProviderForTests } from '@/modules/auth/otpDelivery.js';
 import { findOrCreatePatientAccount } from '@/modules/auth/patientAccount.js';
 import * as usersRepository from '@/modules/users/users.repository.js';
 
@@ -38,7 +39,7 @@ beforeEach(() => {
 });
 
 describe('POST /api/auth/login', () => {
-  it('returns exactly {token} on valid credentials', async () => {
+  it('returns the token, role and public user fields only on valid credentials', async () => {
     vi.mocked(usersRepository.findByEmailWithPassword).mockResolvedValue(
       makeUserWithPassword(),
     );
@@ -48,10 +49,11 @@ describe('POST /api/auth/login', () => {
       .send({ email: 'alice@example.com', password: 'correct-horse-battery' });
 
     expect(res.status).toBe(200);
-    /* The apps' authApi.ts rejects any response whose `token` is not a
-       non-empty string, and ignores everything else. Assert the exact shape so
-       an extra wrapper key cannot creep in unnoticed. */
-    expect(Object.keys(res.body)).toEqual(['token']);
+    /* The web admin reads role and user from the login response (Login.tsx);
+       the apps use only `token`. Assert the exact shape so nothing else (such
+       as the password hash) can creep in unnoticed. */
+    expect(Object.keys(res.body).sort()).toEqual(['role', 'token', 'user']);
+    expect(Object.keys(res.body.user).sort()).toEqual(['email', 'id', 'role']);
     expect(typeof res.body.token).toBe('string');
     expect(res.body.token.length).toBeGreaterThan(0);
   });
@@ -230,6 +232,10 @@ describe('POST /api/auth/logout-all', () => {
 
 describe('POST /api/auth/otp/send & /api/auth/send-otp', () => {
   it('returns success for valid mobile number without leaking otp fields', async () => {
+    // The code is stored, then sent by SMS; "sent" is reported only when both worked.
+    vi.mocked(queryOne).mockResolvedValueOnce({ id: 'otp-1' });
+    const sms = vi.fn().mockResolvedValue(undefined);
+    setSmsProviderForTests({ name: 'test', sendOtp: sms } as never);
     const res = await request(app)
       .post('/api/auth/otp/send')
       .send({ phone: '+91 9876543210' });
@@ -237,10 +243,12 @@ describe('POST /api/auth/otp/send & /api/auth/send-otp', () => {
     expect(res.status).toBe(200);
     expect(res.body.success).toBe(true);
     expect(res.body.phone).toBe('+91 9876543210');
-    expect(res.body.expiresInSeconds).toBe(300);
+    expect(res.body.expiresInSeconds).toBe(600); // codes live 10 minutes
     expect(res.body.otp).toBeUndefined();
     expect(res.body.devOtp).toBeUndefined();
     expect(res.body.otpCode).toBeUndefined();
+    expect(sms).toHaveBeenCalledOnce();
+    setSmsProviderForTests(undefined);
   });
 
   it('400s if phone is missing or empty', async () => {

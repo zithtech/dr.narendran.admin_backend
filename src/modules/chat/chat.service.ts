@@ -14,6 +14,7 @@ import { getIO } from '@/socket/index.js';
 import { presenceManager } from '@/socket/presenceManager.js';
 import { getConversationRoom, getUserRoom } from '@/socket/socketRooms.js';
 
+import { attachmentKeyOf, signAttachmentUrl } from './attachmentUrl.js';
 import * as chatRepo from './chat.repository.js';
 import type {
   CategorizedRecipients,
@@ -571,6 +572,8 @@ export class ChatService {
     category?: string,
     search?: string,
     speciality?: string,
+    /** Whether the caller may see the whole patient list (see mayListPatientDirectory). */
+    { includePatients = false }: { includePatients?: boolean } = {},
   ): Promise<CategorizedRecipients | ChatRecipient[]> {
     const normCategory = category?.toLowerCase()?.trim();
 
@@ -579,6 +582,9 @@ export class ChatService {
         return this.getDoctors(speciality, search, callerId, callerRole);
       }
       if (normCategory === 'patients') {
+        if (!includePatients) {
+          throw new ForbiddenError('You do not have permission to browse the patient list.');
+        }
         return this.getPatients(search, callerId, callerRole);
       }
       if (normCategory === 'others' || normCategory === 'admins') {
@@ -593,7 +599,7 @@ export class ChatService {
     if (isAdmin) {
       const [doctors, patients, others] = await Promise.all([
         this.getDoctors(speciality, search, callerId, callerRole),
-        this.getPatients(search, callerId, callerRole),
+        includePatients ? this.getPatients(search, callerId, callerRole) : Promise.resolve([]),
         this.getOtherUsers(search, callerId, callerRole),
       ]);
       return { doctors, patients, others };
@@ -986,17 +992,9 @@ export class ChatService {
       ),
     );
 
-    // Dynamically sign attachment URLs if storage_key is present
     const signed = await Promise.all(
       messages.map(async msg => {
-        let attachmentUrl = msg.attachment_url || null;
-        if (msg.storage_key) {
-          try {
-            attachmentUrl = await s3Service.getReadUrl(decodeURIComponent(msg.storage_key));
-          } catch (err) {
-            logger.warn({ err, messageId: msg.id }, '[Chat] Failed to sign attachment URL');
-          }
-        }
+        const attachmentUrl = await signAttachmentUrl(msg);
         const sIdLower = String(msg.sender_id || '').toLowerCase();
         const isOutgoing = callerIds.includes(sIdLower);
         return {
@@ -1077,17 +1075,9 @@ export class ChatService {
       ),
     );
 
-    // Dynamically sign attachment URLs if storage_key is present
     return Promise.all(
       messages.map(async msg => {
-        let attachmentUrl = msg.attachment_url || null;
-        if (msg.storage_key) {
-          try {
-            attachmentUrl = await s3Service.getReadUrl(decodeURIComponent(msg.storage_key));
-          } catch (err) {
-            logger.warn({ err, messageId: msg.id }, '[Chat] Failed to sign attachment URL in search');
-          }
-        }
+        const attachmentUrl = await signAttachmentUrl(msg);
         const sIdLower = String(msg.sender_id || '').toLowerCase();
         const isOutgoing = callerIds.includes(sIdLower);
         return {
@@ -1332,11 +1322,13 @@ export class ChatService {
       throw new NotFoundError('Attachment not found');
     }
 
-    if (!message.storage_key) {
+    // Also for older messages that only have a (proxy) URL; see attachmentKeyOf.
+    const key = attachmentKeyOf(message);
+    if (!key) {
       throw new NotFoundError('No attachment associated with this message');
     }
 
-    const downloadUrl = await s3Service.getReadUrl(decodeURIComponent(message.storage_key));
+    const downloadUrl = await s3Service.getReadUrl(key);
 
     return {
       downloadUrl,

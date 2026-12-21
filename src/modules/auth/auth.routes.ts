@@ -1,5 +1,6 @@
 import { Router } from 'express';
 
+import { UnauthorizedError } from '@/http/errors.js';
 import { requireAuth } from '@/http/middleware/authenticate.js';
 import { loginRateLimiter } from '@/http/middleware/rateLimit.js';
 import { handler } from '@/http/middleware/validate.js';
@@ -12,6 +13,7 @@ import {
   sendOtpSchema,
   verifyOtpSchema,
 } from './auth.schema.js';
+import { MEDIA_TOKEN_TTL_SECONDS, signMediaToken } from './tokens.js';
 
 export const authRouter: Router = Router();
 
@@ -78,6 +80,23 @@ authRouter.post(
  */
 authRouter.get('/me', requireAuth, (req, res) => {
   res.status(200).json({ user: req.user });
+});
+
+/**
+ * A short-lived token for loading images by URL (the media proxy's `?token=`),
+ * so the session token itself never goes into a URL. Sent in the header like
+ * any other call; the answer is never cached.
+ */
+authRouter.post('/media-token', requireAuth, (req, res, next) => {
+  if (!req.authSession) {
+    next(new UnauthorizedError('Authentication required.'));
+    return;
+  }
+  res.setHeader('Cache-Control', 'no-store');
+  res.status(200).json({
+    token: signMediaToken(req.authSession),
+    expiresIn: MEDIA_TOKEN_TTL_SECONDS,
+  });
 });
 
 /**

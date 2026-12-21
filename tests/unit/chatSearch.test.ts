@@ -19,6 +19,14 @@ const UNAUTHORIZED_USER_ID = '99999999-9999-4999-8999-999999999999';
 describe('Chat Search Feature Unit Tests', () => {
   beforeEach(() => {
     vi.resetAllMocks();
+    // getMessages/searchMessages look up the caller's identity in the database.
+    vi.spyOn(chatService, 'resolveUserIdentity').mockResolvedValue({
+      userAccountId: DOCTOR_USER_ID,
+      doctorId: DOCTOR_USER_ID,
+      doctorIds: [DOCTOR_USER_ID],
+      senderType: 'DOCTOR',
+      name: 'Doctor',
+    });
     vi.mocked(s3Service.getReadUrl).mockImplementation(async key => `https://signed.s3.com/${key}`);
   });
 

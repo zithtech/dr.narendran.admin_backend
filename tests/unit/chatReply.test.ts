@@ -18,6 +18,14 @@ const ORIGINAL_MSG_ID = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
 describe('Chat Reply Feature Unit Tests', () => {
   beforeEach(() => {
     vi.resetAllMocks();
+    // getMessages/searchMessages look up the caller's identity in the database.
+    vi.spyOn(chatService, 'resolveUserIdentity').mockResolvedValue({
+      userAccountId: DOCTOR_USER_ID,
+      doctorId: DOCTOR_USER_ID,
+      doctorIds: [DOCTOR_USER_ID],
+      senderType: 'DOCTOR',
+      name: 'Doctor',
+    });
     vi.mocked(s3Service.uploadBuffer).mockResolvedValue({
       fileUrl: 'https://s3.amazonaws.com/test-bucket/file',
       key: 'test-key',

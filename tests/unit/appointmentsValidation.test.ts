@@ -98,11 +98,10 @@ describe('Appointments schema validation', () => {
       }
     });
 
-    it('rejects name containing numbers', () => {
-      const res = createAppointmentSchema.safeParse({ ...baseValidAppointment, patientName: 'Jane 123' });
-      expect(res.success).toBe(false);
-      if (!res.success && res.error) {
-        expect(res.error.issues[0]?.message).toContain('only contain letters');
+    // Numbers, underscores and brackets are allowed (e.g. "Baby of Jane (2)").
+    it('accepts names with numbers, underscores and brackets', () => {
+      for (const patientName of ['Jane 123', 'Baby of Jane (2)', 'Jane_Doe']) {
+        expect(createAppointmentSchema.safeParse({ ...baseValidAppointment, patientName }).success).toBe(true);
       }
     });
 
@@ -171,11 +170,9 @@ describe('Appointments schema validation', () => {
       expect(res.success).toBe(false);
     });
 
-    it('rejects invalid name with numbers in update payload', () => {
-      const res = updateAppointmentSchema.safeParse({
-        patientName: 'Jane 2nd',
-      });
-      expect(res.success).toBe(false);
+    it('accepts a name with numbers but rejects special characters in update payload', () => {
+      expect(updateAppointmentSchema.safeParse({ patientName: 'Jane 2nd' }).success).toBe(true);
+      expect(updateAppointmentSchema.safeParse({ patientName: 'Jane@2nd' }).success).toBe(false);
     });
   });
 });

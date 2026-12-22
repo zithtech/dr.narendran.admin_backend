@@ -37,7 +37,7 @@ export const bedListSpec = (base: string, params: unknown[]): PagedListSpec => (
     bed_number: textSort('r.bed_number'),
     room_number: textSort('r.room_number'),
     branch_name: textSort('r.branch_name'),
-    status: "ARRAY_POSITION(ARRAY['Available', 'Occupied', 'Maintenance', 'Inactive'], r.status::text)",
+    status: "ARRAY_POSITION(ARRAY['Active', 'Inactive'], r.status::text)",
   },
   orderBy: 'r.created_at DESC',
   monthFacet: null,
@@ -69,7 +69,8 @@ export const bookingListSpec = (base: string, params: unknown[]): PagedListSpec 
     branch_name: textSort('r.branch_name'),
     admission_date: 'r.admission_date',
     discharge_date: 'r.discharge_date',
-    booking_status: "ARRAY_POSITION(ARRAY['Active', 'Discharged', 'Cancelled'], r.booking_status::text)",
+    booking_status:
+      "ARRAY_POSITION(ARRAY['Requested', 'Active', 'DischargeRequested', 'Discharged', 'Cancelled'], r.booking_status::text)",
   },
   orderBy: 'r.created_at DESC',
   stats: { active: countWhere("r.booking_status = 'Active'") },

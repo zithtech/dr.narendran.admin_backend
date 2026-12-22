@@ -5,12 +5,17 @@ import {env} from '@/config/env.js';
 import {
   getTenantScope,
   runWithTenantScope,
-  tenantScopeFromToken,
   type TenantScope,
+  tenantScopeFromToken,
 } from '@/db/tenantContext.js';
 import {ForbiddenError, UnauthorizedError} from '@/http/errors.js';
+import {isCurrentPasswordVersion} from '@/modules/auth/passwordVersion.js';
 import {verifyAccessToken} from '@/modules/auth/tokens.js';
-import {rbacService, type RbacAction} from '@/modules/rbac/rbac.service.js';
+import {
+  type PermissionCheckOptions,
+  type RbacAction,
+  rbacService,
+} from '@/modules/rbac/rbac.service.js';
 import * as usersRepository from '@/modules/users/users.repository.js';
 
 /** Authorization header only - see extractBearerToken in authenticate.ts. */
@@ -79,6 +84,7 @@ async function resolveAuthenticatedUser(
         role?: unknown;
         email?: unknown;
         isClientPortal?: unknown;
+        pv?: unknown;
       };
 
       if (
@@ -97,7 +103,11 @@ async function resolveAuthenticatedUser(
         const current = await runWithTenantScope(portalScope, () =>
           usersRepository.findClientPortalAuthContextById(decoded.id as string),
         );
-        if (!current) {
+        // Also ends sessions from before the last password change.
+        if (
+          !current ||
+          !isCurrentPasswordVersion(decoded.pv, current.passwordVersion)
+        ) {
           throw new UnauthorizedError('Your session is no longer valid.');
         }
         req.tenantScope = portalScope;
@@ -105,7 +115,7 @@ async function resolveAuthenticatedUser(
           id: current.id,
           email: current.email,
           role: current.role,
-          ...(current.rbacRole ? { rbacRole: current.rbacRole } : {}),
+          ...(current.rbacRole ? {rbacRole: current.rbacRole} : {}),
         };
         req.user = resolved;
         return resolved;
@@ -121,17 +131,43 @@ async function resolveAuthenticatedUser(
 }
 
 /**
- * Dynamic RBAC guard matching the user's configured role permissions in `rbac_role_permissions`.
+ * A patient's module rights (its Default Package) exist for the patient's own
+ * self-service routes, which limit every request to the patient's own records.
+ * Staff routes on the same modules (the medical-records register, the patient
+ * list, every appointment) do not, so a patient login never passes a staff guard.
+ */
+function refusePatientLogin(user: {role?: string}): void {
+  if ((user.role ?? '').toLowerCase() === 'patient') {
+    throw new ForbiddenError('This feature is for staff accounts only.');
+  }
+}
+
+/**
+ * Staff guard: the user's role must hold the permission in Roles & Permissions.
+ * Patient logins are always refused; routes a patient may use take
+ * requirePermissionOrPatient and scope each request to the patient's own records.
  */
 export function requirePermission(
   moduleSlug: string,
   action: RbacAction,
   alternateSlugs?: string[],
+  options?: PermissionCheckOptions,
+): RequestHandler {
+  return permissionGuard(moduleSlug, action, alternateSlugs, false, options);
+}
+
+function permissionGuard(
+  moduleSlug: string,
+  action: RbacAction,
+  alternateSlugs: string[] | undefined,
+  allowPatients: boolean,
+  options: PermissionCheckOptions = {},
 ): RequestHandler {
   return (req, _res, next) => {
     void (async () => {
       try {
         const user = await resolveAuthenticatedUser(req);
+        if (!allowPatients) refusePatientLogin(user);
         const roleName = user.rbacRole || user.role;
         const allowed = await runWithTenantScope(scopeOf(req), () =>
           rbacService.hasPermission(
@@ -139,6 +175,7 @@ export function requirePermission(
             moduleSlug,
             action,
             alternateSlugs,
+            options,
           ),
         );
 
@@ -157,43 +194,50 @@ export function requirePermission(
 }
 
 /**
- * Allows mobile/portal patients performing self-service actions (ownership checked by controller)
- * while strictly enforcing dynamic RBAC permissions for all staff/doctor/admin roles.
+ * Guard for routes patients use too: staff and patients alike need the permission
+ * (a patient's comes from the Patient Default Package). The route's handler must
+ * limit a patient to their own records, taking the patient from the session.
  */
 export function requirePermissionOrPatient(
   moduleSlug: string,
   action: RbacAction,
   alternateSlugs?: string[],
+  options?: PermissionCheckOptions,
+): RequestHandler {
+  return permissionGuard(moduleSlug, action, alternateSlugs, true, options);
+}
+
+/**
+ * Passes when the role holds ANY of the listed grants, each checked on its own
+ * module. Unlike `requirePermission`'s alternate slugs (used only when the
+ * primary module has no grant at all), a configured row on one module here
+ * never blocks a grant on another. For endpoints that genuinely belong to two
+ * modules, such as the medicine Excel import offered by both Pharmacy and
+ * Medicine Inventory.
+ */
+export function requireAnyPermission(
+  grants: readonly (readonly [moduleSlug: string, action: RbacAction])[],
 ): RequestHandler {
   return (req, _res, next) => {
     void (async () => {
       try {
         const user = await resolveAuthenticatedUser(req);
-        const rawUpper = (user.rbacRole || user.role || '')
-          .trim()
-          .toUpperCase();
-        if (user.role === 'patient' && rawUpper === 'PATIENT') {
+        refusePatientLogin(user);
+        const roleName = user.rbacRole || user.role;
+        const allowed = await runWithTenantScope(scopeOf(req), async () => {
+          for (const [moduleSlug, action] of grants) {
+            if (await rbacService.hasPermission(roleName, moduleSlug, action)) {
+              return true;
+            }
+          }
+          return false;
+        });
+        if (allowed) {
           runWithTenantScope(scopeOf(req), () => next());
           return;
         }
-
-        const roleName = user.rbacRole || user.role;
-        const allowed = await runWithTenantScope(scopeOf(req), () =>
-          rbacService.hasPermission(
-            roleName,
-            moduleSlug,
-            action,
-            alternateSlugs,
-          ),
-        );
-
-        if (!allowed) {
-          throw new ForbiddenError(
-            `You do not have ${action} permission for ${moduleSlug}.`,
-          );
-        }
-
-        runWithTenantScope(scopeOf(req), () => next());
+        const wanted = grants.map(([m, a]) => `${a} on ${m}`).join(' or ');
+        throw new ForbiddenError(`You need ${wanted} permission.`);
       } catch (error) {
         next(error);
       }

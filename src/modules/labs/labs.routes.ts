@@ -42,6 +42,11 @@ labsRouter.get(
   requirePermission('LABS', 'read', ['CLIENT_PORTALS']),
   labPortalController.getPortalAccount,
 );
+labsRouter.put(
+  '/:id/portal-account',
+  requirePermission('LABS', 'update', ['CLIENT_PORTALS']),
+  labPortalController.updatePortalAccount,
+);
 labsRouter.post(
   '/:id/portal-account/reset-password',
   requirePermission('LABS', 'update', ['CLIENT_PORTALS']),

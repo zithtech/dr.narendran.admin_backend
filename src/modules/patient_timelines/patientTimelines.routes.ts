@@ -11,19 +11,19 @@ patientTimelinesRouter.use(requireAuth);
 // Patient Listing with search and filtering
 patientTimelinesRouter.get(
   '/patients',
-  requirePermission('PATIENT_TIMELINES', 'read', ['PATIENTS']),
+  requirePermission('PATIENT_TIMELINES', 'read'),
   patientTimelinesController.getPatients
 );
 
 // Patient Medical Timeline & PDF
 patientTimelinesRouter.get(
   '/:patientId/pdf',
-  requirePermission('PATIENT_TIMELINES', 'read', ['PATIENTS']),
+  requirePermission('PATIENT_TIMELINES', 'read'),
   patientTimelinesController.downloadPatientHistoryPdf
 );
 patientTimelinesRouter.get(
   '/:patientId',
-  requirePermission('PATIENT_TIMELINES', 'read', ['PATIENTS']),
+  requirePermission('PATIENT_TIMELINES', 'read'),
   patientTimelinesController.getPatientTimeline
 );
 

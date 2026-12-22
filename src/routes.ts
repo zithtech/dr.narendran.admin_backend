@@ -7,6 +7,7 @@ import { appointmentsRouter } from '@/modules/appointments/appointments.routes.j
 import { attendanceRouter } from '@/modules/attendance/attendance.routes.js';
 import { authRouter } from '@/modules/auth/auth.routes.js';
 import { bedBookingsRouter } from '@/modules/bed_bookings/bed_bookings.routes.js';
+import { bedTagsRouter, bedTypesRouter } from '@/modules/beds/bedCatalog.js';
 import { bedsRouter } from '@/modules/beds/beds.routes.js';
 import { chatRouter } from '@/modules/chat/chat.routes.js';
 import { clientPortalsRouter } from '@/modules/client_portals/client_portals.routes.js';
@@ -51,6 +52,7 @@ import { tenantRouter } from '@/modules/tenant/tenant.routes.js';
 import { uploadRouter } from '@/modules/upload/upload.routes.js';
 import { userAccountsRouter } from '@/modules/user_accounts/user_accounts.routes.js';
 import { usersRouter } from '@/modules/users/users.routes.js';
+import { wardsRouter } from '@/modules/wards/wards.routes.js';
 import { createApiRouter } from '@/shared/index.js';
 
 export const apiRouter = createApiRouter();
@@ -65,8 +67,11 @@ apiRouter.use('/master', masterRouter);
 apiRouter.use('/tenant', tenantRouter);
 apiRouter.use('/hospitals', hospitalsRouter);
 apiRouter.use('/branches', hospitalBranchesRouter);
+apiRouter.use('/wards', wardsRouter);
 apiRouter.use('/rooms', roomsRouter);
 apiRouter.use('/beds', bedsRouter);
+apiRouter.use('/bed-types', bedTypesRouter);
+apiRouter.use('/bed-tags', bedTagsRouter);
 apiRouter.use('/bed-bookings', bedBookingsRouter);
 apiRouter.use('/doctors', doctorsRouter);
 apiRouter.use('/alliances/doctors', allianceDoctorsRouter);
@@ -119,4 +124,3 @@ apiRouter.use('/patient-timelines', patientTimelinesRouter);
 apiRouter.use('/admin/medical-records', medicalRecordsRouter);
 apiRouter.use('/medical-records', medicalRecordsRouter);
 apiRouter.use('/upload', uploadRouter);
-

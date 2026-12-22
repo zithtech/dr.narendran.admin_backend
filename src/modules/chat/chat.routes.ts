@@ -1,11 +1,11 @@
 import { Router } from 'express';
 
 import { requireAuth } from '@/http/middleware/authenticate.js';
-import { requirePermissionOrPatient } from '@/http/middleware/rbac.middleware.js';
 import { uploadSingle } from '@/http/middleware/uploadSingle.js';
 import { ADMIN_CHAT_FILE_TYPES } from '@/modules/chat/fileValidation.js';
 
 import { chatController } from './chat.controller.js';
+import { requireChatPermission, requirePatientDirectory } from './chatAccess.js';
 
 export const chatRouter: Router = Router();
 
@@ -14,84 +14,82 @@ const uploadFile = uploadSingle('file', {
   maxBytes: 15 * 1024 * 1024,
 });
 
-const chatFallbackSlugs = ['SUPPORT', 'PATIENT_SUPPORT', 'DOCTOR_SUPPORT'];
-
-const canReadChat = requirePermissionOrPatient('CHAT', 'read', ['SUPPORT', 'PATIENT_SUPPORT', 'DOCTOR_SUPPORT']);
-const canCreateChat = requirePermissionOrPatient('CHAT', 'create', ['CHAT', 'SUPPORT', 'PATIENT_SUPPORT', 'DOCTOR_SUPPORT']);
-const canDeleteChat = requirePermissionOrPatient('CHAT', 'delete', ['CHAT']);
+// The live chat socket applies the same rules; see chatAccess.ts.
+const canReadChat = requireChatPermission('read');
+const canCreateChat = requireChatPermission('create');
+const canDeleteChat = requireChatPermission('delete');
 
 chatRouter.get(
   '/doctors',
   requireAuth,
-  requirePermissionOrPatient('CHAT', 'read', chatFallbackSlugs),
-  canReadChat, chatController.getDoctors,
+  canReadChat,
+  chatController.getDoctors,
 );
 chatRouter.get(
   '/patients',
   requireAuth,
-  requirePermissionOrPatient('CHAT', 'read', chatFallbackSlugs),
-  canReadChat, chatController.getPatients,
+  canReadChat,
+  // The whole patient list: not opened by a support permission alone.
+  requirePatientDirectory,
+  chatController.getPatients,
 );
 chatRouter.get(
   '/others',
   requireAuth,
-  requirePermissionOrPatient('CHAT', 'read', chatFallbackSlugs),
-  canReadChat, chatController.getOtherUsers,
+  canReadChat,
+  chatController.getOtherUsers,
 );
 chatRouter.get(
   '/admins',
   requireAuth,
-  requirePermissionOrPatient('CHAT', 'read', chatFallbackSlugs),
-  canReadChat, chatController.getOtherUsers,
+  canReadChat,
+  chatController.getOtherUsers,
 );
 chatRouter.get(
   '/recipients',
   requireAuth,
-  requirePermissionOrPatient('CHAT', 'read', chatFallbackSlugs),
-  canReadChat, chatController.getRecipients,
+  canReadChat,
+  chatController.getRecipients,
 );
 chatRouter.get(
   '/my-patients',
   requireAuth,
-  requirePermissionOrPatient('CHAT', 'read', chatFallbackSlugs),
-  canReadChat, chatController.getMyPatients,
+  canReadChat,
+  chatController.getMyPatients,
 );
 chatRouter.get(
   '/my-doctors',
   requireAuth,
-  requirePermissionOrPatient('CHAT', 'read', chatFallbackSlugs),
-  canReadChat, chatController.getMyDoctors,
+  canReadChat,
+  chatController.getMyDoctors,
 );
 chatRouter.get(
   '/conversations',
   requireAuth,
-  requirePermissionOrPatient('CHAT', 'read', chatFallbackSlugs),
-  canReadChat, chatController.getConversations,
+  canReadChat,
+  chatController.getConversations,
 );
 chatRouter.post(
   '/conversations',
   requireAuth,
-  requirePermissionOrPatient('CHAT', 'create', chatFallbackSlugs),
-  canCreateChat, chatController.getOrCreateConversation,
+  canCreateChat,
+  chatController.getOrCreateConversation,
 );
 chatRouter.get(
   '/conversations/:conversationId/messages',
   requireAuth,
-  requirePermissionOrPatient('CHAT', 'read', chatFallbackSlugs),
   canReadChat,
   chatController.getMessages,
 );
 chatRouter.get(
   '/conversations/:conversationId/search',
   requireAuth,
-  requirePermissionOrPatient('CHAT', 'read', chatFallbackSlugs),
   canReadChat,
   chatController.searchMessages,
 );
 chatRouter.post(
   '/conversations/:conversationId/attachments',
   requireAuth,
-  requirePermissionOrPatient('CHAT', 'create', chatFallbackSlugs),
   canCreateChat,
   uploadFile,
   chatController.uploadAttachment,
@@ -99,7 +97,6 @@ chatRouter.post(
 chatRouter.get(
   '/conversations/:conversationId/messages/:messageId/attachment',
   requireAuth,
-  requirePermissionOrPatient('CHAT', 'read', chatFallbackSlugs),
   canReadChat,
   chatController.getAttachment,
 );
@@ -112,7 +109,6 @@ chatRouter.post(
 chatRouter.delete(
   '/conversations/:conversationId/messages/:messageId',
   requireAuth,
-  requirePermissionOrPatient('CHAT', 'delete', chatFallbackSlugs),
   canDeleteChat,
   chatController.deleteMessage,
 );

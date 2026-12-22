@@ -2,7 +2,7 @@ import { Router } from 'express';
 import { z } from 'zod';
 
 import { requireAuth } from '@/http/middleware/authenticate.js';
-import { requirePermission } from '@/http/middleware/rbac.middleware.js';
+import { requireAnyPermission, requirePermission } from '@/http/middleware/rbac.middleware.js';
 import { handler } from '@/http/middleware/validate.js';
 
 import { createMedicineStrengthBodySchema } from '../medicine_strengths/medicine_strengths.schema.js';
@@ -45,7 +45,11 @@ medicinesRouter.post(
 
 medicinesRouter.post(
   '/bulk-import',
-  requirePermission('PHARMACY', 'create'),
+  // Offered on both the Pharmacy and the Medicine Inventory pages.
+  requireAnyPermission([
+    ['PHARMACY', 'create'],
+    ['INVENTORY', 'create'],
+  ]),
   ...handler({ body: bulkImportSchema }, controller.bulkImport)
 );
 

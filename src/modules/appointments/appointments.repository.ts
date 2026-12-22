@@ -51,8 +51,8 @@ export function getKolkataDateAndTime(dateInput: string | Date): { dateStr: stri
 import crypto from 'crypto';
 
 import { pool } from '@/db/pool.js';
-import { toStoredPhone } from '@/lib/phone.js';
 import { BadRequestError, ConflictError, NotFoundError } from '@/http/errors.js';
+import { toStoredPhone } from '@/lib/phone.js';
 import {
   blockCoversTimeSql,
   blockedDateExpr,
@@ -974,9 +974,18 @@ export async function createAppointmentTx(params: {
       throw new ConflictError(`Cannot schedule appointment: Doctor has blocked this date (${reason}).`);
     }
 
+    // FOR UPDATE below cannot lock a row that does not exist yet, so two
+    // requests for the same doctor and start time (a double submit) both saw
+    // no conflict and both inserted. This lock, held until COMMIT/ROLLBACK,
+    // makes the second request wait and then find the first one's row.
+    await client.query('SELECT pg_advisory_xact_lock(hashtext($1), hashtext($2))', [
+      String(params.doctorId),
+      new Date(params.scheduledStart).toISOString(),
+    ]);
+
     const conflictRes = await client.query(
-      `SELECT id FROM appointments 
-       WHERE doctor_id = $1 
+      `SELECT id FROM appointments
+       WHERE doctor_id = $1
          AND status IN ('scheduled', 'confirmed', 'rescheduled')
          AND scheduled_start = $2 
        FOR UPDATE`,
@@ -1092,7 +1101,7 @@ export async function getAppointmentsByPatient(
       d.phone AS "docContactPhone"
     FROM appointments a
     LEFT JOIN doctors d ON (a.doctor_id = d.user_account_id OR a.doctor_id = d.id)
-    WHERE (a.patient_id = $1 OR a.patient_id IS NULL)
+    WHERE a.patient_id = $1
       AND ${isUpcoming
       ? `a.status IN ('scheduled', 'confirmed', 'rescheduled') AND a.scheduled_start >= NOW() - INTERVAL '1 hour'`
       : `(a.status IN ('completed', 'cancelled', 'no_show') OR a.scheduled_start < NOW() - INTERVAL '1 hour')`
@@ -1394,8 +1403,7 @@ export async function getAppointmentById(
       OR (SELECT user_account_id FROM doctors WHERE id = a.doctor_id) = $2 
       OR (SELECT id FROM doctors WHERE user_account_id = $2) = a.doctor_id 
       OR (SELECT user_account_id FROM patients WHERE id = a.patient_id) = $2 
-      OR (SELECT id FROM patients WHERE user_account_id = $2) = a.patient_id 
-      OR a.patient_id IS NULL
+      OR (SELECT id FROM patients WHERE user_account_id = $2) = a.patient_id
     )`}
   `;
 
@@ -1458,8 +1466,7 @@ export async function rescheduleAppointmentTx(params: {
            OR (SELECT user_account_id FROM doctors WHERE id = appointments.doctor_id) = $2 
            OR (SELECT id FROM doctors WHERE user_account_id = $2) = appointments.doctor_id 
            OR (SELECT user_account_id FROM patients WHERE id = appointments.patient_id) = $2 
-           OR (SELECT id FROM patients WHERE user_account_id = $2) = appointments.patient_id 
-           OR patient_id IS NULL
+           OR (SELECT id FROM patients WHERE user_account_id = $2) = appointments.patient_id
          )`;
     const apptParams = params.isAdmin ? [params.appointmentId] : [params.appointmentId, params.userId];
     const apptRes = await client.query<{
@@ -1737,8 +1744,7 @@ export async function cancelAppointmentTx(params: {
            OR (SELECT user_account_id FROM doctors WHERE id = appointments.doctor_id) = $2 
            OR (SELECT id FROM doctors WHERE user_account_id = $2) = appointments.doctor_id 
            OR (SELECT user_account_id FROM patients WHERE id = appointments.patient_id) = $2 
-           OR (SELECT id FROM patients WHERE user_account_id = $2) = appointments.patient_id 
-           OR patient_id IS NULL
+           OR (SELECT id FROM patients WHERE user_account_id = $2) = appointments.patient_id
          )`;
     const apptParams = params.isAdmin ? [params.appointmentId] : [params.appointmentId, params.userId];
     const apptRes = await client.query<{

@@ -58,6 +58,8 @@ export interface UserAuthContext {
   rbacRole?: string | undefined;
   isMasterAdmin?: boolean | undefined;
   tokenVersion: number;
+  /** Partner portal accounts only: see passwordVersion.ts. */
+  passwordVersion?: string | undefined;
 }
 
 export interface CreateUserData {

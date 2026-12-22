@@ -10,6 +10,7 @@ import {
 import {getTenantPool} from '@/db/tenant-pool.js';
 import {env} from '@/config/env.js';
 import { BadRequestError, ConflictError, NotFoundError } from '@/http/errors.js';
+import { notifyAccountChange } from '@/modules/users/accountChanges.js';
 import pg from 'pg';
 import * as pgMigrate from 'node-pg-migrate';
 import crypto from 'crypto';
@@ -17,9 +18,16 @@ import {
   generatePasswordResetEmailHtml,
   generatePasswordResetEmailText,
 } from '@/templates/passwordResetEmail.js';
-import { type PortalUrlContext, resolveAppBaseUrl } from '@/utils/portalUrl.js';
+import { type PortalUrlContext, resolveEmailLinkBaseUrl } from '@/utils/portalUrl.js';
 
 let defaultMasterAdminsSeeded = false;
+
+/** A tenant admin is two accounts: the central login and the tenant's admin_users row. */
+function notifyTenantAdminChange(adminId, changed) {
+  for (const id of [adminId, ...(changed?.rows ?? []).map((row) => row.id)]) {
+    notifyAccountChange(String(id));
+  }
+}
 
 /**
  * Seeds the default master admin accounts when master_admin_users is empty.
@@ -406,10 +414,11 @@ export class MasterService {
       const tenantPool = getTenantPool(database_name);
       const tenantClient = await tenantPool.connect();
       try {
-        await tenantClient.query(
-          'UPDATE admin_users SET status = $1 WHERE username = $2',
+        const changed = await tenantClient.query(
+          'UPDATE admin_users SET status = $1 WHERE username = $2 RETURNING id',
           [status, username],
         );
+        notifyTenantAdminChange(adminId, changed);
       } finally {
         tenantClient.release();
       }
@@ -557,8 +566,9 @@ export class MasterService {
           tValues.push(status);
         }
         tValues.push(old_username);
-        const tQueryStr = `UPDATE admin_users SET ${tSetClauses.join(', ')} WHERE username = $${tp}`;
-        await tenantClient.query(tQueryStr, tValues);
+        const tQueryStr = `UPDATE admin_users SET ${tSetClauses.join(', ')} WHERE username = $${tp} RETURNING id`;
+        const changed = await tenantClient.query(tQueryStr, tValues);
+        notifyTenantAdminChange(adminId, changed);
       } finally {
         tenantClient.release();
       }
@@ -599,10 +609,11 @@ export class MasterService {
       const tenantPool = getTenantPool(database_name);
       const tenantClient = await tenantPool.connect();
       try {
-        await tenantClient.query(
-          'DELETE FROM admin_users WHERE username = $1',
+        const changed = await tenantClient.query(
+          'DELETE FROM admin_users WHERE username = $1 RETURNING id',
           [username],
         );
+        notifyTenantAdminChange(adminId, changed);
       } finally {
         tenantClient.release();
       }
@@ -684,6 +695,7 @@ export class MasterService {
         `UPDATE master_admin_users SET ${setClauses.join(', ')} WHERE id = $${p} RETURNING id, name, email, role, status`,
         values,
       );
+      if (rows[0]) notifyAccountChange(String(id));
       return rows[0] ?? null;
     } finally {
       client.release();
@@ -711,6 +723,7 @@ export class MasterService {
         'DELETE FROM master_admin_users WHERE id = $1',
         [id],
       );
+      if ((rowCount ?? 0) > 0) notifyAccountChange(String(id));
       return (rowCount ?? 0) > 0;
     } finally {
       client.release();
@@ -753,8 +766,9 @@ export class MasterService {
         },
       });
 
-      // Build reset URL strictly from server-configured APP_URL (never request Origin/Referer)
-      const baseUrl = env.APP_URL.replace(/\/+$/, '');
+      // Only a server-configured origin: the request's Origin when it is on the
+      // allowlist, else the configured app URL (see resolveEmailLinkBaseUrl).
+      const baseUrl = resolveEmailLinkBaseUrl(urlContext).replace(/\/+$/, '');
       const resetUrl = `${baseUrl}/master/reset-password?token=${token}`;
 
       const emailHtml = generatePasswordResetEmailHtml({

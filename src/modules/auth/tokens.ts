@@ -40,6 +40,8 @@ export interface AccessTokenPayload {
    * those resolve to the primary tenant.
    */
   tenantId?: string | null | undefined;
+  /** When the token expires, in epoch seconds. Set on verified tokens. */
+  expiresAt?: number | undefined;
 }
 
 export interface SignAccessTokenOptions {
@@ -109,11 +111,18 @@ export function verifyAccessToken(token: string): AccessTokenPayload {
   if (
     typeof decoded !== 'object' ||
     decoded === null ||
-    typeof (decoded as jwt.JwtPayload).sub !== 'string'
+    typeof (decoded as jwt.JwtPayload).sub !== 'string' ||
+    /* Session tokens carry no audience. A token that has one (a media token,
+       see signMediaToken) is for its own narrow use and is never a session. */
+    (decoded as jwt.JwtPayload).aud !== undefined
   ) {
     throw new UnauthorizedError('Invalid authentication token.');
   }
 
+  return accessPayloadOf(decoded);
+}
+
+function accessPayloadOf(decoded: jwt.JwtPayload): AccessTokenPayload {
   const payload = decoded as jwt.JwtPayload & {
     email?: unknown;
     role?: unknown;
@@ -137,5 +146,76 @@ export function verifyAccessToken(token: string): AccessTokenPayload {
     role: payload.role as TokenRole,
     tokenVersion: payload.tv,
     ...(isTenantId(payload.tid) ? { tenantId: payload.tid } : {}),
+    ...(typeof payload.exp === 'number' ? { expiresAt: payload.exp } : {}),
   };
+}
+
+/*
+ * Media tokens.
+ *
+ * Browsers load images by URL (<img src>), which cannot carry an Authorization
+ * header, so the media proxy accepts a token in `?token=`. A URL is kept by
+ * access logs, proxies and browser history, so that token must not be the
+ * session token: it is a separate one, valid for MEDIA_TOKEN_TTL_SECONDS, only
+ * on the media routes (requireMediaAuth), where it opens photos and logos but no
+ * medical file. It is not tied to one image. Its audience keeps it out of
+ * verifyAccessToken, and so out of every other route and the socket.
+ *
+ * The account is read again on every use, so the token stops working when the
+ * account is deleted or switched off, when a `users` row's token_version moves
+ * on, and when a partner portal password changes (`passwordVersion`). A password
+ * change on a user_accounts login does NOT end it: that table has no
+ * token_version, so the session itself carries on too.
+ */
+
+const MEDIA_AUDIENCE = 'drnarendran-media';
+export const MEDIA_TOKEN_TTL_SECONDS = 15 * 60;
+
+/** The session a media token stands for: a staff/doctor/patient login, or a partner portal login. */
+export type MediaTokenSubject =
+  | ({ kind: 'user' } & AccessTokenPayload)
+  | { kind: 'client-portal'; sub: string; passwordVersion: string };
+
+export function signMediaToken(subject: MediaTokenSubject): string {
+  const claims =
+    subject.kind === 'user'
+      ? {
+          kind: 'user',
+          email: subject.email,
+          role: subject.role,
+          tv: subject.tokenVersion,
+          ...(isTenantId(subject.tenantId) ? { tid: subject.tenantId } : {}),
+        }
+      : { kind: 'client-portal', pv: subject.passwordVersion };
+  return jwt.sign(claims, env.JWT_SECRET, {
+    subject: subject.sub,
+    issuer: ISSUER,
+    audience: MEDIA_AUDIENCE,
+    expiresIn: MEDIA_TOKEN_TTL_SECONDS,
+    algorithm: 'HS256',
+  });
+}
+
+/** Verifies a media token. Every failure, a session token included, is a 401. */
+export function verifyMediaToken(token: string): MediaTokenSubject {
+  let decoded: unknown;
+  try {
+    decoded = jwt.verify(token, env.JWT_SECRET, {
+      issuer: ISSUER,
+      audience: MEDIA_AUDIENCE,
+      algorithms: ['HS256'],
+    });
+  } catch (error) {
+    throw new UnauthorizedError('This media link has expired. Reload the page.', { cause: error });
+  }
+  if (typeof decoded !== 'object' || decoded === null) {
+    throw new UnauthorizedError('Invalid media token.');
+  }
+  const claims = decoded as jwt.JwtPayload & { kind?: unknown; pv?: unknown };
+  if (typeof claims.sub !== 'string') throw new UnauthorizedError('Invalid media token.');
+  if (claims.kind === 'client-portal' && typeof claims.pv === 'string') {
+    return { kind: 'client-portal', sub: claims.sub, passwordVersion: claims.pv };
+  }
+  if (claims.kind === 'user') return { kind: 'user', ...accessPayloadOf(claims) };
+  throw new UnauthorizedError('Invalid media token.');
 }

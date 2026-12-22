@@ -96,16 +96,38 @@ describe('Patient Portal RBAC, Doctor Listing, Slots & Appointment Booking', () 
       expect(apptPerm?.can_delete).toBe(false);
     });
 
-    it('includes PATIENT in getRoles fallback list alongside ADMIN and DOCTOR', async () => {
+    it('lists a role an admin created named "Patient", and no longer injects a default PATIENT', async () => {
       mockQuery
         .mockResolvedValueOnce({ rows: [] }) // rbac_roles
         .mockResolvedValueOnce({ rows: [] }); // rbac_role_permissions
+      const empty = (await rbacService.getRoles()).map((r) => r.name.toUpperCase());
+      expect(empty).toContain('ADMIN');
+      expect(empty).toContain('DOCTOR');
+      expect(empty).not.toContain('PATIENT');
 
-      const roles = await rbacService.getRoles();
-      const names = roles.map((r) => r.name.toUpperCase());
-      expect(names).toContain('ADMIN');
-      expect(names).toContain('DOCTOR');
-      expect(names).toContain('PATIENT');
+      mockQuery.mockReset();
+      mockQuery
+        .mockResolvedValueOnce({
+          rows: [{ name: 'Patient', description: 'Patients', is_system_role: false, created_at: new Date() }],
+        })
+        .mockResolvedValueOnce({
+          rows: [{ role_name: 'Patient', module_slug: 'DOCTORS', can_read: true }],
+        });
+      const listed = (await rbacService.getRoles()).map((r) => r.name);
+      expect(listed).toContain('Patient');
+    });
+
+    it('createRole refuses a name that already exists in any letter case instead of overwriting it', async () => {
+      mockQuery.mockImplementation((sql: string) => {
+        if (sql.includes('WHERE LOWER(name) = LOWER($1)')) return Promise.resolve({ rows: [{ name: 'Patient' }] });
+        return Promise.resolve({ rows: [] });
+      });
+      await expect(
+        rbacService.createRole({ name: 'PATIENT', description: '', permissions: [] }),
+      ).rejects.toBeInstanceOf(ConflictError);
+      const sqls = mockQuery.mock.calls.map((c) => String(c[0]));
+      expect(sqls.some((q) => /INSERT INTO rbac_roles/.test(q))).toBe(false);
+      expect(sqls).toContain('ROLLBACK');
     });
   });
 

@@ -17,6 +17,13 @@ function safeUuid(val?: string | null): string | null {
   return /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(val) ? val : null;
 }
 
+/**
+ * An article's created_by / updated_by may only hold an admin_users id. Staff,
+ * doctors and other logins live in other tables, so for them it is left empty
+ * instead of failing the save.
+ */
+const adminUserIdOrNull = (param: string) => `(SELECT id FROM admin_users WHERE id = ${param})`;
+
 export class SupportRepository {
   // ── Support Tickets ────────────────────────────────────────────────────────
 
@@ -629,7 +636,7 @@ export class SupportRepository {
       `INSERT INTO support_knowledge_articles (
         title, slug, category, content, keywords, is_faq, status, created_by, updated_by
       )
-      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $8)
+      VALUES ($1, $2, $3, $4, $5, $6, $7, ${adminUserIdOrNull('$8')}, ${adminUserIdOrNull('$8')})
       RETURNING *`,
       [
         data.title,
@@ -691,7 +698,7 @@ export class SupportRepository {
       values.push(data.status);
     }
     if (data.updatedBy !== undefined) {
-      fields.push(`updated_by = $${idx++}`);
+      fields.push(`updated_by = ${adminUserIdOrNull(`$${idx++}`)}`);
       values.push(data.updatedBy);
     }
 

@@ -12,7 +12,7 @@ import {
   generatePasswordResetEmailText,
 } from '@/templates/passwordResetEmail.js';
 import { settingsService } from '@/modules/settings/settings.service.js';
-import { resolveAppBaseUrl } from '@/utils/portalUrl.js';
+import { type PortalUrlContext, resolveEmailLinkBaseUrl } from '@/utils/portalUrl.js';
 
 export function validatePasswordStrength(password: string): { isValid: boolean; errors: string[] } {
   const errors: string[] = [];
@@ -452,7 +452,10 @@ export class TenantAuthService {
     }
   }
 
-  async requestPasswordReset(identifier: string): Promise<{ message: string }> {
+  async requestPasswordReset(
+    identifier: string,
+    urlContext?: PortalUrlContext,
+  ): Promise<{ message: string }> {
     const client = await pool.connect();
     try {
       const cleanIdentifier = (identifier || '').trim().toLowerCase();
@@ -570,8 +573,9 @@ export class TenantAuthService {
           [email.toLowerCase(), token, matchedUser.id, matchedUser.table, expiresAt],
         );
 
-        // Build reset URL strictly from server-configured APP_URL (never request Origin/Referer)
-        const cleanOrigin = env.APP_URL.replace(/\/+$/, '');
+        // Only a server-configured origin: the request's Origin when it is on the
+        // allowlist, else the configured app URL (see resolveEmailLinkBaseUrl).
+        const cleanOrigin = resolveEmailLinkBaseUrl(urlContext).replace(/\/+$/, '');
         const resetUrl = `${cleanOrigin}/reset-password?token=${token}`;
 
         // Retrieve hospital branding settings (Hospital Name and Logo)

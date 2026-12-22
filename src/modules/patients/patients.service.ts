@@ -6,6 +6,10 @@ import { signPhotoUrl } from '@/modules/s3/signStoredUrl.js';
 
 import { normalizeProfileImageReference } from './patientProfileImage.service.js';
 import {
+  accountLinkConflict,
+  validateEntityUserAccountLink,
+} from '@/modules/user_accounts/userAccountLink.js';
+import {
   findPatientByPhoneNumber,
   normalizePhoneNumber,
   validatePatientAndEmergencyPhones,
@@ -292,6 +296,14 @@ export class PatientsService {
     try {
       await client.query('BEGIN');
 
+      await validateEntityUserAccountLink(client, {
+        userAccountId: data.user_account_id,
+        required: true,
+        expectedRole: 'PATIENT',
+        entityTable: 'patients',
+        entityLabel: 'patient',
+      });
+
       if (data.phone) {
         const normalizedPhone = normalizePhoneNumber(data.phone);
         if (normalizedPhone) {
@@ -396,7 +408,7 @@ export class PatientsService {
       return rows[0];
     } catch (err) {
       await client.query('ROLLBACK');
-      throw err;
+      throw accountLinkConflict(err, 'patient');
     } finally {
       client.release();
     }
@@ -407,6 +419,14 @@ export class PatientsService {
 
     const client = await pool.connect();
     try {
+      await validateEntityUserAccountLink(client, {
+        userAccountId: data.user_account_id,
+        required: false,
+        expectedRole: 'PATIENT',
+        entityTable: 'patients',
+        entityLabel: 'patient',
+        excludeEntityId: data.id,
+      });
 
       if (data.phone) {
         const normalizedPhone = normalizePhoneNumber(data.phone);
@@ -512,6 +532,8 @@ export class PatientsService {
         }
       }
       return rows[0] || null;
+    } catch (err) {
+      throw accountLinkConflict(err, 'patient');
     } finally {
       client.release();
     }

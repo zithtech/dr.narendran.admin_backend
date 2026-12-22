@@ -225,7 +225,13 @@ describe('Image proxy path traversal, auth, SSRF, and authorization', () => {
   });
 
   describe('Key-level caller authorization', () => {
-    it('denies patient access to another patient lab report, staff documents, and unknown prefixes', async () => {
+    // Medical and personal files are served only through a short-lived signed S3
+    // link (S3 checks it), never by key, whoever asks. See fileLinks.test.ts.
+    it('refuses lab reports and staff documents by key, and finds nothing for an unknown key', async () => {
+      const streamSpy = vi
+        .spyOn(s3Service, 'getObjectStream')
+        .mockRejectedValue(Object.assign(new Error('NoSuchKey'), { name: 'NoSuchKey' }));
+
       const otherReport = await dispatchRouter(
         proxyRouter,
         '/image?key=lab_reports/other-patient-id/result.pdf',
@@ -244,7 +250,12 @@ describe('Image proxy path traversal, auth, SSRF, and authorization', () => {
 
       expect(otherReport.status).toBe(403);
       expect(staffDoc.status).toBe(403);
-      expect(unknownPrefix.status).toBe(403);
+      expect(unknownPrefix.status).toBe(404);
+      // The private files were refused before storage was touched.
+      expect(streamSpy.mock.calls.map(([key]) => key)).not.toEqual(
+        expect.arrayContaining([expect.stringMatching(/lab_reports|staff_documents/)]),
+      );
+      streamSpy.mockRestore();
     });
 
     it('denies staff without MEDICAL_RECORDS read permission from streaming lab reports', async () => {
@@ -266,20 +277,19 @@ describe('Image proxy path traversal, auth, SSRF, and authorization', () => {
       expect(res.status).toBe(403);
     });
 
-    it('allows authenticated caller to stream own lab report or shared branding key', async () => {
+    it('needs a signed link even for the caller\'s own lab report, and streams shared branding', async () => {
       const streamSpy = vi.spyOn(s3Service, 'getObjectStream').mockResolvedValue({
         stream: Readable.from([Buffer.from('PNG')]),
         contentType: 'image/png',
       });
 
-      // Patient owns pat-1
-      mockPoolQuery.mockResolvedValueOnce({ rows: [{ '?column?': 1 }] });
       const ownReport = await dispatchRouter(
         proxyRouter,
         '/image?key=lab_reports/pat-1/report.png',
         { authorization: 'Bearer valid' },
       );
-      expect(ownReport.status).toBe(200);
+      expect(ownReport.status).toBe(403);
+      expect(streamSpy).not.toHaveBeenCalled();
 
       const brandingRes = await dispatchRouter(
         proxyRouter,

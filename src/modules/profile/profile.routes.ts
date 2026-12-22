@@ -1,6 +1,6 @@
 import express, {Router} from 'express';
 
-import {requireAuth} from '@/http/middleware/authenticate.js';
+import {requireAuth, requireMediaAuth} from '@/http/middleware/authenticate.js';
 import {handler} from '@/http/middleware/validate.js';
 
 import * as profileController from './profile.controller.js';
@@ -13,9 +13,10 @@ import {
 
 export const profileRouter: Router = Router();
 
-profileRouter.use(requireAuth);
+/* Registered before the router-wide guard: loaded by <img src>, so it takes ?token= too. */
+profileRouter.get('/media-proxy', requireMediaAuth, profileController.getMediaProxy);
 
-profileRouter.get('/media-proxy', profileController.getMediaProxy);
+profileRouter.use(requireAuth);
 
 profileRouter.get('/me', profileController.getProfile);
 

@@ -6,6 +6,7 @@ import {
   replaceInitialCredentialIfHeld,
   storeInitialCredential,
 } from '@/modules/onboarding/onboardingCredential.js';
+import {notifyAccountChange} from '@/modules/users/accountChanges.js';
 
 export interface CreateUserAccountInput {
   username: string;
@@ -32,7 +33,12 @@ async function resolveCanonicalRole(client: any, rawRole: string): Promise<strin
 
   try {
     const {rows} = await client.query(
-      `SELECT name FROM rbac_roles WHERE LOWER(name) = LOWER($1) LIMIT 1`,
+      // Exact name wins; otherwise fall back to a case-insensitive match so legacy
+      // values (e.g. "PATIENT" for "Patient") still map to the defined role.
+      `SELECT name FROM rbac_roles
+        WHERE LOWER(name) = LOWER($1)
+        ORDER BY (name = $1) DESC, created_at ASC
+        LIMIT 1`,
       [cleanRole],
     );
     if (rows[0]?.name) {
@@ -123,6 +129,7 @@ export class UserAccountsService {
         if (rows[0]) {
           // Only while the onboarding email is still waiting to go out.
           await replaceInitialCredentialIfHeld(String(data.id), data.password);
+          notifyAccountChange(data.id);
         }
         return rows[0] || null;
       } else {
@@ -132,6 +139,7 @@ export class UserAccountsService {
            WHERE id = $4 RETURNING id, username, role, status, created_at, updated_at`,
           [data.username, canonicalRole, data.status, data.id],
         );
+        if (rows[0]) notifyAccountChange(data.id);
         return rows[0] || null;
       }
     } finally {
@@ -146,7 +154,9 @@ export class UserAccountsService {
         'DELETE FROM user_accounts WHERE id = $1',
         [id],
       );
-      return rowCount !== null && rowCount > 0;
+      const deleted = rowCount !== null && rowCount > 0;
+      if (deleted) notifyAccountChange(id);
+      return deleted;
     } finally {
       client.release();
     }

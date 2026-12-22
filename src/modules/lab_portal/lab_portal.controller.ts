@@ -23,6 +23,14 @@ export const labPortalController = {
     res.status(200).json(result);
   },
 
+  async updatePortalAccount(req: Request, res: Response) {
+    const labId = Array.isArray(req.params['id']) ? req.params['id'][0] : req.params['id'];
+    const result = await labPortalService.updatePortalAccount(labId as string, req.body, {
+      requestOrigin: extractRequestOrigin(req),
+    });
+    res.status(200).json(result);
+  },
+
   async resetPortalPassword(req: Request, res: Response) {
     const labId = Array.isArray(req.params['id']) ? req.params['id'][0] : req.params['id'];
     const result = await labPortalService.resetPortalPassword(labId as string, req.body, {

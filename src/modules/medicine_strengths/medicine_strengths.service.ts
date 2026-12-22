@@ -174,6 +174,16 @@ export async function deleteVariant(id: string) {
   if (!existing) {
     throw new NotFoundError('Medicine strength variant not found');
   }
-  const deleted = await repository.deleteVariant(id);
-  return { success: deleted };
+  try {
+    const deleted = await repository.deleteVariant(id);
+    return { success: deleted };
+  } catch (error) {
+    // stock_history references the variant ON DELETE RESTRICT: its ledger is kept.
+    if ((error as { code?: string } | null)?.code === '23503') {
+      throw new ConflictError(
+        'This variant has stock movements recorded and cannot be deleted. Mark it Inactive instead.',
+      );
+    }
+    throw error;
+  }
 }

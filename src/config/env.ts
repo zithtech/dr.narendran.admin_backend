@@ -76,6 +76,27 @@ const baseSchema = z.object({
      allowed", which is the correct default for an API whose only clients are
      native apps. */
   CORS_ORIGINS: z.string().default(''),
+  FRONTEND_URL: z
+    .string()
+    .trim()
+    .url()
+    .optional()
+    .or(z.literal(''))
+    .transform(v => v || undefined),
+  LOCAL_APP_URL: z
+    .string()
+    .trim()
+    .url()
+    .optional()
+    .or(z.literal(''))
+    .transform(v => v || undefined),
+  PROD_APP_URL: z
+    .string()
+    .trim()
+    .url()
+    .optional()
+    .or(z.literal(''))
+    .transform(v => v || undefined),
   CLIENT_PORTAL_BASE_URL: z
     .string()
     .trim()

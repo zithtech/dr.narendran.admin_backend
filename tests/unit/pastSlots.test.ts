@@ -9,7 +9,8 @@ vi.mock('@/db/pool.js', () => {
     if (sql.includes('FROM doctor_availability da')) {
       // Friday 2027-01-15, 10:00-17:00 in 30 minute slots.
       rows = [{ day_of_week: 'FRIDAY', start_time: '10:00:00', end_time: '17:00:00', status: 'ACTIVE', slot_length: 30 }];
-    } else if (sql.includes('FROM doctors')) {
+    } else if (sql.includes('FROM doctors') && !sql.includes('FROM appointments a')) {
+      // The doctor lookup; the appointment list also reads doctors, joined to appointments.
       rows = [{ id: 'd-1', userId: 'd-1', fullName: 'Asha', user_account_id: null, status: 'ACTIVE' }];
     } else if (sql.includes('FROM appointments') && sql.includes('slot_id, status')) {
       rows = [{ id: 'a-1', doctor_id: 'd-1', patient_id: 'p-1', slot_id: state.currentSlotId, status: 'scheduled' }];

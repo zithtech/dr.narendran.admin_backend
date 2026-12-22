@@ -36,10 +36,31 @@ export const ADMIN_APPOINTMENT_SELECT = `
       a.created_at AS "createdAt",
       a.updated_at AS "updatedAt"
     FROM appointments a
-    LEFT JOIN doctors d ON (a.doctor_id = d.user_account_id OR a.doctor_id = d.id)
-    LEFT JOIN patients p ON (a.patient_id = p.user_account_id OR a.patient_id = p.id)
-    LEFT JOIN hospital_branches hb ON (d.branch_id = hb.id OR p.branch_id = hb.id)
-    LEFT JOIN hospitals h ON (d.hospital_id = h.id OR p.hospital_id = h.id)`;
+    -- One doctor, one patient and one place per appointment: joins on "x OR y" gave a row
+    -- for each match, e.g. one under the doctor's branch and one under the patient's.
+    -- An appointment stores the doctors/patients id or the login account id.
+    LEFT JOIN LATERAL (
+      SELECT * FROM doctors dx
+      WHERE dx.id = a.doctor_id OR dx.user_account_id = a.doctor_id
+      ORDER BY (dx.id = a.doctor_id) DESC
+      LIMIT 1
+    ) d ON true
+    LEFT JOIN LATERAL (
+      SELECT * FROM patients px
+      WHERE px.id = a.patient_id OR px.user_account_id = a.patient_id
+      ORDER BY (px.id = a.patient_id) DESC
+      LIMIT 1
+    ) p ON true
+    -- The visit is at the doctor's place; the patient's is used only when the doctor has none,
+    -- and branch and hospital come from the same one so that they agree.
+    LEFT JOIN LATERAL (
+      SELECT CASE WHEN d.branch_id IS NOT NULL OR d.hospital_id IS NOT NULL
+               THEN d.branch_id ELSE p.branch_id END AS branch_id,
+             CASE WHEN d.branch_id IS NOT NULL OR d.hospital_id IS NOT NULL
+               THEN d.hospital_id ELSE p.hospital_id END AS hospital_id
+    ) place ON true
+    LEFT JOIN hospital_branches hb ON hb.id = place.branch_id
+    LEFT JOIN hospitals h ON h.id = COALESCE(place.hospital_id, hb.hospital_id)`;
 
 const DOCTOR = `CASE WHEN r."doctorName" LIKE 'Dr.%' THEN r."doctorName" ELSE 'Dr. ' || r."doctorName" END`;
 const TOKEN = `CASE WHEN COALESCE(r."tokenNumber", '') = '' THEN '#01'

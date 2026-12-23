@@ -54,9 +54,16 @@ export const reviewsService = {
   async submitReview(patientUserId: string, input: SubmitReviewInput): Promise<DoctorReview> {
     // 1. Fetch appointment
     const apptRes = await pool.query(
-      `SELECT a.*, d.name AS doctor_name
+      // The appointment stores the doctor record id or the doctor's account id; the review
+      // is filed under the record id, so that the doctor's figures find it either way.
+      `SELECT a.*, d.name AS doctor_name, COALESCE(d.id, a.doctor_id) AS review_doctor_id
        FROM appointments a
-       JOIN doctors d ON a.doctor_id = d.id
+       LEFT JOIN LATERAL (
+         SELECT dx.id, dx.name FROM doctors dx
+         WHERE dx.id = a.doctor_id OR dx.user_account_id = a.doctor_id
+         ORDER BY (dx.id = a.doctor_id) DESC
+         LIMIT 1
+       ) d ON true
        WHERE a.id = $1`,
       [input.appointment_id],
     );
@@ -96,7 +103,7 @@ export const reviewsService = {
       createdReview = await reviewsRepository.createReview({
         appointmentId: appointment.id,
         patientId: appointment.patient_id, // Authenticated patient ID from appointment
-        doctorId: appointment.doctor_id,   // Verified doctor ID from appointment
+        doctorId: appointment.review_doctor_id, // The doctor record behind the appointment
         rating: input.rating,
         reviewComment: input.review_comment,
         communicationRating: input.communication_rating,

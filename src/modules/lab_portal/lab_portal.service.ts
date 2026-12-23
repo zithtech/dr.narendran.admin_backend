@@ -1260,7 +1260,6 @@ export class LabPortalService {
            )
            LEFT JOIN patients pt_phone ON (
              (LENGTH(REGEXP_REPLACE(appt.patient_phone, '[^0-9]', '', 'g')) >= 10 AND RIGHT(REGEXP_REPLACE(pt_phone.phone, '[^0-9]', '', 'g'), 10) = RIGHT(REGEXP_REPLACE(appt.patient_phone, '[^0-9]', '', 'g'), 10))
-             OR (LENGTH(REGEXP_REPLACE(p.patient_phone, '[^0-9]', '', 'g')) >= 10 AND RIGHT(REGEXP_REPLACE(pt_phone.phone, '[^0-9]', '', 'g'), 10) = RIGHT(REGEXP_REPLACE(p.patient_phone, '[^0-9]', '', 'g'), 10))
            )
            WHERE ($1::text IS NOT NULL AND (plt.id::text = $1::text OR plt.prescription_id::text = $1::text))
               OR ($2::text IS NOT NULL AND (p.id::text = $2::text OR plt.prescription_id::text = $2::text))
@@ -1455,6 +1454,68 @@ export class LabPortalService {
     } finally {
       client.release();
     }
+  }
+
+  /**
+   * The patients with lab tests prescribed for this lab (or for no lab yet: any lab may
+   * take those, as on Upcoming Tests), with how many tests each has and how many still
+   * wait for a report. Patients with waiting tests first, then the latest prescribed.
+   * The Test Reports page opens on these instead of an empty search.
+   */
+  async getPatientsWithTests(labId: string) {
+    if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(labId)) {
+      throw new ValidationError('Invalid lab ID.');
+    }
+    const { rows } = await pool.query<{
+      id: string;
+      name: string;
+      phone: string | null;
+      email: string | null;
+      date_of_birth: string | Date | null;
+      gender: string | null;
+      blood_group: string | null;
+      test_count: string;
+      pending_count: string;
+      last_prescribed_at: Date | string;
+    }>(
+      `WITH tests AS (
+         SELECT DISTINCT ON (plt.id) plt.id, plt.created_at, pt.id AS patient_id
+           FROM prescription_lab_tests plt
+           JOIN prescriptions p ON p.id::text = plt.prescription_id::text
+           JOIN patients pt ON pt.id::text = p.patient_id::text
+                            OR pt.user_account_id::text = p.patient_id::text
+                            OR pt.user_id::text = p.patient_id::text
+          WHERE plt.lab_id::text = $1::text OR plt.lab_id IS NULL
+          ORDER BY plt.id, pt.created_at
+       )
+       SELECT pt.id, pt.name, pt.phone, pt.email, pt.date_of_birth, pt.gender, pt.blood_group,
+              COUNT(*) AS test_count,
+              COUNT(*) FILTER (WHERE NOT EXISTS (
+                SELECT 1 FROM lab_test_reports r WHERE r.prescription_lab_test_id::text = t.id::text
+              )) AS pending_count,
+              MAX(t.created_at) AS last_prescribed_at
+         FROM tests t
+         JOIN patients pt ON pt.id = t.patient_id
+        GROUP BY pt.id
+        ORDER BY (COUNT(*) FILTER (WHERE NOT EXISTS (
+                   SELECT 1 FROM lab_test_reports r WHERE r.prescription_lab_test_id::text = t.id::text
+                 )) > 0) DESC,
+                 MAX(t.created_at) DESC
+        LIMIT 50`,
+      [labId],
+    );
+    return rows.map((r) => ({
+      id: r.id,
+      name: r.name,
+      phone: r.phone,
+      email: r.email,
+      dateOfBirth: r.date_of_birth ? String(r.date_of_birth instanceof Date ? r.date_of_birth.toISOString() : r.date_of_birth).split('T')[0] : null,
+      gender: r.gender,
+      bloodGroup: r.blood_group,
+      testCount: Number(r.test_count),
+      pendingCount: Number(r.pending_count),
+      lastPrescribedAt: new Date(r.last_prescribed_at).toISOString(),
+    }));
   }
 
   async getUpcomingTests(labId: string) {

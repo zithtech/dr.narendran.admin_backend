@@ -114,7 +114,12 @@ export const PrescriptionsController = {
 
       // Patients keep the list below, which finds all of their records.
       if (wantsPagedList(req) && !ownIds) {
-        await sendPagedList(req, res, prescriptionListSpec(doctor_id ?? null), (rows) =>
+        const spec = prescriptionListSpec({
+          doctorId: doctor_id ?? null,
+          patientId: effectivePatientId ?? effectiveUserId ?? null,
+          appointmentId: appointment_id ?? null,
+        });
+        await sendPagedList(req, res, spec, (rows) =>
           prescriptionsService.completePrescriptions(pool, rows),
         );
         return;

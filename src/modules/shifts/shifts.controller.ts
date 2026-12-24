@@ -2,9 +2,10 @@ import type { Request, Response } from 'express';
 import type { ZodType } from 'zod';
 
 import { UnauthorizedError, ValidationError } from '@/http/errors.js';
-import { sendPagedArray, wantsPagedList } from '@/shared/index.js';
+import { DEFAULT_TENANT_ID } from '@/modules/attendance/attendance.repository.js';
+import { sendPagedArray, sendPagedList, wantsPagedList } from '@/shared/index.js';
 
-import { assignmentListSpec, peopleListSpec, shiftListSpec } from './shifts.list.js';
+import { assignmentListSpec, peopleListSpec, shiftListSpec, toAssignmentRecords } from './shifts.list.js';
 import {
   assignmentInputSchema,
   assignmentUpdateSchema,
@@ -97,13 +98,14 @@ export async function getMyShift(req: Request, res: Response): Promise<void> {
 }
 
 // Assignments
-/** The paged table counts and filters over every assignment. */
-const ALL_ASSIGNMENTS = 1_000_000;
-
 export async function listAssignments(req: Request, res: Response): Promise<void> {
   if (wantsPagedList(req)) {
-    const load = () => service.listAssignmentHistory({ limit: ALL_ASSIGNMENTS });
-    await sendPagedArray(req, res, load, assignmentListSpec);
+    // Filtered, counted and paged in SQL; only the page's rows are completed here.
+    await sendPagedList(req, res, assignmentListSpec(DEFAULT_TENANT_ID), async (rows) => {
+      const shifts = await service.listShifts();
+      const names = new Map(shifts.map((s) => [s.id, { name: s.name, code: s.code ?? null }]));
+      return toAssignmentRecords(rows, names);
+    });
     return;
   }
   const limit = Number(q(req, 'limit') ?? 500);

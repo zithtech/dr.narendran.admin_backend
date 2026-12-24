@@ -1,5 +1,7 @@
-import { monthIn, type PagedArraySpec } from '@/shared/index.js';
+import { countDistinct, countWhere, type PagedArraySpec, type PagedListSpec, textSort } from '@/shared/index.js';
 
+import { DIRECTORY_USERS_SQL } from './shifts.repository.js';
+import { normalizeAssignment } from './shifts.resolver.js';
 import type { listAssignmentHistory, listPeople } from './shifts.service.js';
 import type { Shift } from './shifts.types.js';
 
@@ -80,39 +82,78 @@ export const peopleListSpec: PagedArraySpec<PersonToday> = {
 
 export type AssignmentRecord = Awaited<ReturnType<typeof listAssignmentHistory>>[number];
 
-const isActive = (a: AssignmentRecord) => a.status === 'ACTIVE';
+const TYPE = `COALESCE(r.assignment_type, CASE WHEN r.specific_date IS NOT NULL THEN 'DAILY'
+  WHEN r.day_of_week IS NOT NULL THEN 'WEEKLY' ELSE 'DATE_RANGE' END)`;
+const ROLE = 'COALESCE(r.user_role, r._directory_role)';
+const ACTIVE = "r.status = 'ACTIVE'";
 
-/** The History tab. */
-export const assignmentListSpec: PagedArraySpec<AssignmentRecord> = {
-  search: (a) => [
-    a.user_name,
-    a.user_role,
-    a.shift_name,
-    a.shift_code,
-    a.notes,
-    a.assigned_by_name,
-  ],
+/**
+ * The History tab, filtered, counted and paged in SQL. $1 is the tenant. The rows
+ * carry what listAssignmentHistory adds: names from the directory, the effective type.
+ */
+export const assignmentListSpec = (tenantId: string): PagedListSpec => ({
+  base: `
+    WITH directory AS (${DIRECTORY_USERS_SQL})
+    SELECT a.*, s.name AS shift_name, s.code AS shift_code, s.color_code,
+           COALESCE(u.name, 'Unknown user') AS user_name, u.role AS _directory_role,
+           u.branch_name, ab.name AS assigned_by_name, cb.name AS cancelled_by_name
+    FROM user_shift_assignments a
+    LEFT JOIN attendance_shifts s ON s.id = a.shift_id
+    LEFT JOIN directory u ON u.user_id = a.user_id::text
+    LEFT JOIN directory ab ON ab.user_id = a.assigned_by::text
+    LEFT JOIN directory cb ON cb.user_id = a.cancelled_by::text
+    WHERE a.tenant_id::text = $1`,
+  params: [tenantId],
+  search: ['r.user_name', ROLE, 'r.shift_name', 'r.shift_code', 'r.notes', 'r.assigned_by_name'],
   facets: {
-    type: (a) => a.assignment_type,
-    role: (a) => a.user_role ?? 'No role',
-    shift: (a) => (a.is_week_off ? 'Weekly off' : (a.shift_name ?? 'Rotation')),
-    status: (a) => a.status,
+    type: TYPE,
+    role: `COALESCE(${ROLE}, 'No role')`,
+    shift: "CASE WHEN r.is_week_off THEN 'Weekly off' ELSE COALESCE(r.shift_name, 'Rotation') END",
+    status: 'r.status',
   },
-  date: (a) => a.created_at,
+  date: 'r.created_at',
   sorts: {
-    user_name: (a) => a.user_name.toLowerCase(),
-    assignment_type: (a) => a.assignment_type ?? '',
-    period: (a) => a.effective_from,
-    status: (a) => a.status,
-    activity: (a) => new Date(a.cancelled_at ?? a.created_at).getTime(),
+    user_name: textSort('r.user_name'),
+    assignment_type: TYPE,
+    period: 'r.effective_from',
+    status: 'r.status',
+    activity: 'COALESCE(r.cancelled_at, r.created_at)',
   },
-  stats: (records, tz) => {
-    const thisMonth = monthIn(new Date(), tz);
+  orderBy: 'r.created_at DESC',
+  key: 'r.id',
+  stats: {
+    people: countDistinct('r.user_id'),
+    ongoing: countWhere(`${ACTIVE} AND r.specific_date IS NULL AND r.effective_to IS NULL`),
+    weekOff: countWhere(`${ACTIVE} AND r.is_week_off`),
+    thisMonth: countWhere(`to_char(r.created_at AT TIME ZONE {{tz}}::text, 'YYYY-MM')
+      = to_char(NOW() AT TIME ZONE {{tz}}::text, 'YYYY-MM')`),
+  },
+});
+
+/** Turns a page of assignmentListSpec rows into the records listAssignmentHistory returns. */
+export function toAssignmentRecords(
+  rows: Record<string, unknown>[],
+  shiftNames: Map<string, { name: string; code: string | null }>,
+): AssignmentRecord[] {
+  return rows.map((row) => {
+    const a = normalizeAssignment(row);
+    const type = a.assignment_type ?? (a.specific_date ? 'DAILY' : a.day_of_week !== null ? 'WEEKLY' : 'DATE_RANGE');
     return {
-      people: distinct(records.map((a) => a.user_id)),
-      ongoing: countOf(records, (a) => isActive(a) && !a.specific_date && !a.effective_to),
-      weekOff: countOf(records, (a) => isActive(a) && a.is_week_off),
-      thisMonth: countOf(records, (a) => monthIn(a.created_at, tz) === thisMonth),
+      ...a,
+      shift_name: (row['shift_name'] as string | null) ?? null,
+      shift_code: (row['shift_code'] as string | null) ?? null,
+      color_code: (row['color_code'] as string | null) ?? null,
+      assignment_type: type,
+      user_name: String(row['user_name']),
+      user_role: a.user_role ?? (row['_directory_role'] as string | null) ?? null,
+      branch_name: (row['branch_name'] as string | null) ?? null,
+      assigned_by_name: (row['assigned_by_name'] as string | null) ?? null,
+      cancelled_by_name: (row['cancelled_by_name'] as string | null) ?? null,
+      rotation_steps: (a.rotation_pattern?.steps ?? []).map((st) => ({
+        ...st,
+        shift_name: st.shift_id ? shiftNames.get(st.shift_id)?.name ?? 'Unknown shift' : null,
+        shift_code: st.shift_id ? shiftNames.get(st.shift_id)?.code ?? null : null,
+      })),
     };
-  },
-};
+  });
+}

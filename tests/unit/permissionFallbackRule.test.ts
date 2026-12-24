@@ -58,33 +58,33 @@ const off = (module_slug: string) => ({ module_slug });
 
 beforeEach(() => grant());
 
-describe('own attendance (DOCTOR_ATTENDANCE, falling back to ATTENDANCE)', () => {
-  it('is open to an Attendance-only role', async () => {
+describe('own attendance follows Attendance & Shifts (ATTENDANCE) alone', () => {
+  it('is open to an Attendance role with Create', async () => {
     grant({ module_slug: 'ATTENDANCE', can_read: true, can_create: true });
     expect(await ownAttendance()).toEqual([200, 200]);
   });
 
-  it('is open to a Doctor-Attendance-only role', async () => {
-    grant({ module_slug: 'DOCTOR_ATTENDANCE', can_read: true, can_create: true });
-    expect(await ownAttendance()).toEqual([200, 200]);
+  it('lets an Attendance role with Read only view, not punch', async () => {
+    grant({ module_slug: 'ATTENDANCE', can_read: true });
+    expect(await ownAttendance()).toEqual([200, 403]);
   });
 
-  it('is closed with Doctor Attendance cleared and no Attendance', async () => {
-    grant(off('DOCTOR_ATTENDANCE'));
+  it('is not opened by a Doctor Attendance row, which the role editor no longer shows', async () => {
+    grant({ module_slug: 'DOCTOR_ATTENDANCE', can_read: true, can_create: true });
     expect(await ownAttendance()).toEqual([403, 403]);
   });
 
-  it('is opened by Attendance over an all-off Doctor Attendance row (older role saves)', async () => {
+  it('is not closed by an all-off Doctor Attendance row (older role saves)', async () => {
     grant(off('DOCTOR_ATTENDANCE'), { module_slug: 'ATTENDANCE', can_read: true, can_create: true });
     expect(await ownAttendance()).toEqual([200, 200]);
   });
 
-  it('follows a Doctor Attendance grant alone: read-only there means no punching', async () => {
+  it('ignores a read-only Doctor Attendance row: Attendance with Create punches', async () => {
     grant(
       { module_slug: 'DOCTOR_ATTENDANCE', can_read: true },
       { module_slug: 'ATTENDANCE', can_read: true, can_create: true },
     );
-    expect(await ownAttendance()).toEqual([200, 403]);
+    expect(await ownAttendance()).toEqual([200, 200]);
   });
 
   it('is closed to a role with no grant', async () => {

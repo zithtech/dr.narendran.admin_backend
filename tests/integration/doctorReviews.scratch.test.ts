@@ -74,15 +74,12 @@ describe.skipIf(!ADMIN_URL)('Ratings & Reviews for patients and doctors', () => 
         patient_note text, patient_name text, patient_phone text, status text,
         reschedule_reason text, cancellation_reason text, cancelled_by text,
         created_at timestamptz DEFAULT now(), updated_at timestamptz DEFAULT now());
-      CREATE TABLE doctor_reviews (
-        id uuid PRIMARY KEY DEFAULT gen_random_uuid(), appointment_id uuid NOT NULL UNIQUE,
-        patient_id uuid NOT NULL, doctor_id uuid NOT NULL, rating int NOT NULL, review_comment text,
-        communication_rating int, experience_rating int, professionalism_rating int,
-        waiting_time_rating int, satisfaction_rating int,
-        status varchar NOT NULL DEFAULT 'ACTIVE', moderated_by uuid, moderated_at timestamptz,
-        moderation_action varchar, moderation_reason text,
-        created_at timestamptz NOT NULL DEFAULT now(), updated_at timestamptz NOT NULL DEFAULT now());
     `);
+    // doctor_reviews exactly as the migration creates it, foreign keys included.
+    const migration = await import('../../migrations/1801700000000_create_doctor_reviews_table.js');
+    const statements: string[] = [];
+    await migration.up({ sql: (q: string) => statements.push(q) } as unknown as Parameters<typeof migration.up>[0]);
+    for (const q of statements) await db.query(q);
     const { buildApp } = await import('@/http/app.js');
     const { signAccessToken } = await import('@/modules/auth/tokens.js');
     const app = buildApp();
@@ -105,7 +102,7 @@ describe.skipIf(!ADMIN_URL)('Ratings & Reviews for patients and doctors', () => 
 
   beforeEach(async () => {
     await db.query(`
-      TRUNCATE doctor_reviews, appointments, patients, doctors, user_accounts;
+      TRUNCATE doctor_reviews, appointments, patients, doctors, user_accounts CASCADE;
       INSERT INTO user_accounts (id, username, role) VALUES
         ('${PATIENT_ACCOUNT}', '9000000001', 'patient'), ('${OTHER_PATIENT_ACCOUNT}', '9000000002', 'patient'),
         ('${DOCTOR_ACCOUNT}', '9100000001', 'doctor'), ('${OTHER_DOCTOR_ACCOUNT}', '9100000002', 'doctor');
@@ -129,9 +126,9 @@ describe.skipIf(!ADMIN_URL)('Ratings & Reviews for patients and doctors', () => 
     expect((await rate(VISIT_BY_RECORD, 4)).status).toBe(409);
     expect((await rate(VISIT_OPEN, 4)).status).toBe(400);
 
-    // Filed under the doctor record, so the doctor's figures find both.
-    const { rows } = await db.query('SELECT DISTINCT doctor_id FROM doctor_reviews');
-    expect(rows).toEqual([{ doctor_id: DOCTOR }]);
+    // Filed under the doctor record and the patient's account, whichever ids the visits stored.
+    const { rows } = await db.query('SELECT DISTINCT doctor_id, patient_id FROM doctor_reviews');
+    expect(rows).toEqual([{ doctor_id: DOCTOR, patient_id: PATIENT_ACCOUNT }]);
   });
 
   it('refuses another patient', async () => {
@@ -159,8 +156,6 @@ describe.skipIf(!ADMIN_URL)('Ratings & Reviews for patients and doctors', () => 
     await rate(VISIT_BY_ACCOUNT, 5, { communication_rating: 4, review_comment: 'Very kind' });
     await rate(VISIT_BY_RECORD, 3, { communication_rating: 2 });
     await rate(VISIT_OTHER_DOCTOR, 1);
-    // A review stored under the doctor's account id by older code counts too; a hidden one does not.
-    await db.query(`UPDATE doctor_reviews SET doctor_id = '${DOCTOR_ACCOUNT}' WHERE appointment_id = '${VISIT_BY_RECORD}'`);
 
     const res = await as(DOCTOR_ACCOUNT).get('/api/doctor/reviews?paged=true&sortBy=rating&sortOrder=desc');
     expect(res.status).toBe(200);
@@ -186,14 +181,20 @@ describe.skipIf(!ADMIN_URL)('Ratings & Reviews for patients and doctors', () => 
     expect((await as(PATIENT_ACCOUNT).get('/api/doctor/reviews?paged=true')).status).toBe(403);
   });
 
-  it('lists a doctor’s public reviews, also those of patients without a login', async () => {
-    await rate(VISIT_BY_RECORD, 4);
-    await db.query(`UPDATE doctor_reviews SET patient_id = '${PATIENT}'`);
-    const res = await as(PATIENT_ACCOUNT).get(`/api/doctors/${DOCTOR}/reviews`);
+  it('lists a doctor’s public reviews with only public fields', async () => {
+    await rate(VISIT_BY_RECORD, 4, { review_comment: 'Good', waiting_time_rating: 3 });
+    const res = await as(OTHER_PATIENT_ACCOUNT).get(`/api/doctors/${DOCTOR}/reviews`);
     expect(res.status).toBe(200);
     expect(res.body.data.totalReviews).toBe(1);
     expect(res.body.data.reviews).toHaveLength(1);
-    expect(res.body.data.reviews[0].patient_name).toBe('Meena K.');
+    const [review] = res.body.data.reviews;
+    expect(Object.keys(review).sort()).toEqual([
+      'communication_rating', 'created_at', 'experience_rating', 'id', 'patient_name',
+      'professionalism_rating', 'rating', 'review_comment', 'satisfaction_rating', 'status',
+      'updated_at', 'waiting_time_rating',
+    ]);
+    expect(review).toMatchObject({ patient_name: 'Meena K.', rating: 4, review_comment: 'Good', waiting_time_rating: 3 });
+    expect(JSON.stringify(res.body)).not.toContain('Meena Kumar');
     expect((await as(PATIENT_ACCOUNT).get('/api/doctors/not-a-uuid/reviews')).status).toBe(404);
   });
 });

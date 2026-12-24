@@ -1,9 +1,11 @@
 import { pool } from '@/db/pool.js';
+
 import type {
   DoctorRatingSummaryItem,
   DoctorReview,
   DoctorReviewsSummary,
   ModerationAction,
+  PublicDoctorReview,
   ReviewModerationLog,
   ReviewRatingDistribution,
   ReviewStatus,
@@ -219,8 +221,8 @@ export const reviewsRepository = {
    */
   async getDoctorReviews(
     doctorId: string,
-    page: number = 1,
-    limit: number = 10,
+    page = 1,
+    limit = 10,
     sort: 'newest' | 'highest' | 'lowest' = 'newest',
   ): Promise<DoctorReviewsSummary> {
     const offset = (page - 1) * limit;
@@ -262,8 +264,6 @@ export const reviewsRepository = {
     const reviewsQuery = `
       SELECT 
         r.id,
-        r.appointment_id,
-        r.doctor_id,
         r.rating,
         r.review_comment,
         r.communication_rating,
@@ -284,10 +284,20 @@ export const reviewsRepository = {
     `;
     const { rows: reviewRows } = await pool.query(reviewsQuery, [doctorId, limit, offset]);
 
-    const formattedReviews: DoctorReview[] = reviewRows.map(r => ({
-      ...r,
+    // Built field by field, so the raw name and internal ids never reach the public.
+    const formattedReviews: PublicDoctorReview[] = reviewRows.map((r) => ({
+      id: r.id,
+      rating: r.rating,
+      review_comment: r.review_comment ?? null,
+      communication_rating: r.communication_rating ?? null,
+      experience_rating: r.experience_rating ?? null,
+      professionalism_rating: r.professionalism_rating ?? null,
+      waiting_time_rating: r.waiting_time_rating ?? null,
+      satisfaction_rating: r.satisfaction_rating ?? null,
       patient_name: maskPatientName(r.raw_patient_name),
-      status: 'ACTIVE' as ReviewStatus,
+      status: 'ACTIVE',
+      created_at: r.created_at,
+      updated_at: r.updated_at,
     }));
 
     const totalCount = Number(stats.total_reviews) || 0;
@@ -319,8 +329,8 @@ export const reviewsRepository = {
    */
   async getPatientReviews(
     patientUserAccountId: string,
-    page: number = 1,
-    limit: number = 20,
+    page = 1,
+    limit = 20,
   ): Promise<{ reviews: DoctorReview[]; totalCount: number; totalPages: number }> {
     const offset = (page - 1) * limit;
 

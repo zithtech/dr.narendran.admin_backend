@@ -1,6 +1,8 @@
 import pg from 'pg';
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 
+import type { supportService } from '@/modules/support/support.service.js';
+
 /**
  * Support agents come from User Accounts: active staff accounts whose role may work
  * support tickets (Roles & Permissions). Assigning a ticket notifies the new agent.
@@ -39,7 +41,7 @@ vi.mock('@/modules/rbac/rbac.service.js', () => ({
 describe.skipIf(!ADMIN_URL)('Support agents from User Accounts', () => {
   let server: pg.Client;
   let db: pg.Pool;
-  let support: typeof import('@/modules/support/support.service.js').supportService;
+  let support: typeof supportService;
 
   beforeAll(async () => {
     server = new pg.Client({ connectionString: ADMIN_URL });
@@ -150,6 +152,24 @@ describe.skipIf(!ADMIN_URL)('Support agents from User Accounts', () => {
       support.updateTicketProperties(TICKET, ACTOR, { assignedTo: RECEPTION }),
     ).rejects.toThrow(/cannot work support tickets/);
     expect(sendToUser).not.toHaveBeenCalled();
+  });
+
+  it('refuses a rollback that would drop assignments to user accounts', async () => {
+    const migration = await import('../../migrations/1805400000000_drop-support-ticket-assignee-fk.js');
+    const statements: string[] = [];
+    await migration.down({
+      sql: (q: string) => statements.push(q),
+      addConstraint: () => undefined,
+    } as unknown as Parameters<typeof migration.down>[0]);
+    const guard = statements[0]!;
+
+    await support.assignTicket(TICKET, ACTOR, DESK);
+    await expect(db.query(guard)).rejects.toThrow(/Cannot roll back: 1 support ticket/);
+    const { rows } = await db.query(`SELECT assigned_to FROM support_tickets WHERE id = $1`, [TICKET]);
+    expect(rows[0].assigned_to).toBe(DESK);
+
+    await support.assignTicket(TICKET, ACTOR, null);
+    await expect(db.query(guard)).resolves.toBeDefined();
   });
 
   it('keeps the name of a ticket assigned earlier to an admin_users login', async () => {

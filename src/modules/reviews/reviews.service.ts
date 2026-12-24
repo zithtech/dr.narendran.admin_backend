@@ -97,12 +97,17 @@ export const reviewsService = {
       throw new ConflictError('A review has already been submitted for this appointment.');
     }
 
-    // 5. Insert review into database
+    // 5. Insert review into database. doctor_reviews.patient_id is a user account, while the
+    // appointment may store the patient record id: file it under the patient's account.
+    const reviewPatientId = await this.reviewPatientAccountId(appointment.patient_id, patientUserId);
+    if (!reviewPatientId) {
+      throw new ValidationError('Reviews need a patient login account linked to this visit.');
+    }
     let createdReview: DoctorReview;
     try {
       createdReview = await reviewsRepository.createReview({
         appointmentId: appointment.id,
-        patientId: appointment.patient_id, // Authenticated patient ID from appointment
+        patientId: reviewPatientId,
         doctorId: appointment.review_doctor_id, // The doctor record behind the appointment
         rating: input.rating,
         reviewComment: input.review_comment,
@@ -123,7 +128,7 @@ export const reviewsService = {
     // 6. Asynchronously trigger notification without blocking review response
     void (async () => {
       try {
-        await notificationService.sendToUser(appointment.patient_id, {
+        await notificationService.sendToUser(reviewPatientId, {
           type: 'APPOINTMENT_REVIEW_SUBMITTED',
           title: 'Feedback Received',
           body: `Thank you for reviewing Dr. ${appointment.doctor_name || 'Narendran'}. Your feedback helps improve care quality.`,
@@ -162,8 +167,8 @@ export const reviewsService = {
    */
   async getPatientReviews(
     patientUserId: string,
-    page: number = 1,
-    limit: number = 20,
+    page = 1,
+    limit = 20,
   ): Promise<{ reviews: PatientReviewHistoryItem[]; totalCount: number; totalPages: number }> {
     const result = await reviewsRepository.getPatientReviews(patientUserId, page, limit);
 
@@ -353,6 +358,22 @@ export const reviewsService = {
    */
   async getDoctorRatingSummaries(doctorId?: string): Promise<DoctorRatingSummaryItem[]> {
     return reviewsRepository.getDoctorRatingSummaries(doctorId);
+  },
+
+  /**
+   * The user account a review is filed under: the signed-in patient's account, else the
+   * account linked to the appointment's patient record. Null when the visit has no account.
+   */
+  async reviewPatientAccountId(apptPatientId: string, userId: string): Promise<string | null> {
+    const { rows } = await pool.query<{ id: string }>(
+      `SELECT ua.id FROM user_accounts ua
+       WHERE ua.id = $2::uuid OR ua.id = $1::uuid
+          OR ua.id IN (SELECT p.user_account_id FROM patients p WHERE p.id = $1::uuid)
+       ORDER BY (ua.id = $2::uuid) DESC
+       LIMIT 1`,
+      [apptPatientId, userId],
+    );
+    return rows[0]?.id ?? null;
   },
 
   /**

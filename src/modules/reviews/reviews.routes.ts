@@ -120,3 +120,6 @@ reviewsRouter.get(
   reviewsController.getDoctorRatingSummaries,
 );
 reviewsRouter.use('/doctors', doctorReviewsRouter);
+// The signed-in doctor's own reviews. Personal data like My Profile: no module needed, and
+// the doctor comes from the session.
+reviewsRouter.get('/doctor/reviews', requireAuth, reviewsController.getMyDoctorReviews);

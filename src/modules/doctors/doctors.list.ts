@@ -44,20 +44,21 @@ export const DOCTOR_LIST_SELECT = `
   FROM doctors d
   LEFT JOIN hospitals h ON d.hospital_id = h.id
   LEFT JOIN hospital_branches b ON d.branch_id = b.id
-  LEFT JOIN (
+  -- Rows may be filed under the doctor record or the doctor's account id: one total per
+  -- doctor over both, so a doctor with rows under each still comes back once.
+  LEFT JOIN LATERAL (
     SELECT
-      doctor_id,
-      ROUND(AVG(rating)::numeric, 1) AS average_rating,
+      ROUND(AVG(rv.rating)::numeric, 1) AS average_rating,
       COUNT(*)::int AS total_reviews
-    FROM doctor_reviews
-    WHERE status = 'ACTIVE'
-    GROUP BY doctor_id
-  ) dr_stats ON (dr_stats.doctor_id = d.id OR dr_stats.doctor_id = d.user_account_id)
-  LEFT JOIN (
-    SELECT doctor_id, COUNT(*)::int as count
-    FROM doctor_locations
-    GROUP BY doctor_id
-  ) loc_stats ON (loc_stats.doctor_id = d.id OR loc_stats.doctor_id = d.user_account_id)`;
+    FROM doctor_reviews rv
+    WHERE rv.status = 'ACTIVE'
+      AND (rv.doctor_id = d.id OR (d.user_account_id IS NOT NULL AND rv.doctor_id = d.user_account_id))
+  ) dr_stats ON true
+  LEFT JOIN LATERAL (
+    SELECT COUNT(*)::int AS count
+    FROM doctor_locations dl
+    WHERE dl.doctor_id = d.id OR (d.user_account_id IS NOT NULL AND dl.doctor_id = d.user_account_id)
+  ) loc_stats ON true`;
 
 /** The API writes every name with the title. */
 const NAME = "CASE WHEN r.name LIKE 'Dr.%' THEN r.name ELSE 'Dr. ' || r.name END";

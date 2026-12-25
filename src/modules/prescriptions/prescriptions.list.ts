@@ -77,11 +77,40 @@ const MEDICINE_COUNT =
 const FOLLOW_UP_OPEN = `r.follow_up_date IS NOT NULL AND ${STATUS} = 'active'
   AND LOWER(COALESCE(r.follow_up_status, '')) <> 'completed'`;
 
-/** The Prescriptions table; `doctorId` limits it to one doctor. */
-export const prescriptionListSpec = (doctorId: string | null): PagedListSpec => ({
+/** Every id a patient's records may be filed under: patients id, login account, users id. */
+const patientKeys = (param: string) => `ARRAY(
+  SELECT ${param}::text
+  UNION SELECT px.id::text FROM patients px
+        WHERE px.id::text = ${param} OR px.user_account_id::text = ${param} OR px.user_id::text = ${param}
+  UNION SELECT px.user_account_id::text FROM patients px
+        WHERE (px.id::text = ${param} OR px.user_account_id::text = ${param} OR px.user_id::text = ${param})
+          AND px.user_account_id IS NOT NULL
+  UNION SELECT px.user_id::text FROM patients px
+        WHERE (px.id::text = ${param} OR px.user_account_id::text = ${param} OR px.user_id::text = ${param})
+          AND px.user_id IS NOT NULL
+)`;
+
+export interface PrescriptionListScope {
+  /** Limits the table to one doctor. */
+  doctorId: string | null;
+  /** One patient, by any of their ids (the `patient_id` or `user_id` query). */
+  patientId?: string | null | undefined;
+  /** One appointment. */
+  appointmentId?: string | null | undefined;
+}
+
+/** The Prescriptions table, narrowed like the unpaged list by doctor, patient and appointment. */
+export const prescriptionListSpec = ({
+  doctorId,
+  patientId = null,
+  appointmentId = null,
+}: PrescriptionListScope): PagedListSpec => ({
   base: `${PRESCRIPTION_LIST_SELECT}
-    WHERE ($1::text IS NULL OR p.doctor_id::text = $1)`,
-  params: [doctorId],
+    WHERE ($1::text IS NULL OR p.doctor_id::text = $1)
+      AND ($2::text IS NULL OR p.patient_id::text = ANY(${patientKeys('$2')})
+                            OR appt.patient_id::text = ANY(${patientKeys('$2')}))
+      AND ($3::text IS NULL OR p.appointment_id::text = $3)`,
+  params: [doctorId, patientId, appointmentId],
   search: [
     'r.id',
     NUMBER,

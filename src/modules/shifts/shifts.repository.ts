@@ -157,15 +157,8 @@ export async function deleteShift(tenantId: string, id: string): Promise<boolean
 // People (from the existing user tables; nothing hardcoded)
 // ----------------------------------------------------
 
-/**
- * Everyone shifts can be assigned to, in this tenant: doctors, hospital staff
- * (nurses, lab technicians, receptionists, ... as recorded in their profile)
- * and administrators. user_id is the id the person logs in with, which is the
- * id attendance records use.
- */
-export async function listDirectoryUsers(tenantId: string): Promise<DirectoryUser[]> {
-  const { rows } = await pool.query<DirectoryUser>(
-    `WITH people AS (
+/** The people of listDirectoryUsers, one row per user_id; $1 is the tenant. */
+export const DIRECTORY_USERS_SQL = `WITH people AS (
        SELECT COALESCE(d.user_account_id::text, d.id::text) AS user_id, d.id::text AS doctor_id, NULL::text AS staff_id,
               d.name, INITCAP(LOWER(COALESCE(NULLIF(ua.role, ''), 'Doctor'))) AS role, 'DOCTOR' AS user_type,
               NULLIF(d.specialization, '') AS department, d.branch_id::text AS branch_id, d.hospital_id::text AS hospital_id,
@@ -201,7 +194,17 @@ export async function listDirectoryUsers(tenantId: string): Promise<DirectoryUse
      FROM people p
      LEFT JOIN hospital_branches b ON b.id::text = p.branch_id
      WHERE p.user_id IS NOT NULL
-     ORDER BY p.user_id, p.src`,
+     ORDER BY p.user_id, p.src`;
+
+/**
+ * Everyone shifts can be assigned to, in this tenant: doctors, hospital staff
+ * (nurses, lab technicians, receptionists, ... as recorded in their profile)
+ * and administrators. user_id is the id the person logs in with, which is the
+ * id attendance records use.
+ */
+export async function listDirectoryUsers(tenantId: string): Promise<DirectoryUser[]> {
+  const { rows } = await pool.query<DirectoryUser>(
+    DIRECTORY_USERS_SQL,
     [tenantId]
   );
   return rows.sort((a, b) => a.name.localeCompare(b.name));

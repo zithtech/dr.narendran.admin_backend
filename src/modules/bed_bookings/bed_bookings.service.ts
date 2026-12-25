@@ -5,6 +5,7 @@ import {ConflictError, NotFoundError, ValidationError} from '@/http/errors.js';
 import {lockBed} from '@/modules/beds/beds.service.js';
 import {lockRoom} from '@/modules/rooms/rooms.service.js';
 import type {WardScope} from '@/modules/rooms/wardAccess.js';
+import {bookingListSpec} from '@/modules/rooms/wards.list.js';
 import {withTransaction} from '@/shared/services/transaction.helper.js';
 
 import type {
@@ -421,6 +422,11 @@ function assertAdmittedAlready(booking: LockedBooking, action: string) {
 
 export const bedBookingsService = {
   getBooking,
+
+  /** Every row of the scope, for the paged table. */
+  listSpec(scope: WardScope) {
+    return bookingListSpec(BOOKING_SELECT, [scope.tenantId, scope.branchId, null, null, null, null, null, null, null, null]);
+  },
 
   async listBookings(scope: WardScope, filters: BookingFilters) {
     const {rows} = await pool.query(BOOKING_SELECT, [

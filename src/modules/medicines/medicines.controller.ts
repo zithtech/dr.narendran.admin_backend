@@ -1,8 +1,11 @@
 import type { Request, Response } from 'express';
 import { NotFoundError } from '@/http/errors.js';
+import { sendPagedList, wantsPagedList } from '@/shared/index.js';
 import { doctorsService } from '../doctors/doctors.service.js';
 
 import * as aiService from './medicines.ai.service.js';
+import { medicineListSpec, packageListSpec } from './medicines.list.js';
+import { MEDICINE_LIST_SELECT, PACKAGE_LIST_SELECT } from './medicines.repository.js';
 import type {
   AiSearchMedicineInput,
   BulkImportInput,
@@ -44,9 +47,13 @@ export async function getMedicineById(
 
 export async function listMedicines(
   input: { query: ListMedicinesQuery },
-  _req: Request,
+  req: Request,
   res: Response
 ) {
+  if (wantsPagedList(req)) {
+    await sendPagedList(req, res, medicineListSpec(MEDICINE_LIST_SELECT));
+    return;
+  }
   const result = await service.listMedicines(input.query);
   res.status(200).json(result);
 }
@@ -115,6 +122,11 @@ export async function listPackages(
     doctorId = _req.query['doctor_id'];
   }
   
+  if (wantsPagedList(_req)) {
+    const select = `${PACKAGE_LIST_SELECT} WHERE ($1::text IS NULL OR p.doctor_id::text = $1 OR p.doctor_id IS NULL)`;
+    await sendPagedList(_req, res, packageListSpec(select, [doctorId]));
+    return;
+  }
   const packages = await service.listPackages(doctorId);
   res.status(200).json(packages);
 }

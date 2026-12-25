@@ -6,6 +6,7 @@ import { signStoredUrl } from '@/modules/s3/signStoredUrl.js';
 import { patientBackendDeliveryClient } from "./delivery.client.js";
 import type { DeliveryDetails } from "./delivery.types.js";
 import { orderNotificationService } from "./orderNotification.service.js";
+import { ORDER_LIST_SELECT } from "./orders.list.js";
 import type { ListOrdersQueryInput } from "./orders.schema.js";
 import type {
   ActingUserContext,
@@ -76,6 +77,36 @@ function normalizePaymentStatus(rawStatus: string | null | undefined): string {
   if (s === "refunded") return "refunded";
   if (s === "failed" || s === "user_dropped") return "failed";
   return "pending";
+}
+
+/** A row of ORDER_LIST_SELECT the way the admin app shows it. */
+export function formatOrder(r: any): OrderListItem {
+  const previewArr = Array.isArray(r.medicines_preview) ? r.medicines_preview : [];
+  const normStatus = normalizeStatus(r.status) || r.status || "placed";
+  const normPayStatus = normalizePaymentStatus(r.raw_payment_status);
+
+  return {
+    id: r.id,
+    order_number: r.order_number || r.id,
+    total_amount: parseFloat(r.total_amount) || 0,
+    medicine_cost: parseFloat(r.medicine_cost) || 0,
+    delivery_charge: parseFloat(r.delivery_charge) || 0,
+    status: normStatus,
+    payment_status: normPayStatus,
+    item_count: previewArr.length || 1,
+    medicines_preview: previewArr.join(", "),
+    delivery_address: r.delivery_address || "",
+    created_at: r.created_at ? new Date(r.created_at).toISOString() : new Date().toISOString(),
+    updated_at: r.updated_at ? new Date(r.updated_at).toISOString() : new Date().toISOString(),
+    patient: r.patient_id
+      ? {
+        id: r.patient_id,
+        name: r.patient_name || "Patient",
+        phone: r.patient_phone || "",
+        email: r.patient_email || "",
+      }
+      : null,
+  };
 }
 
 export class OrdersService {
@@ -291,42 +322,7 @@ export class OrdersService {
       // Query page items
       const queryParams = [...params, limit, offset];
       const listSql = `
-        SELECT 
-          po.id::text as id,
-          COALESCE(po.order_number, po.id::text) as order_number,
-          COALESCE(po.total_amount, 535)::numeric as total_amount,
-          COALESCE(po.medicine_cost, 520)::numeric as medicine_cost,
-          COALESCE(po.delivery_charge, 15)::numeric as delivery_charge,
-          LOWER(COALESCE(po.status, 'placed')) as status,
-          COALESCE(pay.status, po.payment_status, 'pending') as raw_payment_status,
-          COALESCE(po.delivery_address, '3/119 Chetpet Road, Adyar, Chennai - 600020') as delivery_address,
-          po.created_at,
-          COALESCE(po.updated_at, po.created_at) as updated_at,
-          p.id as patient_id,
-          p.name as patient_name,
-          p.phone as patient_phone,
-          p.email as patient_email,
-          COALESCE(
-            (
-              SELECT json_agg(
-                COALESCE(m.medicine_name, poi.medicine_name, 'Medicine')
-              )
-              FROM pharmacy_order_items poi
-              LEFT JOIN medicines m ON m.id = poi.medicine_id
-              WHERE poi.order_id::text = po.id::text
-            ),
-            '[]'::json
-          ) as medicines_preview
-        FROM pharmacy_orders po
-        LEFT JOIN patients p ON (p.id = po.patient_id OR p.user_account_id = po.user_id OR p.user_id = po.user_id)
-        LEFT JOIN LATERAL (
-          SELECT status 
-          FROM payments 
-          WHERE entity_type = 'PHARMACY_ORDER' 
-            AND (entity_id = po.id::text OR order_id = po.order_number)
-          ORDER BY created_at DESC 
-          LIMIT 1
-        ) pay ON true
+        ${ORDER_LIST_SELECT}
         ${whereSql}
         ORDER BY ${orderBySql}
         LIMIT $${paramIdx} OFFSET $${paramIdx + 1}
@@ -334,34 +330,7 @@ export class OrdersService {
 
       const listRes = await client.query(listSql, queryParams);
 
-      const orders: OrderListItem[] = listRes.rows.map((r: any) => {
-        const previewArr = Array.isArray(r.medicines_preview) ? r.medicines_preview : [];
-        const normStatus = normalizeStatus(r.status) || r.status || "placed";
-        const normPayStatus = normalizePaymentStatus(r.raw_payment_status);
-
-        return {
-          id: r.id,
-          order_number: r.order_number || r.id,
-          total_amount: parseFloat(r.total_amount) || 0,
-          medicine_cost: parseFloat(r.medicine_cost) || 0,
-          delivery_charge: parseFloat(r.delivery_charge) || 0,
-          status: normStatus,
-          payment_status: normPayStatus,
-          item_count: previewArr.length || 1,
-          medicines_preview: previewArr.join(", "),
-          delivery_address: r.delivery_address || "",
-          created_at: r.created_at ? new Date(r.created_at).toISOString() : new Date().toISOString(),
-          updated_at: r.updated_at ? new Date(r.updated_at).toISOString() : new Date().toISOString(),
-          patient: r.patient_id
-            ? {
-              id: r.patient_id,
-              name: r.patient_name || "Patient",
-              phone: r.patient_phone || "",
-              email: r.patient_email || "",
-            }
-            : null,
-        };
-      });
+      const orders = listRes.rows.map(formatOrder);
 
       const summary = await this.getSummaryMetrics();
 

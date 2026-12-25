@@ -79,7 +79,7 @@ export async function findPatientByPhoneNumber(
 
   const whereExclude = excludePatientId ? 'AND id != $2' : '';
   const sql = `
-    SELECT id, name, phone, patient_code
+    SELECT id, name, phone, COALESCE(patient_code, patient_id) AS patient_code
     FROM patients
     WHERE phone IS NOT NULL AND TRIM(phone) != ''
       AND (

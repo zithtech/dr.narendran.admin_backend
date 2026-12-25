@@ -57,14 +57,20 @@ export const doctorKeys = (p: string): string => `ARRAY(
 )`;
 
 /**
+ * The login account of a patient record `px`. Records from before `user_account_id` only have
+ * `user_id`; once an account is linked, that link alone says whose record it is.
+ */
+export const PATIENT_ACCOUNT_ID = `COALESCE(px.user_account_id, px.user_id)`;
+
+/**
  * The patient's name behind a review: its patient_id is a patients id or, from the app, the
  * login account id. Needs `r` for doctor_reviews; gives the column `patient_name_raw`.
  */
 export const REVIEW_PATIENT_JOIN = `
   LEFT JOIN LATERAL (
     SELECT px.name FROM patients px
-    WHERE px.id = r.patient_id OR px.user_account_id = r.patient_id
-    ORDER BY (px.id = r.patient_id) DESC
+    WHERE px.id = r.patient_id OR ${PATIENT_ACCOUNT_ID} = r.patient_id
+    ORDER BY (px.id = r.patient_id) DESC, (px.user_account_id IS NOT NULL) DESC, px.id
     LIMIT 1
   ) rp ON true
   LEFT JOIN user_accounts ru ON ru.id = r.patient_id`;
@@ -131,13 +137,12 @@ export const reviewsRepository = {
         d.name AS doctor_name,
         d.specialization AS doctor_specialty,
         d.profile_image_url AS doctor_image_url,
-        COALESCE(p.name, u.username, 'Patient') AS patient_name,
+        ${REVIEW_PATIENT_NAME} AS patient_name,
         a.scheduled_start AS appointment_date,
         a.token_number
       FROM doctor_reviews r
       JOIN doctors d ON r.doctor_id = d.id
-      JOIN user_accounts u ON r.patient_id = u.id
-      LEFT JOIN patients p ON (p.user_account_id = u.id OR p.id = u.id)
+      ${REVIEW_PATIENT_JOIN}
       JOIN appointments a ON r.appointment_id = a.id
       WHERE r.id = $1
       LIMIT 1;
@@ -338,8 +343,8 @@ export const reviewsRepository = {
       SELECT COUNT(*)::int AS total
       FROM doctor_reviews
       WHERE patient_id = $1
-         OR patient_id IN (SELECT user_account_id FROM patients WHERE id = $1)
-         OR patient_id IN (SELECT id FROM patients WHERE user_account_id = $1);
+         OR patient_id IN (SELECT ${PATIENT_ACCOUNT_ID} FROM patients px WHERE px.id = $1)
+         OR patient_id IN (SELECT px.id FROM patients px WHERE ${PATIENT_ACCOUNT_ID} = $1);
     `;
     const countRes = await pool.query(countQuery, [patientUserAccountId]);
     const totalCount = countRes.rows[0]?.total || 0;
@@ -362,8 +367,8 @@ export const reviewsRepository = {
       ) d ON true
       LEFT JOIN appointments a ON r.appointment_id = a.id
       WHERE r.patient_id = $1
-         OR r.patient_id IN (SELECT user_account_id FROM patients WHERE id = $1)
-         OR r.patient_id IN (SELECT id FROM patients WHERE user_account_id = $1)
+         OR r.patient_id IN (SELECT ${PATIENT_ACCOUNT_ID} FROM patients px WHERE px.id = $1)
+         OR r.patient_id IN (SELECT px.id FROM patients px WHERE ${PATIENT_ACCOUNT_ID} = $1)
       ORDER BY r.created_at DESC
       LIMIT $2 OFFSET $3;
     `;
@@ -411,7 +416,7 @@ export const reviewsRepository = {
     if (search && search.trim().length > 0) {
       conditions.push(`(
         d.name ILIKE $${idx}
-        OR COALESCE(p.name, u.username) ILIKE $${idx}
+        OR ${REVIEW_PATIENT_NAME} ILIKE $${idx}
         OR r.appointment_id::text ILIKE $${idx}
         OR r.review_comment ILIKE $${idx}
       )`);
@@ -425,8 +430,7 @@ export const reviewsRepository = {
       SELECT COUNT(*)::int AS total
       FROM doctor_reviews r
       JOIN doctors d ON r.doctor_id = d.id
-      JOIN user_accounts u ON r.patient_id = u.id
-      LEFT JOIN patients p ON (p.user_account_id = u.id OR p.id = u.id)
+      ${REVIEW_PATIENT_JOIN}
       WHERE ${whereClause};
     `;
     const countRes = await pool.query(countQuery, values);
@@ -438,13 +442,12 @@ export const reviewsRepository = {
         d.name AS doctor_name,
         d.specialization AS doctor_specialty,
         d.profile_image_url AS doctor_image_url,
-        COALESCE(p.name, u.username, 'Patient') AS patient_name,
+        ${REVIEW_PATIENT_NAME} AS patient_name,
         a.scheduled_start AS appointment_date,
         a.token_number
       FROM doctor_reviews r
       JOIN doctors d ON r.doctor_id = d.id
-      JOIN user_accounts u ON r.patient_id = u.id
-      LEFT JOIN patients p ON (p.user_account_id = u.id OR p.id = u.id)
+      ${REVIEW_PATIENT_JOIN}
       JOIN appointments a ON r.appointment_id = a.id
       WHERE ${whereClause}
       ORDER BY r.created_at DESC

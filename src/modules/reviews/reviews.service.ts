@@ -12,6 +12,7 @@ import { NotificationType } from '@/modules/notifications/notification.types.js'
 
 import {
   type AdminReviewsFilterParams,
+  PATIENT_ACCOUNT_ID,
   reviewsRepository,
 } from './reviews.repository.js';
 import type {
@@ -368,7 +369,7 @@ export const reviewsService = {
     const { rows } = await pool.query<{ id: string }>(
       `SELECT ua.id FROM user_accounts ua
        WHERE ua.id = $2::uuid OR ua.id = $1::uuid
-          OR ua.id IN (SELECT p.user_account_id FROM patients p WHERE p.id = $1::uuid)
+          OR ua.id IN (SELECT ${PATIENT_ACCOUNT_ID} FROM patients px WHERE px.id = $1::uuid)
        ORDER BY (ua.id = $2::uuid) DESC
        LIMIT 1`,
       [apptPatientId, userId],
@@ -382,7 +383,8 @@ export const reviewsService = {
   async checkPatientOwnership(apptPatientId: string, userId: string): Promise<boolean> {
     if (apptPatientId === userId) return true;
     const { rows } = await pool.query(
-      `SELECT 1 FROM patients WHERE (id = $1 AND user_account_id = $2) OR (user_account_id = $1 AND id = $2)`,
+      `SELECT 1 FROM patients px
+       WHERE (px.id = $1 AND ${PATIENT_ACCOUNT_ID} = $2) OR (${PATIENT_ACCOUNT_ID} = $1 AND px.id = $2)`,
       [apptPatientId, userId],
     );
     return rows.length > 0;

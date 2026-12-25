@@ -138,6 +138,30 @@ describe.skipIf(!ADMIN_URL)('Ratings & Reviews for patients and doctors', () => 
     expect(res.status).toBe(403);
   });
 
+  it('accepts a patient record linked only by the older user_id', async () => {
+    await db.query(`UPDATE patients SET user_account_id = NULL, user_id = '${PATIENT_ACCOUNT}' WHERE id = '${PATIENT}'`);
+    const eligible = await as(PATIENT_ACCOUNT).get(`/api/patient/reviews/eligibility/${VISIT_BY_RECORD}`);
+    expect(eligible.body.data).toMatchObject({ eligible: true });
+    expect((await rate(VISIT_BY_RECORD, 4)).status).toBe(201);
+    const { rows } = await db.query('SELECT patient_id FROM doctor_reviews');
+    expect(rows).toEqual([{ patient_id: PATIENT_ACCOUNT }]);
+
+    const { reviewsService } = await import('@/modules/reviews/reviews.service.js');
+    const listed = await reviewsService.getAdminReviews({ page: 1, limit: 10, search: 'Meena' });
+    expect(listed.reviews).toEqual([expect.objectContaining({ patient_name: 'Meena Kumar' })]);
+    expect(listed.totalCount).toBe(1);
+    expect((await as(PATIENT_ACCOUNT).get('/api/patient/reviews')).body.data).toHaveLength(1);
+  });
+
+  it('ignores an old user_id once the record is linked to another account', async () => {
+    await db.query(`UPDATE patients SET user_id = '${OTHER_PATIENT_ACCOUNT}' WHERE id = '${PATIENT}'`);
+    const res = await as(OTHER_PATIENT_ACCOUNT)
+      .post('/api/patient/reviews')
+      .send({ appointment_id: VISIT_BY_RECORD, rating: 1 });
+    expect(res.status).toBe(403);
+    expect((await rate(VISIT_BY_RECORD, 5)).status).toBe(201);
+  });
+
   it('shows the review on the patient’s appointments and in My Reviews', async () => {
     await rate(VISIT_BY_RECORD, 4);
     // The service behind GET /api/patient-portal/appointments (its route also checks RBAC).

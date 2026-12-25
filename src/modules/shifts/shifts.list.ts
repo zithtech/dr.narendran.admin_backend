@@ -1,7 +1,7 @@
 import { countDistinct, countWhere, type PagedArraySpec, type PagedListSpec, textSort } from '@/shared/index.js';
 
 import { DIRECTORY_USERS_SQL } from './shifts.repository.js';
-import { normalizeAssignment } from './shifts.resolver.js';
+import { effectiveType, normalizeAssignment } from './shifts.resolver.js';
 import type { listAssignmentHistory, listPeople } from './shifts.service.js';
 import type { Shift } from './shifts.types.js';
 
@@ -82,20 +82,23 @@ export const peopleListSpec: PagedArraySpec<PersonToday> = {
 
 export type AssignmentRecord = Awaited<ReturnType<typeof listAssignmentHistory>>[number];
 
-const TYPE = `COALESCE(r.assignment_type, CASE WHEN r.specific_date IS NOT NULL THEN 'DAILY'
+// Like effectiveType: an empty type is read by the row's shape, as a missing one is.
+const TYPE = `COALESCE(NULLIF(r.assignment_type, ''), CASE WHEN r.specific_date IS NOT NULL THEN 'DAILY'
   WHEN r.day_of_week IS NOT NULL THEN 'WEEKLY' ELSE 'DATE_RANGE' END)`;
-const ROLE = 'COALESCE(r.user_role, r._directory_role)';
+const ROLE = 'COALESCE(r.user_role, r.directory_role)';
 const ACTIVE = "r.status = 'ACTIVE'";
 
 /**
  * The History tab, filtered, counted and paged in SQL. $1 is the tenant. The rows
  * carry what listAssignmentHistory adds: names from the directory, the effective type.
+ * `directory_role` has no leading "_": runPagedList drops such columns before
+ * toAssignmentRecords, which falls back to it, sees the rows.
  */
 export const assignmentListSpec = (tenantId: string): PagedListSpec => ({
   base: `
     WITH directory AS (${DIRECTORY_USERS_SQL})
     SELECT a.*, s.name AS shift_name, s.code AS shift_code, s.color_code,
-           COALESCE(u.name, 'Unknown user') AS user_name, u.role AS _directory_role,
+           COALESCE(u.name, 'Unknown user') AS user_name, u.role AS directory_role,
            u.branch_name, ab.name AS assigned_by_name, cb.name AS cancelled_by_name
     FROM user_shift_assignments a
     LEFT JOIN attendance_shifts s ON s.id = a.shift_id
@@ -135,17 +138,16 @@ export function toAssignmentRecords(
   rows: Record<string, unknown>[],
   shiftNames: Map<string, { name: string; code: string | null }>,
 ): AssignmentRecord[] {
-  return rows.map((row) => {
+  return rows.map(({ directory_role: directoryRole, ...row }) => {
     const a = normalizeAssignment(row);
-    const type = a.assignment_type ?? (a.specific_date ? 'DAILY' : a.day_of_week !== null ? 'WEEKLY' : 'DATE_RANGE');
     return {
       ...a,
       shift_name: (row['shift_name'] as string | null) ?? null,
       shift_code: (row['shift_code'] as string | null) ?? null,
       color_code: (row['color_code'] as string | null) ?? null,
-      assignment_type: type,
+      assignment_type: effectiveType(a),
       user_name: String(row['user_name']),
-      user_role: a.user_role ?? (row['_directory_role'] as string | null) ?? null,
+      user_role: a.user_role ?? (directoryRole as string | null | undefined) ?? null,
       branch_name: (row['branch_name'] as string | null) ?? null,
       assigned_by_name: (row['assigned_by_name'] as string | null) ?? null,
       cancelled_by_name: (row['cancelled_by_name'] as string | null) ?? null,

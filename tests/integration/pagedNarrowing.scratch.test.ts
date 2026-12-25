@@ -100,7 +100,11 @@ describe.skipIf(!ADMIN_URL)('Paged lists narrow and count in SQL', () => {
                CASE WHEN n % 3 = 0 THEN 'CANCELLED' ELSE 'ACTIVE' END, now() - (n || ' minutes')::interval
         FROM generate_series(1, 30) n, LATERAL (SELECT DATE '2026-12-01' + n AS d) x;
     `);
-  });
+    // Loaded here: the first import of a module can take longer than one test may.
+    await import('@/modules/prescriptions/prescriptions.controller.js');
+    await import('@/modules/doctors/doctors.service.js');
+    await import('@/modules/shifts/shifts.list.js');
+  }, 60_000);
 
   afterAll(async () => {
     vi.unstubAllEnvs();
@@ -129,6 +133,22 @@ describe.skipIf(!ADMIN_URL)('Paged lists narrow and count in SQL', () => {
     expect(both.meta.total).toBe(0);
   });
 
+  it('ignores blank patient and appointment parameters, like the unpaged list', async () => {
+    const { PrescriptionsController } = await import('@/modules/prescriptions/prescriptions.controller.js');
+    const { prescriptionsService } = await import('@/modules/prescriptions/prescriptions.service.js');
+    vi.spyOn(prescriptionsService, 'completePrescriptions').mockImplementation((_, rows) =>
+      Promise.resolve(rows as never),
+    );
+    const totalFor = async (params: object) => {
+      const json = vi.fn();
+      const res = { json, status: vi.fn().mockReturnThis() };
+      await PrescriptionsController.getAll({ query: { paged: 'true', ...params } } as never, res as never);
+      return (json.mock.calls[0]![0] as { meta: { total: number } }).meta.total;
+    };
+    expect(await totalFor({ patient_id: '', user_id: ' ', appointment_id: '' })).toBe(4);
+    expect(await totalFor({ patient_id: '', user_id: PATIENT_ACCOUNT })).toBe(3);
+  });
+
   it('lists a doctor once, with reviews and locations under both ids counted', async () => {
     const { doctorListSpec } = await import('@/modules/doctors/doctors.list.js');
     const res = await run(doctorListSpec, query() as never);
@@ -138,6 +158,18 @@ describe.skipIf(!ADMIN_URL)('Paged lists narrow and count in SQL', () => {
     expect(Number(res.rows[0]!['average_rating'])).toBe(4);
   });
 
+  it('gives one doctor the same figures, by either id', async () => {
+    const { doctorsService } = await import('@/modules/doctors/doctors.service.js');
+    vi.spyOn(
+      doctorsService as unknown as { fetchHospitalsForDoctors: () => Promise<Map<string, never[]>> },
+      'fetchHospitalsForDoctors',
+    ).mockResolvedValue(new Map());
+    for (const id of [DOCTOR, DOCTOR_ACCOUNT]) {
+      const doctor = await doctorsService.getDoctorById(id);
+      expect(doctor).toMatchObject({ id: DOCTOR, rating: '4.0', reviews: '2', locations_count: 2 });
+    }
+  });
+
   it('pages shift history in SQL, with figures over every row', async () => {
     const { assignmentListSpec, toAssignmentRecords } = await import('@/modules/shifts/shifts.list.js');
     const page2 = await run(assignmentListSpec(TENANT), query({ page: 2, limit: 10 }) as never);
@@ -145,7 +177,11 @@ describe.skipIf(!ADMIN_URL)('Paged lists narrow and count in SQL', () => {
     expect(page2.meta.total).toBe(30);
     expect(page2.meta.stats).toMatchObject({ people: 1 });
     const records = toAssignmentRecords(page2.rows, new Map([[SHIFT, { name: 'Morning', code: 'MOR' }]]));
-    expect(records[0]).toMatchObject({ user_name: 'Asha', assignment_type: 'DAILY', shift_name: 'Morning' });
+    // The rows store no role, so it comes from the directory, as in listAssignmentHistory.
+    expect(records[0]).toMatchObject({
+      user_name: 'Asha', user_role: 'Doctor', assignment_type: 'DAILY', shift_name: 'Morning',
+    });
+    expect(records[0]).not.toHaveProperty('directory_role');
 
     const cancelled = await run(assignmentListSpec(TENANT), query({ filters: { status: ['CANCELLED'] } }) as never);
     expect(cancelled.meta.total).toBe(10);

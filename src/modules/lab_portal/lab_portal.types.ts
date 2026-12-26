@@ -18,6 +18,8 @@ export interface LabPortalAuthPayload {
   username: string;
   email: string;
   type: 'LAB_PORTAL_CLIENT';
+  /** Fingerprint of the password the session was opened with (see passwordVersion.ts). */
+  pv?: string;
 }
 
 export interface AuthenticatedLabRequest extends Request {

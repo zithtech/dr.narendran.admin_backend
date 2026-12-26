@@ -215,6 +215,24 @@ export function resolveEmailLinkBaseUrl(context?: PortalUrlContext): string {
   return resolveAppBaseUrl({ requestOrigin: context?.requestOrigin });
 }
 
+/**
+ * Base URL for Client Portal links sent by email that carry a secret (the client
+ * password-reset token). Same rule as resolveEmailLinkBaseUrl, except that when the
+ * browser's Origin is not usable, CLIENT_PORTAL_BASE_URL wins over the admin app URL,
+ * for a Client Portal that is served from its own domain.
+ */
+export function resolveClientPortalEmailLinkBaseUrl(context?: PortalUrlContext): string {
+  const requestOrigin = normalizeHttpOrigin(context?.requestOrigin);
+  if (requestOrigin && isAllowedLinkOrigin(requestOrigin)) {
+    return requestOrigin;
+  }
+  const configured = normalizeHttpOrigin(env.CLIENT_PORTAL_BASE_URL);
+  if (configured) {
+    return configured;
+  }
+  return resolveAppBaseUrl({});
+}
+
 export function resolveClientPortalBaseUrl(context?: PortalUrlContext): string {
   return resolveAppBaseUrl(context);
 }

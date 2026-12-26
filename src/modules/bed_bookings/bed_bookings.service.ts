@@ -520,8 +520,9 @@ export const bedBookingsService = {
               data.bed_id,
             )
           : null;
-      if (!place) await assertBranch(client, scope, data.branch_id);
       const branchId = place?.room.branch_id ?? data.branch_id;
+      // Also for a chosen bed: an inactive branch can be open on screen for its last patients.
+      await assertBranch(client, scope, branchId);
       await assertPatient(client, scope, data.patient_id, branchId);
       await assertDoctor(client, scope, data.attending_doctor_id, branchId);
       await assertNurse(client, scope, data.assigned_nurse_id, branchId);

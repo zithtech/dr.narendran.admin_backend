@@ -36,6 +36,36 @@ export const labEmailSchema = z
     { message: 'Please enter a valid email address' },
   );
 
+const GOOGLE_HOST = /^(?:www\.|maps\.)?google\.(?:com|[a-z]{2}|com?\.[a-z]{2})$/;
+
+/**
+ * A Google Maps address: a google.* page under /maps, maps.google.*, or one of
+ * Google's "Share" short links (maps.app.goo.gl, goo.gl/maps).
+ */
+export function isGoogleMapsUrl(value: string): boolean {
+  if (!/^https?:\/\/\S+$/i.test(value) || !URL.canParse(value)) return false;
+  const url = new URL(value);
+  if (url.username || url.password || url.port) return false;
+  const host = url.hostname.toLowerCase();
+  if (host === 'maps.app.goo.gl') return true;
+  if (host === 'goo.gl') return url.pathname.startsWith('/maps');
+  if (!GOOGLE_HOST.test(host)) return false;
+  return host.startsWith('maps.') || url.pathname === '/maps' || url.pathname.startsWith('/maps/');
+}
+
+export const labMapLinkSchema = z
+  .union([
+    z
+      .string()
+      .trim()
+      .max(2048, 'Google Maps link cannot exceed 2048 characters')
+      .refine((val) => !val || isGoogleMapsUrl(val), {
+        message: 'Enter a valid Google Maps link (https://maps.google.com/… or https://maps.app.goo.gl/…)',
+      }),
+    z.null(),
+  ])
+  .optional();
+
 export const labSchema = z.object({
   name: z
     .string()
@@ -85,7 +115,7 @@ export const labSchema = z.object({
       },
       { message: 'Pincode must be between 5 and 10 numeric digits' },
     ),
-  map_link: z.string().trim().url('Must be a valid URL').nullable().optional().or(z.literal('')),
+  map_link: labMapLinkSchema,
   start_time: z.string().trim().nullable().optional().or(z.literal('')),
   end_time: z.string().trim().nullable().optional().or(z.literal('')),
   status: z.enum(['ACTIVE', 'INACTIVE']),
@@ -93,4 +123,45 @@ export const labSchema = z.object({
 });
 
 export type LabInput = z.infer<typeof labSchema>;
+
+const labTimeSchema = (label: string) =>
+  z
+    .union([
+      z
+        .string()
+        .trim()
+        .regex(/^(?:(?:[01]\d|2[0-3]):[0-5]\d(?::[0-5]\d)?)?$/, `${label} must be a valid time (HH:MM)`),
+      z.null(),
+    ])
+    .optional();
+
+/**
+ * What a lab may change in its own profile (PUT /lab-portal/profile): the rules
+ * of the admin form, and opening hours that are both set (or both blank) with
+ * the closing time after the opening time.
+ */
+export const labProfileSchema = labSchema
+  .omit({ status: true, services: true })
+  .extend({
+    start_time: labTimeSchema('Opening time'),
+    end_time: labTimeSchema('Closing time'),
+    contact_visibility: z.boolean().optional(),
+  })
+  .superRefine((data, ctx) => {
+    const start = (data.start_time ?? '').slice(0, 5);
+    const end = (data.end_time ?? '').slice(0, 5);
+    if (start && !end) {
+      ctx.addIssue({ code: 'custom', path: ['end_time'], message: 'Set a closing time as well' });
+    } else if (end && !start) {
+      ctx.addIssue({ code: 'custom', path: ['start_time'], message: 'Set an opening time as well' });
+    } else if (start && end && end <= start) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['end_time'],
+        message: 'Closing time must be later than opening time',
+      });
+    }
+  });
+
+export type LabProfileInput = z.infer<typeof labProfileSchema>;
 

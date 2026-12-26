@@ -2,6 +2,31 @@ import path from 'node:path';
 
 import { pool } from '@/db/pool.js';
 import { s3Service } from '@/modules/s3/s3.service.js';
+import { signStoredUrl, storageKeyFromUrl } from '@/modules/s3/signStoredUrl.js';
+
+/** Where uploaded logos are stored (see uploadLogo). */
+const LOGO_KEY_PREFIX = 'branding/';
+
+/**
+ * A link the (signed-out) login pages can load the logo from, or '' for the default logo.
+ *
+ * A logo in our storage gets a short-lived signed link, but only from the branding
+ * folder: logo_url can also be set by hand (PUT /settings/profile), and this endpoint
+ * is public, so it must never sign some other stored file (a lab report, say).
+ * An outside https image is returned as it is.
+ */
+export async function publicLogoDisplayUrl(stored: string): Promise<string> {
+  const url = stored.trim();
+  if (!url) return '';
+  if (url.toLowerCase().startsWith('data:image/')) return url;
+  const key = storageKeyFromUrl(url);
+  if (key) {
+    if (!key.startsWith(LOGO_KEY_PREFIX) || key.includes('..')) return '';
+    const signed = await signStoredUrl(url);
+    return signed && signed !== url ? signed : '';
+  }
+  return url.toLowerCase().startsWith('https://') ? url : '';
+}
 
 export class SettingsService {
   async getPublicBranding() {
@@ -14,11 +39,15 @@ export class SettingsService {
       for (const row of settingsRes.rows) {
         settingsMap[row.key] = row.value;
       }
+      const logoUrl = settingsMap['logo_url'] || '';
       return {
         firstName: settingsMap['first_name'] || '',
         lastName: settingsMap['last_name'] || '',
         fullName: settingsMap['admin_full_name'] || '',
-        logoUrl: settingsMap['logo_url'] || '',
+        logoUrl,
+        // The login pages have no session, so they cannot load the logo through the
+        // authenticated image proxy: they get a short-lived link instead.
+        logoDisplayUrl: await publicLogoDisplayUrl(logoUrl),
       };
     } finally {
       client.release();
@@ -40,7 +69,11 @@ export class SettingsService {
       let lastName = settingsMap['last_name'] || '';
       let email = settingsMap['admin_email'] || '';
       let role = settingsMap['admin_role'] || 'SUPER_ADMIN';
-      let logoUrl = settingsMap['logo_url'] || '';
+      // The logo is the hospital's, the one active in Settings (app_settings.logo_url):
+      // the same in the side navigation, the login pages and everywhere else. A logo
+      // saved on a user's own row (admin_users / user_accounts / master_admin_users
+      // .logo_url) is not used: it went stale whenever another user changed the logo.
+      const logoUrl = settingsMap['logo_url'] || '';
 
       // 2. If userId is provided, look up specific user profile to override or supplement
       if (userId) {
@@ -62,7 +95,6 @@ export class SettingsService {
               firstName = parts[0] || '';
               lastName = parts.slice(1).join(' ') || '';
             }
-            if (u.logo_url) logoUrl = u.logo_url;
           }
         } catch (_err) {
           // ignore
@@ -82,7 +114,6 @@ export class SettingsService {
               role = u.role || role;
               if (u.first_name) firstName = u.first_name;
               if (u.last_name) lastName = u.last_name;
-              if (u.logo_url) logoUrl = u.logo_url;
             }
           } catch (_err) {
             // ignore
@@ -108,7 +139,6 @@ export class SettingsService {
                 firstName = parts[0] || '';
                 lastName = parts.slice(1).join(' ') || '';
               }
-              if (u.logo_url) logoUrl = u.logo_url;
             }
           } catch (_err) {
             // ignore
@@ -359,6 +389,7 @@ export class SettingsService {
       message: 'Logo uploaded and stored in S3 bucket successfully',
     };
   }
+
 }
 
 export const settingsService = new SettingsService();

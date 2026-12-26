@@ -77,11 +77,14 @@ describe('Own attendance needs an RBAC permission', () => {
     expect(await regularize()).toBe(201);
   });
 
-  it('ignores a Doctor Attendance row: that module is no longer in the role editor', async () => {
+  it('a role still on Doctor Attendance keeps its own attendance, and gets nobody else’s', async () => {
     state.rows = [{ module_slug: 'DOCTOR_ATTENDANCE', can_read: true, can_create: true }];
-    for (const path of READS) expect(await read(path)).toBe(403);
-    expect(await punch()).toBe(403);
-    expect(service.punch).not.toHaveBeenCalled();
+    for (const path of READS) expect(await read(path)).toBe(200);
+    expect(await punch()).toBe(200);
+    for (const path of ['records', 'dashboard', 'shifts', 'regularizations', 'export']) {
+      expect(await read(`admin/${path}`)).toBe(403);
+    }
+    expect((await request(app).post('/attendance/admin/manual-entry').send({})).status).toBe(403);
   });
 
   it('registers DASHBOARD once, so a role can be granted it', () => {

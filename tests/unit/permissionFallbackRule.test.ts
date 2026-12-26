@@ -58,7 +58,7 @@ const off = (module_slug: string) => ({ module_slug });
 
 beforeEach(() => grant());
 
-describe('own attendance follows Attendance & Shifts (ATTENDANCE) alone', () => {
+describe('own attendance follows Attendance & Shifts (ATTENDANCE), else Doctor Attendance', () => {
   it('is open to an Attendance role with Create', async () => {
     grant({ module_slug: 'ATTENDANCE', can_read: true, can_create: true });
     expect(await ownAttendance()).toEqual([200, 200]);
@@ -69,9 +69,11 @@ describe('own attendance follows Attendance & Shifts (ATTENDANCE) alone', () => 
     expect(await ownAttendance()).toEqual([200, 403]);
   });
 
-  it('is not opened by a Doctor Attendance row, which the role editor no longer shows', async () => {
+  it('stays open to a role saved with Doctor Attendance, which the role editor no longer shows', async () => {
     grant({ module_slug: 'DOCTOR_ATTENDANCE', can_read: true, can_create: true });
-    expect(await ownAttendance()).toEqual([403, 403]);
+    expect(await ownAttendance()).toEqual([200, 200]);
+    grant(off('ATTENDANCE'), { module_slug: 'DOCTOR_ATTENDANCE', can_read: true });
+    expect(await ownAttendance()).toEqual([200, 403]);
   });
 
   it('is not closed by an all-off Doctor Attendance row (older role saves)', async () => {

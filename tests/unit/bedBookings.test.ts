@@ -103,6 +103,7 @@ const LOCK_ROOM = 'FOR UPDATE OF r';
 const LOCK_BED = 'SELECT d.id, d.branch_id, d.room_id, d.status';
 const LOCK_BOOKING = 'SELECT id, branch_id, patient_id, room_id, bed_id';
 const GET_BOOKING = 'FROM bed_bookings k';
+const ACTIVE_BRANCH = 'SELECT 1 FROM hospital_branches';
 const ROOM_BEDS = 'AS max_row';
 const PATIENT_CHECK = 'AS same_hospital';
 const LOCK_BED_TYPE =
@@ -463,6 +464,7 @@ describe('rooms', () => {
 
   it('is locked after its ward, as everywhere: ward, then room, then bed', async () => {
     db.replies = [
+      [ACTIVE_BRANCH, [{}]],
       [LOCK_ROOM, [room()]],
       [LOCK_BED, [bed()]],
       [PATIENT_CHECK, [{same_hospital: true}]],
@@ -857,6 +859,7 @@ describe('admission', () => {
   });
   const freeBed = () =>
     [
+      [ACTIVE_BRANCH, [{}]],
       [LOCK_ROOM, [room()]],
       [LOCK_BED, [bed()]],
       [PATIENT_CHECK, [{same_hospital: true}]],
@@ -876,9 +879,29 @@ describe('admission', () => {
     ]);
   });
 
+  it('is refused in an inactive branch, also with a free bed chosen', async () => {
+    db.replies = freeBed().filter(([sql]) => sql !== ACTIVE_BRANCH);
+    await expect(
+      bedBookingsService.createBooking(scope, admit),
+    ).rejects.toThrow('active branch');
+    expect(ran('INSERT INTO bed_bookings')).toBe(false);
+  });
+
+  it('lists inactive branches only when asked for those with admitted patients', async () => {
+    await roomsService.listBranches(scope, HOSPITAL);
+    await roomsService.listBranches(scope, undefined, true);
+    const lists = db.calls.filter(({sql}) => sql.includes('AS hospital_name'));
+    expect(lists.map(({params}) => params)).toEqual([
+      [TENANT, null, HOSPITAL, false],
+      [TENANT, null, null, true],
+    ]);
+  });
+
   it('refuses a patient registered with another hospital', async () => {
-    db.replies = [...freeBed(), [PATIENT_CHECK, [{same_hospital: false}]]];
-    db.replies.splice(2, 1);
+    db.replies = [
+      [PATIENT_CHECK, [{same_hospital: false}]],
+      ...freeBed().filter(([sql]) => sql !== PATIENT_CHECK),
+    ];
     await expect(
       bedBookingsService.createBooking(scope, admit),
     ).rejects.toThrow('registered with another hospital');
@@ -1017,6 +1040,7 @@ describe('admission', () => {
     db.replies = [
       [LOCK_ROOM, [room({status: 'Inactive'})]],
       [LOCK_BED, [bed()]],
+      [ACTIVE_BRANCH, [{}]],
     ];
     await expect(
       bedBookingsService.createBooking(scope, admit),

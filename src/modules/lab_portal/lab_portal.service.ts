@@ -12,6 +12,7 @@ import {
   ValidationError,
 } from '@/http/errors.js';
 import { toMobile } from '@/lib/phone.js';
+import { passwordVersionOf } from '@/modules/auth/passwordVersion.js';
 import { uploadDocumentToS3 } from '@/modules/medical_records/medicalRecords.service.js';
 import { notifyLabReportUploaded } from '@/modules/notifications/labReportNotifications.js';
 import { s3Service } from '@/modules/s3/s3.service.js';
@@ -28,6 +29,72 @@ const transporter = nodemailer.createTransport({
     pass: process.env['SYSTEM_APP_PASSWORD'],
   },
 });
+
+const MOBILE = (column: string) => `RIGHT(REGEXP_REPLACE(${column}, '[^0-9]', '', 'g'), 10)`;
+
+/**
+ * Whose test a prescribed test ($1) is, compared with a patient ($2). Prescriptions name
+ * the patient by the patient id or by a login id, on the test, the prescription or its
+ * appointment; one booked by phone may name no patient at all, only a number.
+ */
+const LAB_TEST_OWNER_SQL = `
+  SELECT plt.test_name,
+         EXISTS (
+           SELECT 1 FROM UNNEST(link.ids) AS linked(id)
+            WHERE linked.id IN ($2::text, target.user_account_id::text, target.user_id::text)
+         ) AS is_own,
+         EXISTS (
+           SELECT 1 FROM patients pt
+            WHERE pt.id::text = ANY(link.ids)
+               OR pt.user_account_id::text = ANY(link.ids)
+               OR pt.user_id::text = ANY(link.ids)
+         ) AS has_patient,
+         ${MOBILE('appt.patient_phone')} AS booked_mobile,
+         ${MOBILE('target.phone')} AS patient_mobile
+    FROM prescription_lab_tests plt
+    LEFT JOIN prescriptions p ON p.id::text = plt.prescription_id::text
+    LEFT JOIN appointments appt ON appt.id::text = p.appointment_id::text
+    LEFT JOIN patients target ON target.id::text = $2::text
+   CROSS JOIN LATERAL (
+     SELECT ARRAY[plt.patient_id::text, p.patient_id::text, appt.patient_id::text] AS ids
+   ) link
+   WHERE plt.id::text = $1::text`;
+
+interface LabTestOwner {
+  is_own: boolean;
+  has_patient: boolean;
+  booked_mobile: string | null;
+  patient_mobile: string | null;
+}
+
+/**
+ * True when the test is known to be someone else's. The phone decides only when no patient
+ * is named: a family can share one number. A test that says nothing about its patient passes.
+ */
+function isAnotherPatientsTest(test: LabTestOwner): boolean {
+  if (test.is_own) return false;
+  if (test.has_patient) return true;
+  return test.booked_mobile?.length === 10 && test.booked_mobile !== test.patient_mobile;
+}
+
+/** A lab portal session. It ends when the password it was opened with is changed or reset. */
+function signLabSession(user: {
+  id: string;
+  lab_id: string;
+  username: string;
+  email: string;
+  password_hash: string;
+}): string {
+  const payload: LabPortalAuthPayload = {
+    userId: user.id,
+    labId: user.lab_id,
+    username: user.username,
+    email: user.email,
+    type: 'LAB_PORTAL_CLIENT',
+    pv: passwordVersionOf(user.password_hash),
+  };
+  return jwt.sign(payload, env.JWT_SECRET, { expiresIn: env.WEB_SESSION_EXPIRES_IN as any });
+}
 
 function getClientPortalLoginUrl(urlContext?: PortalUrlContext): string {
   return buildClientPortalLoginUrl(undefined, urlContext);
@@ -459,15 +526,7 @@ export class LabPortalService {
       // Update last login
       await client.query('UPDATE lab_portal_users SET last_login_at = NOW() WHERE id = $1', [user.id]);
 
-      const payload: LabPortalAuthPayload = {
-        userId: user.id,
-        labId: user.lab_id,
-        username: user.username,
-        email: user.email,
-        type: 'LAB_PORTAL_CLIENT',
-      };
-
-      const token = jwt.sign(payload, env.JWT_SECRET, { expiresIn: env.WEB_SESSION_EXPIRES_IN as any });
+      const token = signLabSession(user);
 
       return {
         token,
@@ -501,7 +560,8 @@ export class LabPortalService {
     const client = await pool.connect();
     try {
       const { rows } = await client.query(
-        'SELECT id, password_hash, must_change_password FROM lab_portal_users WHERE id = $1',
+        `SELECT id, lab_id, username, email, password_hash, must_change_password
+           FROM lab_portal_users WHERE id = $1`,
         [userId],
       );
       if (rows.length === 0) throw new NotFoundError('User not found.');
@@ -526,7 +586,12 @@ export class LabPortalService {
         [newHash, userId],
       );
 
-      return { success: true, message: 'Password changed successfully.' };
+      // The change ends every session of the account; the one that made it goes on with this token.
+      return {
+        success: true,
+        message: 'Password changed successfully.',
+        token: signLabSession({ ...user, password_hash: newHash }),
+      };
     } finally {
       client.release();
     }
@@ -1314,11 +1379,16 @@ export class LabPortalService {
       let finalTestName = testName.trim();
 
       if (prescriptionLabTestId) {
-        const pltRes = await client.query(
-          'SELECT id, test_name FROM prescription_lab_tests WHERE id::text = $1',
-          [prescriptionLabTestId],
-        );
+        const pltRes = await client.query(LAB_TEST_OWNER_SQL, [
+          prescriptionLabTestId,
+          actualPatientId,
+        ]);
         if (pltRes.rows.length > 0) {
+          if (isAnotherPatientsTest(pltRes.rows[0])) {
+            throw new ValidationError(
+              'This test was prescribed for another patient. Reload the page and choose the patient again.',
+            );
+          }
           isExternal = false;
           if (!finalTestName) {
             finalTestName = pltRes.rows[0].test_name;

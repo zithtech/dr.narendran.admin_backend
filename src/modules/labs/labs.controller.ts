@@ -3,6 +3,9 @@ import { z } from 'zod';
 
 import { toAppError } from '@/http/toAppError.js';
 
+import { sendPagedList, wantsPagedList } from '@/shared/index.js';
+
+import { labListSpec } from './labs.list.js';
 import { labSchema } from './labs.schema.js';
 import { LabsService, labsService } from './labs.service.js';
 
@@ -41,6 +44,10 @@ export const LabsController = {
   },
 
   async getAll(req: Request, res: Response) {
+    if (wantsPagedList(req)) {
+      await sendPagedList(req, res, labListSpec);
+      return;
+    }
     try {
       const labs = await labsService.getAllLabs();
       res.json(labs);

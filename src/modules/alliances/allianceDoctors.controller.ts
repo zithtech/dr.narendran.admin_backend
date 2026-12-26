@@ -2,12 +2,18 @@ import type { Request, Response } from 'express';
 import { z } from 'zod';
 
 import { toAppError } from '@/http/toAppError.js';
+import { sendPagedList, wantsPagedList } from '@/shared/index.js';
 
+import { allianceDoctorListSpec } from './allianceDoctors.list.js';
 import { allianceDoctorsRepository } from './allianceDoctors.repository.js';
 import { createAllianceDoctorSchema, updateAllianceDoctorSchema } from './allianceDoctors.schema.js';
 
 export const AllianceDoctorsController = {
   async getAll(req: Request, res: Response): Promise<void> {
+    if (wantsPagedList(req)) {
+      await sendPagedList(req, res, allianceDoctorListSpec);
+      return;
+    }
     try {
       const search = req.query['search'] as string | undefined;
       const category = req.query['category'] as string | undefined;

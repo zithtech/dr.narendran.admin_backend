@@ -3,8 +3,10 @@ import { z } from 'zod';
 
 import { AppError, NotFoundError } from '@/http/errors.js';
 import { toAppError } from '@/http/toAppError.js';
-import { extractRequestOrigin } from '@/utils/portalUrl.js';
+import { sendPagedList, wantsPagedList } from '@/shared/index.js';
+import { buildClientPortalLoginUrl, extractRequestOrigin } from '@/utils/portalUrl.js';
 
+import { clientPortalListSpec } from './client_portals.list.js';
 import { clientPortalsService } from './client_portals.service.js';
 
 const schema = z.object({
@@ -46,6 +48,15 @@ function getPortalId(param: string | string[] | undefined): string {
 
 export const clientPortalsController = {
   async getAll(req: Request, res: Response) {
+    if (wantsPagedList(req)) {
+      const login_url = buildClientPortalLoginUrl(undefined, {
+        requestOrigin: extractRequestOrigin(req),
+      });
+      await sendPagedList(req, res, clientPortalListSpec, (rows) =>
+        rows.map((row) => ({ ...row, login_url })),
+      );
+      return;
+    }
     const users = await clientPortalsService.getAll({
       requestOrigin: extractRequestOrigin(req),
     });

@@ -8,7 +8,7 @@ import type {
   UpdateStaffInput,
 } from './staff.types.js';
 
-function mapRowToStaffMember(row: any): StaffMember {
+export function mapRowToStaffMember(row: any): StaffMember {
   let docs: StaffDocument[] = [];
   if (Array.isArray(row.documents)) {
     docs = row.documents;

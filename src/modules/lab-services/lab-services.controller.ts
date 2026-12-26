@@ -1,5 +1,9 @@
 import type { Request, Response } from 'express';
 import { z } from 'zod';
+
+import { sendPagedList, wantsPagedList } from '@/shared/index.js';
+
+import { labServiceListSpec } from './lab-services.list.js';
 import {
   createLabServiceSchema,
   labServiceParamIdSchema,
@@ -9,6 +13,10 @@ import { labServicesService } from './lab-services.service.js';
 
 export const LabServicesController = {
   async getAll(req: Request, res: Response) {
+    if (wantsPagedList(req)) {
+      await sendPagedList(req, res, labServiceListSpec);
+      return;
+    }
     try {
       const services = await labServicesService.getAllServices();
       res.json(services);

@@ -12,8 +12,10 @@ import { medicineScheduleService } from '@/modules/prescriptions/medicineSchedul
 import { s3Service } from '@/modules/s3/s3.service.js';
 import { notificationService } from '@/modules/notifications/notification.service.js';
 import { NotificationType } from '@/modules/notifications/notification.types.js';
+import { sendPagedList, wantsPagedList } from '@/shared/index.js';
 
 import { scopedDoctorId } from './appointmentAccess.js';
+import { appointmentListSpec } from './appointments.list.js';
 import * as repo from './appointments.repository.js';
 import type {
   AddBlockedDateSchema,
@@ -688,6 +690,7 @@ export async function savePrescription(req: Request, res: Response): Promise<voi
       const metaRes = await client.query(
         `SELECT 
            p.name AS patient_name,
+           COALESCE(p.patient_code, p.patient_id) AS patient_code,
            p.phone AS patient_phone,
            p.gender AS patient_gender,
            p.date_of_birth AS patient_dob,
@@ -769,7 +772,7 @@ export async function savePrescription(req: Request, res: Response): Promise<voi
           },
           patient: {
             name: meta.patient_name || 'Patient',
-            patient_id: resolvedPatientId ? String(resolvedPatientId).slice(0, 8).toUpperCase() : '',
+            patient_id: meta.patient_code || '',
             phone: meta.patient_phone || '',
             gender: meta.patient_gender || '',
             date_of_birth: meta.patient_dob ? new Date(meta.patient_dob).toLocaleDateString('en-GB') : '',
@@ -947,7 +950,7 @@ export async function savePrescription(req: Request, res: Response): Promise<voi
                   },
                   patient: {
                     name: meta.patient_name || 'Patient',
-                    patientId: resolvedPatientId ? String(resolvedPatientId).slice(0, 8).toUpperCase() : '',
+                    patientId: meta.patient_code || '',
                     gender: meta.patient_gender || '',
                     ageOrDob: meta.patient_dob ? new Date(meta.patient_dob).toLocaleDateString('en-GB') : '',
                     phone: meta.patient_phone || '',
@@ -1179,6 +1182,15 @@ export async function getAllAppointments(req: Request, res: Response): Promise<v
   const { status, doctorId: requestedDoctorId, patientId, date, search } = req.query as Record<string, string>;
   // A doctor only ever gets their own appointments, whatever doctorId was sent.
   const doctorId = await scopedDoctorId(req.user, requestedDoctorId);
+  if (wantsPagedList(req)) {
+    await sendPagedList(
+      req,
+      res,
+      appointmentListSpec(doctorId ?? null, patientId ?? null),
+      (rows) => rows.map(repo.formatAdminAppointment),
+    );
+    return;
+  }
   const appointments = await service.getAllAppointments({ status, doctorId, patientId, date, search });
   res.status(200).json({ status: 'success', data: appointments });
 }
@@ -1904,6 +1916,7 @@ export async function downloadPrescriptionPdf(req: Request, res: Response): Prom
         a.id as appt_id,
         a.scheduled_start,
         COALESCE(pat.name, pt.username) as patient_name,
+        COALESCE(pat.patient_code, pat.patient_id) as patient_code,
         pat.phone as patient_phone,
         pat.gender as patient_gender,
         pat.date_of_birth as patient_dob,
@@ -2020,7 +2033,7 @@ export async function downloadPrescriptionPdf(req: Request, res: Response): Prom
       },
       patient: {
         name: p.patient_name || '',
-        patient_id: p.patient_id ? String(p.patient_id).slice(0, 8).toUpperCase() : '',
+        patient_id: p.patient_code || '',
         phone: p.patient_phone || '',
         gender: p.patient_gender || '',
         date_of_birth: p.patient_dob ? new Date(p.patient_dob).toLocaleDateString() : '',
@@ -2087,6 +2100,7 @@ export async function downloadPrescriptionHtml(req: Request, res: Response): Pro
   const pRes = await pool.query(
     `SELECT p.*, a.patient_id, 
             COALESCE(pat.name, pt.username) as patient_name, 
+            COALESCE(pat.patient_code, pat.patient_id) as patient_code,
             d.name as doc_name,
             d.qualification, d.specialization,
             h.name as hospital_name, h.address as hospital_address, h.phone as hospital_phone,
@@ -2149,7 +2163,6 @@ export async function downloadPrescriptionHtml(req: Request, res: Response): Pro
     }
     const ageGender = [ageText, p.gender].filter(Boolean).join(' / ') || 'N/A';
 
-    const patIdShort = (p.patient_id || '').substring(0, 8).toUpperCase();
     const apptIdShort = (p.appointment_uuid || '').substring(0, 8).toUpperCase();
     const presIdShort = (p.id || '').substring(0, 8).toUpperCase();
 
@@ -2291,7 +2304,7 @@ export async function downloadPrescriptionHtml(req: Request, res: Response): Pro
             </div>
             <div>
               <span class="label">Patient ID</span>
-              <span class="value">PID-${patIdShort}</span>
+              <span class="value">${p.patient_code || 'N/A'}</span>
             </div>
             <div>
               <span class="label">Appointment ID</span>

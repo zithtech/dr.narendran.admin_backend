@@ -5,6 +5,8 @@ import {
   accountLinkConflict,
   validateEntityUserAccountLink,
 } from '@/modules/user_accounts/userAccountLink.js';
+
+import { DOCTOR_LIST_SELECT } from './doctors.list.js';
 import { isActiveDoctorStatus } from './doctorStatus.js';
 
 export async function signProfileUrl(url?: string | null): Promise<string | null> {
@@ -249,55 +251,7 @@ export class DoctorsService {
   async getAllDoctors(filters?: { speciality?: string; search?: string; clinic?: string; status?: string }): Promise<FormattedDoctorInfo[]> {
     const client = await pool.connect();
     try {
-      let query = `
-        SELECT 
-          d.id,
-          d.doctor_code,
-          d.name,
-          d.phone,
-          d.email,
-          d.specialization,
-          d.status,
-          d.user_account_id,
-          d.hospital_id,
-          d.branch_id,
-          d.medical_registration_number,
-          h.name as hospital_name,
-          b.name as branch_name,
-          d.qualification as qualifications,
-          d.years_of_experience as experience_years,
-          NULL::text as clinic_name,
-          d.clinic_address,
-          d.address_line_1,
-          d.address_line_2,
-          d.city,
-          d.state,
-          d.pincode,
-          d.profile_image_url,
-          d.podcast_url,
-          d.gender,
-          d.created_at,
-          d.updated_at,
-          dr_stats.average_rating,
-          COALESCE(dr_stats.total_reviews, 0) AS total_reviews,
-          COALESCE(loc_stats.count, 0) AS locations_count
-        FROM doctors d
-        LEFT JOIN hospitals h ON d.hospital_id = h.id
-        LEFT JOIN hospital_branches b ON d.branch_id = b.id
-        LEFT JOIN (
-          SELECT 
-            doctor_id, 
-            ROUND(AVG(rating)::numeric, 1) AS average_rating,
-            COUNT(*)::int AS total_reviews
-          FROM doctor_reviews 
-          WHERE status = 'ACTIVE'
-          GROUP BY doctor_id
-        ) dr_stats ON (dr_stats.doctor_id = d.id OR dr_stats.doctor_id = d.user_account_id)
-        LEFT JOIN (
-          SELECT doctor_id, COUNT(*)::int as count
-          FROM doctor_locations
-          GROUP BY doctor_id
-        ) loc_stats ON (loc_stats.doctor_id = d.id OR loc_stats.doctor_id = d.user_account_id)
+      let query = `${DOCTOR_LIST_SELECT}
         WHERE 1=1
       `;
 
@@ -333,73 +287,32 @@ export class DoctorsService {
       query += ` ORDER BY d.created_at DESC`;
 
       const { rows } = await client.query(query, params);
-      for (const r of rows) {
-        if (r.profile_image_url) {
-          r.profile_image_url = await signProfileUrl(r.profile_image_url);
-        }
-      }
-      const doctorIds = rows.map((r: any) => r.id);
-      const hospitalsMap = await this.fetchHospitalsForDoctors(client, doctorIds);
-
-      return rows.map((r: any) => formatDoctorInfo(r, hospitalsMap.get(r.id) || []));
+      return await this.completeDoctors(client, rows);
     } finally {
       client.release();
     }
   }
 
+  /** Signs the photos of DOCTOR_LIST_SELECT rows and adds their hospitals. */
+  async completeDoctors(client: Pick<typeof pool, 'query'>, rows: any[]): Promise<FormattedDoctorInfo[]> {
+    for (const r of rows) {
+      if (r.profile_image_url) {
+        r.profile_image_url = await signProfileUrl(r.profile_image_url);
+      }
+    }
+    const doctorIds = rows.map((r: any) => r.id);
+    const hospitalsMap = await this.fetchHospitalsForDoctors(client, doctorIds);
+
+    return rows.map((r: any) => formatDoctorInfo(r, hospitalsMap.get(r.id) || []));
+  }
+
   async getDoctorById(id: string): Promise<FormattedDoctorInfo | null> {
     const client = await pool.connect();
     try {
-      const { rows } = await client.query(`
-        SELECT 
-          d.id,
-          d.doctor_code,
-          d.name,
-          d.phone,
-          d.email,
-          d.specialization,
-          d.status,
-          d.user_account_id,
-          d.hospital_id,
-          d.branch_id,
-          d.medical_registration_number,
-          h.name as hospital_name,
-          b.name as branch_name,
-          d.qualification as qualifications,
-          d.years_of_experience as experience_years,
-          NULL::text as clinic_name,
-          d.clinic_address,
-          d.address_line_1,
-          d.address_line_2,
-          d.city,
-          d.state,
-          d.pincode,
-          d.profile_image_url,
-          d.podcast_url,
-          d.gender,
-          d.created_at,
-          d.updated_at,
-          dr_stats.average_rating,
-          COALESCE(dr_stats.total_reviews, 0) AS total_reviews,
-          COALESCE(loc_stats.count, 0) AS locations_count
-        FROM doctors d
-        LEFT JOIN hospitals h ON d.hospital_id = h.id
-        LEFT JOIN hospital_branches b ON d.branch_id = b.id
-        LEFT JOIN (
-          SELECT 
-            doctor_id, 
-            ROUND(AVG(rating)::numeric, 1) AS average_rating,
-            COUNT(*)::int AS total_reviews
-          FROM doctor_reviews 
-          WHERE status = 'ACTIVE'
-          GROUP BY doctor_id
-        ) dr_stats ON (dr_stats.doctor_id = d.id OR dr_stats.doctor_id = d.user_account_id)
-        LEFT JOIN (
-          SELECT doctor_id, COUNT(*)::int as count
-          FROM doctor_locations
-          GROUP BY doctor_id
-        ) loc_stats ON (loc_stats.doctor_id = d.id OR loc_stats.doctor_id = d.user_account_id)
+      const { rows } = await client.query(`${DOCTOR_LIST_SELECT}
         WHERE d.id = $1 OR d.user_account_id = $1
+        ORDER BY (d.id = $1) DESC
+        LIMIT 1
       `, [id]);
 
       if (rows.length === 0) return null;

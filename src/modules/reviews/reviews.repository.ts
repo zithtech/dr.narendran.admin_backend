@@ -1,9 +1,11 @@
 import { pool } from '@/db/pool.js';
+
 import type {
   DoctorRatingSummaryItem,
   DoctorReview,
   DoctorReviewsSummary,
   ModerationAction,
+  PublicDoctorReview,
   ReviewModerationLog,
   ReviewRatingDistribution,
   ReviewStatus,
@@ -43,7 +45,38 @@ export interface AdminReviewsFilterParams {
   endDate?: string | undefined;
 }
 
-function maskPatientName(name?: string | null): string {
+/**
+ * The ids a doctor's reviews may be filed under, for a doctor record id or a doctor account
+ * id in the parameter `p`: appointments, and so reviews, store either of them.
+ */
+export const doctorKeys = (p: string): string => `ARRAY(
+  SELECT ${p}::uuid
+  UNION SELECT d.id FROM doctors d WHERE d.id = ${p}::uuid OR d.user_account_id = ${p}::uuid
+  UNION SELECT d.user_account_id FROM doctors d
+        WHERE (d.id = ${p}::uuid OR d.user_account_id = ${p}::uuid) AND d.user_account_id IS NOT NULL
+)`;
+
+/**
+ * The login account of a patient record `px`. Records from before `user_account_id` only have
+ * `user_id`; once an account is linked, that link alone says whose record it is.
+ */
+export const PATIENT_ACCOUNT_ID = `COALESCE(px.user_account_id, px.user_id)`;
+
+/**
+ * The patient's name behind a review: its patient_id is a patients id or, from the app, the
+ * login account id. Needs `r` for doctor_reviews; gives the column `patient_name_raw`.
+ */
+export const REVIEW_PATIENT_JOIN = `
+  LEFT JOIN LATERAL (
+    SELECT px.name FROM patients px
+    WHERE px.id = r.patient_id OR ${PATIENT_ACCOUNT_ID} = r.patient_id
+    ORDER BY (px.id = r.patient_id) DESC, (px.user_account_id IS NOT NULL) DESC, px.id
+    LIMIT 1
+  ) rp ON true
+  LEFT JOIN user_accounts ru ON ru.id = r.patient_id`;
+export const REVIEW_PATIENT_NAME = `COALESCE(rp.name, ru.username, 'Patient')`;
+
+export function maskPatientName(name?: string | null): string {
   if (!name || name.trim().length === 0) return 'Verified Patient';
   const parts = name.trim().split(/\s+/);
   if (parts.length === 1) {
@@ -104,13 +137,12 @@ export const reviewsRepository = {
         d.name AS doctor_name,
         d.specialization AS doctor_specialty,
         d.profile_image_url AS doctor_image_url,
-        COALESCE(p.name, u.username, 'Patient') AS patient_name,
+        ${REVIEW_PATIENT_NAME} AS patient_name,
         a.scheduled_start AS appointment_date,
         a.token_number
       FROM doctor_reviews r
       JOIN doctors d ON r.doctor_id = d.id
-      JOIN user_accounts u ON r.patient_id = u.id
-      LEFT JOIN patients p ON (p.user_account_id = u.id OR p.id = u.id)
+      ${REVIEW_PATIENT_JOIN}
       JOIN appointments a ON r.appointment_id = a.id
       WHERE r.id = $1
       LIMIT 1;
@@ -194,8 +226,8 @@ export const reviewsRepository = {
    */
   async getDoctorReviews(
     doctorId: string,
-    page: number = 1,
-    limit: number = 10,
+    page = 1,
+    limit = 10,
     sort: 'newest' | 'highest' | 'lowest' = 'newest',
   ): Promise<DoctorReviewsSummary> {
     const offset = (page - 1) * limit;
@@ -211,7 +243,7 @@ export const reviewsRepository = {
         COUNT(*) FILTER (WHERE rating = 2)::int AS star2,
         COUNT(*) FILTER (WHERE rating = 1)::int AS star1
       FROM doctor_reviews
-      WHERE (doctor_id = $1 OR doctor_id = (SELECT id FROM doctors WHERE user_account_id = $1 LIMIT 1))
+      WHERE doctor_id = ANY(${doctorKeys('$1')})
         AND status = 'ACTIVE';
     `;
     const statsRes = await pool.query(statsQuery, [doctorId]);
@@ -237,8 +269,6 @@ export const reviewsRepository = {
     const reviewsQuery = `
       SELECT 
         r.id,
-        r.appointment_id,
-        r.doctor_id,
         r.rating,
         r.review_comment,
         r.communication_rating,
@@ -248,21 +278,31 @@ export const reviewsRepository = {
         r.satisfaction_rating,
         r.created_at,
         r.updated_at,
-        COALESCE(p.name, u.username, 'Patient') AS raw_patient_name
+        ${REVIEW_PATIENT_NAME} AS raw_patient_name
       FROM doctor_reviews r
-      JOIN user_accounts u ON r.patient_id = u.id
-      LEFT JOIN patients p ON (p.user_account_id = u.id OR p.id = u.id)
-      WHERE (r.doctor_id = $1 OR r.doctor_id = (SELECT id FROM doctors WHERE user_account_id = $1 LIMIT 1))
+      -- Every review the figures above count, also those of patients without a login.
+      ${REVIEW_PATIENT_JOIN}
+      WHERE r.doctor_id = ANY(${doctorKeys('$1')})
         AND r.status = 'ACTIVE'
       ORDER BY ${orderBy}
       LIMIT $2 OFFSET $3;
     `;
     const { rows: reviewRows } = await pool.query(reviewsQuery, [doctorId, limit, offset]);
 
-    const formattedReviews: DoctorReview[] = reviewRows.map(r => ({
-      ...r,
+    // Built field by field, so the raw name and internal ids never reach the public.
+    const formattedReviews: PublicDoctorReview[] = reviewRows.map((r) => ({
+      id: r.id,
+      rating: r.rating,
+      review_comment: r.review_comment ?? null,
+      communication_rating: r.communication_rating ?? null,
+      experience_rating: r.experience_rating ?? null,
+      professionalism_rating: r.professionalism_rating ?? null,
+      waiting_time_rating: r.waiting_time_rating ?? null,
+      satisfaction_rating: r.satisfaction_rating ?? null,
       patient_name: maskPatientName(r.raw_patient_name),
-      status: 'ACTIVE' as ReviewStatus,
+      status: 'ACTIVE',
+      created_at: r.created_at,
+      updated_at: r.updated_at,
     }));
 
     const totalCount = Number(stats.total_reviews) || 0;
@@ -294,8 +334,8 @@ export const reviewsRepository = {
    */
   async getPatientReviews(
     patientUserAccountId: string,
-    page: number = 1,
-    limit: number = 20,
+    page = 1,
+    limit = 20,
   ): Promise<{ reviews: DoctorReview[]; totalCount: number; totalPages: number }> {
     const offset = (page - 1) * limit;
 
@@ -303,8 +343,8 @@ export const reviewsRepository = {
       SELECT COUNT(*)::int AS total
       FROM doctor_reviews
       WHERE patient_id = $1
-         OR patient_id IN (SELECT user_account_id FROM patients WHERE id = $1)
-         OR patient_id IN (SELECT id FROM patients WHERE user_account_id = $1);
+         OR patient_id IN (SELECT ${PATIENT_ACCOUNT_ID} FROM patients px WHERE px.id = $1)
+         OR patient_id IN (SELECT px.id FROM patients px WHERE ${PATIENT_ACCOUNT_ID} = $1);
     `;
     const countRes = await pool.query(countQuery, [patientUserAccountId]);
     const totalCount = countRes.rows[0]?.total || 0;
@@ -318,11 +358,17 @@ export const reviewsRepository = {
         a.scheduled_start AS appointment_date,
         a.token_number
       FROM doctor_reviews r
-      JOIN doctors d ON r.doctor_id = d.id
-      JOIN appointments a ON r.appointment_id = a.id
+      -- The doctor may be filed under the doctor record id or the doctor's account id.
+      LEFT JOIN LATERAL (
+        SELECT dx.* FROM doctors dx
+        WHERE dx.id = r.doctor_id OR dx.user_account_id = r.doctor_id
+        ORDER BY (dx.id = r.doctor_id) DESC
+        LIMIT 1
+      ) d ON true
+      LEFT JOIN appointments a ON r.appointment_id = a.id
       WHERE r.patient_id = $1
-         OR r.patient_id IN (SELECT user_account_id FROM patients WHERE id = $1)
-         OR r.patient_id IN (SELECT id FROM patients WHERE user_account_id = $1)
+         OR r.patient_id IN (SELECT ${PATIENT_ACCOUNT_ID} FROM patients px WHERE px.id = $1)
+         OR r.patient_id IN (SELECT px.id FROM patients px WHERE ${PATIENT_ACCOUNT_ID} = $1)
       ORDER BY r.created_at DESC
       LIMIT $2 OFFSET $3;
     `;
@@ -370,7 +416,7 @@ export const reviewsRepository = {
     if (search && search.trim().length > 0) {
       conditions.push(`(
         d.name ILIKE $${idx}
-        OR COALESCE(p.name, u.username) ILIKE $${idx}
+        OR ${REVIEW_PATIENT_NAME} ILIKE $${idx}
         OR r.appointment_id::text ILIKE $${idx}
         OR r.review_comment ILIKE $${idx}
       )`);
@@ -384,8 +430,7 @@ export const reviewsRepository = {
       SELECT COUNT(*)::int AS total
       FROM doctor_reviews r
       JOIN doctors d ON r.doctor_id = d.id
-      JOIN user_accounts u ON r.patient_id = u.id
-      LEFT JOIN patients p ON (p.user_account_id = u.id OR p.id = u.id)
+      ${REVIEW_PATIENT_JOIN}
       WHERE ${whereClause};
     `;
     const countRes = await pool.query(countQuery, values);
@@ -397,13 +442,12 @@ export const reviewsRepository = {
         d.name AS doctor_name,
         d.specialization AS doctor_specialty,
         d.profile_image_url AS doctor_image_url,
-        COALESCE(p.name, u.username, 'Patient') AS patient_name,
+        ${REVIEW_PATIENT_NAME} AS patient_name,
         a.scheduled_start AS appointment_date,
         a.token_number
       FROM doctor_reviews r
       JOIN doctors d ON r.doctor_id = d.id
-      JOIN user_accounts u ON r.patient_id = u.id
-      LEFT JOIN patients p ON (p.user_account_id = u.id OR p.id = u.id)
+      ${REVIEW_PATIENT_JOIN}
       JOIN appointments a ON r.appointment_id = a.id
       WHERE ${whereClause}
       ORDER BY r.created_at DESC

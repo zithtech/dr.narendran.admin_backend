@@ -13,6 +13,7 @@ import { notificationService } from '@/modules/notifications/notification.servic
 import { onEffectiveAccessChange } from '@/modules/rbac/rbac.service.js';
 import { onAccountChange } from '@/modules/users/accountChanges.js';
 
+import { startAccessNotices } from './accessNotices.js';
 import { startAccessRelay } from './accessRelay.js';
 import { startChatRelay } from './chatRelay.js';
 import { registerChatSocketHandlers } from './chatSocket.js';
@@ -79,6 +80,8 @@ export function initSocket(httpServer: HttpServer): Server {
   // Role and account changes made here are announced to the other processes, and
   // theirs arrive here (accessRelay.ts). Either way open connections are checked at once.
   startAccessRelay();
+  // And open admin web sessions reload what they may see (accessNotices.ts).
+  startAccessNotices(io);
   onEffectiveAccessChange(() => {
     sweepChatSockets(io.of('/')).catch((err: unknown) => {
       logger.warn({ err }, '[Chat] Could not re-check connections after a role change');

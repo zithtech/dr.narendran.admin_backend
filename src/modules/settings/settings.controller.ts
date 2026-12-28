@@ -63,51 +63,54 @@ export class SettingsController {
 
   static async uploadLogo(req: Request, res: Response): Promise<void> {
     try {
-      const userId = req.user?.id;
-
-      // Check if file was sent via multipart/form-data
-      if (req.file && req.file.buffer) {
-        const file = req.file;
-        const result = await settingsService.uploadLogo(
-          userId,
-          file.buffer,
-          file.originalname || 'logo.png',
-          file.mimetype || 'image/png',
-        );
-        res.status(200).json(result);
+      const upload = readUploadedLogo(req);
+      if (!upload) {
+        res.status(400).json({ error: 'No logo file or base64 image data provided.' });
         return;
       }
-
-      // Check if sent via JSON base64 string
-      const { logoBase64, fileName, mimeType } = req.body || {};
-      if (typeof logoBase64 === 'string' && logoBase64.trim().length > 0) {
-        const matches = logoBase64.match(/^data:([A-Za-z-+\/]+);base64,(.+)$/);
-        let buffer: Buffer;
-        let detectedMime = mimeType || 'image/png';
-
-        if (matches && matches[2]) {
-          detectedMime = matches[1] || detectedMime;
-          buffer = Buffer.from(matches[2], 'base64');
-        } else {
-          buffer = Buffer.from(logoBase64, 'base64');
-        }
-        const checked = validateFileContent(buffer, fileName || 'logo', detectedMime, {
-          allowed: IMAGE_FILE_TYPES,
-        });
-
-        const result = await settingsService.uploadLogo(
-          userId,
-          buffer,
-          checked.fileName,
-          checked.mimeType,
-        );
-        res.status(200).json(result);
-        return;
-      }
-
-      res.status(400).json({ error: 'No logo file or base64 image data provided.' });
+      const result = await settingsService.uploadLogo(
+        req.user?.id,
+        upload.buffer,
+        upload.fileName,
+        upload.mimeType,
+      );
+      res.status(200).json(result);
     } catch (err) {
       throw toAppError(err, 'Failed to upload logo');
     }
   }
+
+}
+
+/**
+ * The logo image sent with an upload: a multipart file (already checked by the
+ * uploadSingle middleware) or a JSON base64 image, checked here. null if neither.
+ */
+function readUploadedLogo(
+  req: Request,
+): { buffer: Buffer; fileName: string; mimeType: string } | null {
+  if (req.file?.buffer) {
+    return {
+      buffer: req.file.buffer,
+      fileName: req.file.originalname || 'logo.png',
+      mimeType: req.file.mimetype || 'image/png',
+    };
+  }
+
+  const { logoBase64, fileName, mimeType } = req.body || {};
+  if (typeof logoBase64 !== 'string' || logoBase64.trim().length === 0) return null;
+
+  const matches = /^data:([A-Za-z+/-]+);base64,(.+)$/.exec(logoBase64);
+  let buffer: Buffer;
+  let detectedMime = mimeType || 'image/png';
+  if (matches?.[2]) {
+    detectedMime = matches[1] || detectedMime;
+    buffer = Buffer.from(matches[2], 'base64');
+  } else {
+    buffer = Buffer.from(logoBase64, 'base64');
+  }
+  const checked = validateFileContent(buffer, fileName || 'logo', detectedMime, {
+    allowed: IMAGE_FILE_TYPES,
+  });
+  return { buffer, fileName: checked.fileName, mimeType: checked.mimeType };
 }

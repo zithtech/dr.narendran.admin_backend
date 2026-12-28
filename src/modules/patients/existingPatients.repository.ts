@@ -221,6 +221,8 @@ export class ExistingPatientsRepository {
           p.city,
           p.state,
           p.pincode,
+          p.hospital_id,
+          p.branch_id,
           p.status,
           p.created_at,
           p.updated_at,

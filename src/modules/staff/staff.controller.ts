@@ -2,13 +2,41 @@ import type { Request, Response } from 'express';
 
 import { NotFoundError, UnauthorizedError, ValidationError } from '@/http/errors.js';
 import { setFileResponseHeaders } from '@/http/fileResponse.js';
+import { rbacService } from '@/modules/rbac/rbac.service.js';
+import { shiftTodayLabel } from '@/modules/shifts/shifts.list.js';
+import { listPeople } from '@/modules/shifts/shifts.service.js';
+import { sendPagedList, wantsPagedList } from '@/shared/index.js';
 
+import { type StaffShiftToday, staffListSpec } from './staff.list.js';
 import * as service from './staff.service.js';
 import type { StaffFilterParams, StaffStatus } from './staff.types.js';
+
+/** Everyone's shift of today, or null for roles that may not see shift assignments. */
+async function shiftsToday(role: string): Promise<StaffShiftToday[] | null> {
+  if (!(await rbacService.hasPermission(role, 'SHIFT_ASSIGNMENTS', 'read'))) return null;
+  const { users } = await listPeople(undefined, {});
+  return users.flatMap((person) =>
+    person.staff_id
+      ? [
+          {
+            staff_id: person.staff_id,
+            status: person.today.status,
+            label: shiftTodayLabel(person),
+          },
+        ]
+      : [],
+  );
+}
 
 export async function getAllStaff(req: Request, res: Response): Promise<void> {
   if (!req.user) {
     throw new UnauthorizedError('Authentication required.');
+  }
+
+  if (wantsPagedList(req)) {
+    const spec = staffListSpec(await shiftsToday(req.user.role));
+    await sendPagedList(req, res, spec, service.completeStaff);
+    return;
   }
 
   const { search, role, hospitalId, branchId, status } = req.query as Record<string, string>;

@@ -7,6 +7,8 @@ import { logger } from "@/lib/logger.js";
 import { calculateAge } from "@/modules/patients/medicalSummary.service.js";
 import { readStoredFile } from "@/modules/s3/storedFile.js";
 
+import { fillVitalsWithOwnUnit } from "./vitalUnits.js";
+
 const ALLOWED_IMAGE_MIME_TYPES = new Set([
   "image/png",
   "image/jpeg",
@@ -2064,6 +2066,8 @@ export class PrescriptionTemplatesService {
         return "";
       });
     }
+
+    rendered = fillVitalsWithOwnUnit(rendered, values);
 
     // Handle {{field}}
     rendered = rendered.replace(/\{\{([a-zA-Z0-9_]+)\}\}/g, (match, key) => {

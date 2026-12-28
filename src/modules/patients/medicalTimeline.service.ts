@@ -740,6 +740,7 @@ export class MedicalTimelineService {
     return {
       patient: {
         id: patientProfile?.id || primaryId,
+        patient_code: patientProfile?.patientCode || null,
         name: patientProfile?.name || 'Patient',
         date_of_birth: patientProfile?.dateOfBirth || null,
         age: calculateAge(patientProfile?.dateOfBirth),

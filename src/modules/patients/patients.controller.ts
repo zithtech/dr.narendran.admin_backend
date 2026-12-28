@@ -3,7 +3,10 @@ import type {Request, Response} from 'express';
 import { BadRequestError } from '@/http/errors.js';
 import { toAppError } from '@/http/toAppError.js';
 import { wardDeleteBlockedMessage } from '@/modules/rooms/wardAccess.js';
+import { sendPagedList, wantsPagedList } from '@/shared/index.js';
 
+import { withOnboardingSort } from '../onboarding/onboardingSort.js';
+import { patientListSpec } from './patients.list.js';
 import {patientSchema, patientSettingsUpdateSchema} from './patients.schema.js';
 import {patientsService} from './patients.service.js';
 
@@ -22,6 +25,13 @@ export const PatientsController = {
     }
   },
   async getAll(req: Request, res: Response) {
+    if (wantsPagedList(req)) {
+      const spec = await withOnboardingSort(req, patientListSpec, 'patients');
+      await sendPagedList(req, res, spec, (rows) =>
+        Promise.all(rows.map((row) => patientsService.completePatient(row))),
+      );
+      return;
+    }
     try {
       const searchParam = req.query['search'];
       const search = typeof searchParam === 'string' ? searchParam.trim() : undefined;

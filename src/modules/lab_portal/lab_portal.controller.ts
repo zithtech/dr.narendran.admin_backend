@@ -1,6 +1,8 @@
 import type { Request, Response } from 'express';
 
+import { ValidationError } from '@/http/errors.js';
 import { extractRequestOrigin } from '@/utils/portalUrl.js';
+import { labProfileSchema } from '../labs/labs.schema.js';
 import { labPortalService } from './lab_portal.service.js';
 import type { AuthenticatedLabRequest } from './lab_portal.types.js';
 
@@ -76,7 +78,11 @@ export const labPortalController = {
 
   async updateProfile(req: AuthenticatedLabRequest, res: Response) {
     const labId = req.labUser!.labId;
-    const updated = await labPortalService.updateLabProfile(labId, req.body);
+    const parsed = labProfileSchema.safeParse(req.body);
+    if (!parsed.success) {
+      throw new ValidationError(parsed.error.issues[0]?.message ?? 'Invalid laboratory profile.');
+    }
+    const updated = await labPortalService.updateLabProfile(labId, parsed.data);
     res.status(200).json(updated);
   },
 
@@ -135,6 +141,11 @@ export const labPortalController = {
   },
 
   /* ── Patient Lab Test Reports Management ─────────────────── */
+
+  async getPatientsWithTests(req: AuthenticatedLabRequest, res: Response) {
+    const patients = await labPortalService.getPatientsWithTests(req.labUser!.labId);
+    res.status(200).json(patients);
+  },
 
   async searchPatients(req: AuthenticatedLabRequest, res: Response) {
     const query = typeof req.query['query'] === 'string' ? req.query['query'] : '';

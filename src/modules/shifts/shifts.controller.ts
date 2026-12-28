@@ -2,7 +2,10 @@ import type { Request, Response } from 'express';
 import type { ZodType } from 'zod';
 
 import { UnauthorizedError, ValidationError } from '@/http/errors.js';
+import { DEFAULT_TENANT_ID } from '@/modules/attendance/attendance.repository.js';
+import { sendPagedArray, sendPagedList, wantsPagedList } from '@/shared/index.js';
 
+import { assignmentListSpec, peopleListSpec, shiftListSpec, toAssignmentRecords } from './shifts.list.js';
 import {
   assignmentInputSchema,
   assignmentUpdateSchema,
@@ -28,7 +31,11 @@ const q = (req: Request, key: string): string | undefined => {
 const idParam = (req: Request): string => String(req.params['id'] ?? '');
 
 // Shifts
-export async function listShifts(_req: Request, res: Response): Promise<void> {
+export async function listShifts(req: Request, res: Response): Promise<void> {
+  if (wantsPagedList(req)) {
+    await sendPagedArray(req, res, () => service.listShifts(), shiftListSpec);
+    return;
+  }
   res.json({ status: 'success', data: await service.listShifts() });
 }
 
@@ -71,6 +78,11 @@ const peopleFilters = (req: Request): service.PeopleFilters => ({
 });
 
 export async function listPeople(req: Request, res: Response): Promise<void> {
+  if (wantsPagedList(req)) {
+    const load = async () => (await service.listPeople(q(req, 'date'), {})).users;
+    await sendPagedArray(req, res, load, peopleListSpec);
+    return;
+  }
   res.json({ status: 'success', data: await service.listPeople(q(req, 'date'), peopleFilters(req)) });
 }
 
@@ -87,6 +99,15 @@ export async function getMyShift(req: Request, res: Response): Promise<void> {
 
 // Assignments
 export async function listAssignments(req: Request, res: Response): Promise<void> {
+  if (wantsPagedList(req)) {
+    // Filtered, counted and paged in SQL; only the page's rows are completed here.
+    await sendPagedList(req, res, assignmentListSpec(DEFAULT_TENANT_ID), async (rows) => {
+      const shifts = await service.listShifts();
+      const names = new Map(shifts.map((s) => [s.id, { name: s.name, code: s.code ?? null }]));
+      return toAssignmentRecords(rows, names);
+    });
+    return;
+  }
   const limit = Number(q(req, 'limit') ?? 500);
   const data = await service.listAssignmentHistory({
     userId: q(req, 'userId'),

@@ -1,10 +1,32 @@
 import type { Request, Response } from 'express';
 
-import { UnauthorizedError } from '@/http/errors.js';
+import { ForbiddenError, UnauthorizedError } from '@/http/errors.js';
+import { isDoctorAccount, ownDoctorId } from '@/modules/appointments/appointmentAccess.js';
+import { sendPagedList } from '@/shared/index.js';
 
+import { doctorOwnReviewsSpec, formatDoctorOwnReview } from './reviews.list.js';
 import { reviewsService } from './reviews.service.js';
 
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
 export const reviewsController = {
+  /**
+   * Doctor: the signed-in doctor's own reviews, one page with the summary figures.
+   * GET /api/doctor/reviews?paged=true
+   */
+  async getMyDoctorReviews(req: Request, res: Response): Promise<void> {
+    if (!req.user) {
+      throw new UnauthorizedError('Authentication required.');
+    }
+    if (!isDoctorAccount(req.user)) {
+      throw new ForbiddenError('Only doctors have their own reviews.');
+    }
+    const doctorId = await ownDoctorId(req.user.id);
+    await sendPagedList(req, res, doctorOwnReviewsSpec(doctorId), (rows) =>
+      rows.map(formatDoctorOwnReview),
+    );
+  },
+
   /**
    * Patient: Submit review for a completed appointment
    * POST /api/patient/reviews
@@ -31,6 +53,10 @@ export const reviewsController = {
     const doctorId = String(req.params['doctorId'] || req.params['id'] || '');
     if (!doctorId) {
       res.status(400).json({ status: 'error', message: 'Doctor ID is required' });
+      return;
+    }
+    if (!UUID.test(doctorId)) {
+      res.status(404).json({ status: 'error', message: 'Doctor not found' });
       return;
     }
 

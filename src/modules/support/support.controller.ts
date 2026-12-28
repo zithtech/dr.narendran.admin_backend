@@ -10,7 +10,9 @@ import type { Request, Response } from 'express';
 import { pool } from '@/db/pool.js';
 import { UnauthorizedError } from '@/http/errors.js';
 import { toAppError } from '@/http/toAppError.js';
+import { sendPagedList, wantsPagedList } from '@/shared/index.js';
 
+import { articleListSpec } from './articles.list.js';
 import {
   articleFeedbackSchema,
   assignTicketSchema,
@@ -545,7 +547,11 @@ export const generateAiSummary = async (req: Request, res: Response) => {
 
 // ── Admin Knowledge Base CMS ─────────────────────────────────────────────────
 
-export const getAdminArticles = async (_req: Request, res: Response) => {
+export const getAdminArticles = async (req: Request, res: Response) => {
+  if (wantsPagedList(req)) {
+    await sendPagedList(req, res, articleListSpec);
+    return;
+  }
   try {
     const articles = await supportService.getAllArticlesAdmin();
     res.json({ articles });

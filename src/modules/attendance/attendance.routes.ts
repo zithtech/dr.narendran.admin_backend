@@ -12,14 +12,17 @@ attendanceRouter.use(requireAuth);
 // ----------------------------------------------------
 // 1. Self-Service Routes (Doctor & Staff Personal App)
 // ----------------------------------------------------
-// Being signed in is not enough: the role needs DOCTOR_ATTENDANCE or ATTENDANCE.
-// Read shows the user's own attendance; Create records punches and requests.
-// A row on DOCTOR_ATTENDANCE that grants anything decides alone; otherwise
-// ATTENDANCE opens it, even with an all-off DOCTOR_ATTENDANCE row (older role
-// saves wrote one for every unticked module). The web admin applies the same
-// rule: useOwnAttendanceAccess in PermissionContext.tsx.
-const viewOwnAttendance = requirePermission('DOCTOR_ATTENDANCE', 'read', ['ATTENDANCE']);
-const recordOwnAttendance = requirePermission('DOCTOR_ATTENDANCE', 'create', ['ATTENDANCE']);
+// Being signed in is not enough: the role needs Attendance & Shifts (ATTENDANCE)
+// in Roles & Permissions, whatever the role is called. Read shows the user's own
+// attendance; Create records punches (clock in, breaks, clock out) and requests.
+// Each user only ever sees and records their own: the user comes from the session.
+// DOCTOR_ATTENDANCE is no longer offered in the role editor, but roles saved before
+// that still hold it, so it keeps opening these routes while the role has nothing on
+// ATTENDANCE. It must stay out of the admin routes below, and must not be copied to
+// ATTENDANCE: that module also opens everyone's records, export and manual entry.
+// The web admin applies the same rule: useOwnAttendanceAccess in PermissionContext.tsx.
+const viewOwnAttendance = requirePermission('ATTENDANCE', 'read', ['DOCTOR_ATTENDANCE']);
+const recordOwnAttendance = requirePermission('ATTENDANCE', 'create', ['DOCTOR_ATTENDANCE']);
 
 attendanceRouter.get('/today-status', viewOwnAttendance, controller.getTodayStatus);
 attendanceRouter.post('/punch', recordOwnAttendance, controller.punch);

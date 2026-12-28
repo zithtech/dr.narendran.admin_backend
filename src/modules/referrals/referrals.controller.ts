@@ -1,10 +1,18 @@
 import type { Request, Response } from 'express';
 import { z } from 'zod';
+
+import { sendPagedList, wantsPagedList } from '@/shared/index.js';
+
+import { referralListSpec } from './referrals.list.js';
 import { referralSchema } from './referrals.schema.js';
 import { referralsService } from './referrals.service.js';
 
 export const referralsController = {
   async getAll(req: Request, res: Response) {
+    if (wantsPagedList(req)) {
+      await sendPagedList(req, res, referralListSpec);
+      return;
+    }
     try {
       const data = await referralsService.getAll();
       res.json(data);

@@ -2,7 +2,10 @@ import type {Request, Response} from 'express';
 import {z} from 'zod';
 
 import {ValidationError} from '@/http/errors.js';
+import {sendPagedList, wantsPagedList} from '@/shared/index.js';
 
+import {withOnboardingSort} from '../onboarding/onboardingSort.js';
+import {userAccountListSpec} from './user_accounts.list.js';
 import {
   createUserAccountSchema,
   updateUserAccountSchema,
@@ -12,6 +15,11 @@ import {userAccountsService} from './user_accounts.service.js';
 
 export const UserAccountsController = {
   async getAll(req: Request, res: Response) {
+    if (wantsPagedList(req)) {
+      const spec = await withOnboardingSort(req, userAccountListSpec, 'user_accounts');
+      await sendPagedList(req, res, spec);
+      return;
+    }
     try {
       const userAccounts = await userAccountsService.getAllUserAccounts();
       res.json(userAccounts);

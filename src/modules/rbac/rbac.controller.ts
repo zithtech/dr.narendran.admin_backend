@@ -6,9 +6,12 @@ import {
   handleControllerError,
   sendBadRequest,
   sendCreated,
+  sendPagedArray,
   sendSuccess,
+  wantsPagedList,
 } from '@/shared/index.js';
 
+import { roleListSpec } from './rbac.list.js';
 import { rbacService } from './rbac.service.js';
 
 /**
@@ -55,6 +58,10 @@ export const rbacController = {
   },
 
   async getRoles(req: Request, res: Response) {
+    if (wantsPagedList(req)) {
+      await sendPagedArray(req, res, () => rbacService.getRoles(), roleListSpec);
+      return;
+    }
     try {
       const roles = await rbacService.getRoles();
       sendSuccess(res, roles);

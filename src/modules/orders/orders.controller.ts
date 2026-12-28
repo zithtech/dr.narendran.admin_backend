@@ -1,10 +1,25 @@
 import type { NextFunction, Request, Response } from "express";
 
 import { BadRequestError } from "@/http/errors.js";
+import { sendPagedList, wantsPagedList } from "@/shared/index.js";
 
-import { ordersService } from "./orders.service.js";
+import { orderListSpec } from "./orders.list.js";
+import { formatOrder, ordersService } from "./orders.service.js";
 
 export const OrdersController = {
+  /**
+   * GET /api/orders?paged=true
+   * The admin table. Runs before the query validation below, whose sort names differ.
+   */
+  async getPagedOrders(req: Request, res: Response, next: NextFunction): Promise<void> {
+    if (!wantsPagedList(req)) {
+      next();
+      return;
+    }
+    const patientUserId = req.user?.role === "patient" ? req.user.id : null;
+    await sendPagedList(req, res, orderListSpec(patientUserId), (rows) => rows.map(formatOrder));
+  },
+
   /**
    * GET /api/orders
    * Admin order listing with pagination, search, status & payment filtering, and date ranges.

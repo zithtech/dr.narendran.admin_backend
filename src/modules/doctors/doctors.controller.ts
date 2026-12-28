@@ -4,7 +4,10 @@ import type { Request, Response } from 'express';
 import { pool } from '@/db/pool.js';
 import { BadRequestError } from '@/http/errors.js';
 import { toAppError } from '@/http/toAppError.js';
+import { sendPagedList, wantsPagedList } from '@/shared/index.js';
 
+import { withOnboardingSort } from '../onboarding/onboardingSort.js';
+import { doctorListSpec, doctorLocationListSpec } from './doctors.list.js';
 import { doctorSchema, doctorSettingsUpdateSchema } from './doctors.schema.js';
 import { doctorsService, signProfileUrl } from './doctors.service.js';
 
@@ -780,6 +783,14 @@ export const DoctorsController = {
   },
 
   async getAll(req: Request, res: Response) {
+    if (wantsPagedList(req)) {
+      const spec =
+        req.query['view'] === 'locations'
+          ? doctorLocationListSpec
+          : await withOnboardingSort(req, doctorListSpec, 'doctors');
+      await sendPagedList(req, res, spec, (rows) => doctorsService.completeDoctors(pool, rows));
+      return;
+    }
     try {
       const speciality = req.query['speciality'] as string || req.query['specialization'] as string;
       const search = req.query['search'] as string;

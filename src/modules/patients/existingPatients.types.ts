@@ -42,6 +42,9 @@ export interface ExistingPatientListingItem {
   city: string | null;
   state: string | null;
   pincode: string | null;
+  /** Where the patient is registered, e.g. to book a bed for them. */
+  hospital_id: string | null;
+  branch_id: string | null;
   total_previous_visits: number;
   last_visit_date: string | null;
   status: string;

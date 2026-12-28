@@ -10,7 +10,9 @@ import {toAppError} from '@/http/toAppError.js';
 import {scopedDoctorId} from '@/modules/appointments/appointmentAccess.js';
 import {patientPortalService} from '@/modules/patient_portal/patient_portal.service.js';
 import {patientTimelinesService} from '@/modules/patient_timelines/patientTimelines.service.js';
+import {sendPagedList, wantsPagedList} from '@/shared/index.js';
 
+import {prescriptionListSpec} from './prescriptions.list.js';
 import {prescriptionsService} from './prescriptions.service.js';
 
 /**
@@ -108,6 +110,20 @@ export const PrescriptionsController = {
         }
         effectivePatientId = undefined;
         effectiveUserId = undefined;
+      }
+
+      // Patients keep the list below, which finds all of their records.
+      if (wantsPagedList(req) && !ownIds) {
+        const spec = prescriptionListSpec({
+          // A blank parameter narrows nothing, as in the unpaged list.
+          doctorId: doctor_id || null,
+          patientId: effectivePatientId?.trim() || effectiveUserId?.trim() || null,
+          appointmentId: appointment_id?.trim() || null,
+        });
+        await sendPagedList(req, res, spec, (rows) =>
+          prescriptionsService.completePrescriptions(pool, rows),
+        );
+        return;
       }
 
       const prescriptions = await prescriptionsService.getPrescriptions({

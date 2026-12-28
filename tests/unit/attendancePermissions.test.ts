@@ -64,7 +64,8 @@ describe('Own attendance needs an RBAC permission', () => {
     expect(service.submitRegularization).not.toHaveBeenCalled();
   });
 
-  it.each(['DOCTOR_ATTENDANCE', 'ATTENDANCE'])('%s: Read only views, Create also punches', async (slug) => {
+  it('Attendance & Shifts: Read only views, Create also punches', async () => {
+    const slug = 'ATTENDANCE';
     state.rows = [{ module_slug: slug, can_read: true }];
     for (const path of READS) expect(await read(path)).toBe(200);
     expect(await punch()).toBe(403);
@@ -74,6 +75,16 @@ describe('Own attendance needs an RBAC permission', () => {
     invalidateEffectiveAccessCache();
     expect(await punch()).toBe(200);
     expect(await regularize()).toBe(201);
+  });
+
+  it('a role still on Doctor Attendance keeps its own attendance, and gets nobody else’s', async () => {
+    state.rows = [{ module_slug: 'DOCTOR_ATTENDANCE', can_read: true, can_create: true }];
+    for (const path of READS) expect(await read(path)).toBe(200);
+    expect(await punch()).toBe(200);
+    for (const path of ['records', 'dashboard', 'shifts', 'regularizations', 'export']) {
+      expect(await read(`admin/${path}`)).toBe(403);
+    }
+    expect((await request(app).post('/attendance/admin/manual-entry').send({})).status).toBe(403);
   });
 
   it('registers DASHBOARD once, so a role can be granted it', () => {

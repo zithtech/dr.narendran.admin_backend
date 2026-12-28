@@ -4,6 +4,7 @@ import jwt from 'jsonwebtoken';
 import { env } from '@/config/env.js';
 import { pool } from '@/db/pool.js';
 import { ForbiddenError, UnauthorizedError } from '@/http/errors.js';
+import { isCurrentPasswordVersion, passwordVersionOf } from '@/modules/auth/passwordVersion.js';
 
 import type { AuthenticatedLabRequest, LabPortalAuthPayload } from './lab_portal.types.js';
 
@@ -33,7 +34,7 @@ export async function requireLabPortalAuth(
   const client = await pool.connect();
   try {
     const { rows } = await client.query(
-      `SELECT id, lab_id, username, email, status, must_change_password 
+      `SELECT id, lab_id, username, email, status, must_change_password, password_hash 
        FROM lab_portal_users 
        WHERE id = $1 AND lab_id = $2`,
       [payload.userId, payload.labId],
@@ -46,6 +47,11 @@ export async function requireLabPortalAuth(
     const user = rows[0];
     if (user.status !== 'ACTIVE') {
       return next(new ForbiddenError('Lab portal account is deactivated.'));
+    }
+
+    // A changed or reset password ends every session opened with the old one.
+    if (!isCurrentPasswordVersion(payload.pv, passwordVersionOf(user.password_hash))) {
+      return next(new UnauthorizedError('Your session has ended. Please sign in again.'));
     }
 
     req.labUser = {

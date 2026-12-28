@@ -1,10 +1,18 @@
 import type { Request, Response } from 'express';
 import { z } from 'zod';
+
+import { sendPagedList, wantsPagedList } from '@/shared/index.js';
+
+import { linkedMedicalListSpec } from './linked_medicals.list.js';
 import { linkedMedicalSchema } from './linked_medicals.schema.js';
 import { linkedMedicalsService } from './linked_medicals.service.js';
 
 export const linkedMedicalsController = {
   async getAll(req: Request, res: Response) {
+    if (wantsPagedList(req)) {
+      await sendPagedList(req, res, linkedMedicalListSpec);
+      return;
+    }
     const data = await linkedMedicalsService.getAll();
     res.json(data);
   },

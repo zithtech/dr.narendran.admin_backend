@@ -120,6 +120,7 @@ export interface MedicalHistorySummary {
 export interface MedicalHistoryResponse {
   patient: {
     id: string;
+    patient_code?: string | null | undefined;
     name: string;
     date_of_birth: string | null;
     age: number | null;
@@ -175,6 +176,7 @@ export interface SecondOpinionRequest {
 
 export interface PatientSummaryDetail {
   id: string;
+  patient_code?: string | null | undefined;
   name: string;
   date_of_birth: string | null;
   age: number | null;

@@ -100,6 +100,11 @@ export const roomSchema = z
 
 export const branchFilterSchema = z.object({
   hospital_id: z.uuid('Invalid hospital').optional(),
+  /** Also list inactive branches that still have admitted patients. */
+  with_open_admissions: z
+    .enum(['true', 'false'])
+    .optional()
+    .transform((v) => v === 'true'),
 });
 
 export const roomFilterSchema = z.object({

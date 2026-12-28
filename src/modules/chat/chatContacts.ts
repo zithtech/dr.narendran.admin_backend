@@ -105,7 +105,7 @@ export async function getRelatedPatients(
        SELECT p.id,
               p.user_account_id,
               p.name,
-              COALESCE(NULLIF(p.patient_code, ''), NULLIF(p.legacy_patient_code, '')) AS patient_code,
+              COALESCE(NULLIF(p.patient_code, ''), NULLIF(p.patient_id, ''), NULLIF(p.legacy_patient_code, '')) AS patient_code,
               NULL::text AS specialization,
               p.profile_image_url,
               conv.id AS conversation_id,
@@ -126,6 +126,7 @@ export async function getRelatedPatients(
        WHERE $2::text IS NULL
           OR p.name ILIKE $2
           OR p.patient_code ILIKE $2
+          OR p.patient_id ILIKE $2
           OR p.legacy_patient_code ILIKE $2
      )
      SELECT id, user_account_id, name, patient_code, specialization, profile_image_url,

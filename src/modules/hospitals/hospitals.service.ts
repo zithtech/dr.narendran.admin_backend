@@ -1,4 +1,4 @@
-import { generateReferenceCode, withClient } from '@/shared/index.js';
+import { databaseTimeZone, generateReferenceCode, withClient } from '@/shared/index.js';
 
 import type { HospitalListQuery } from './hospitals.schema.js';
 
@@ -126,12 +126,11 @@ export class HospitalsService {
       );
 
       // Facet counts over every hospital, like the page's own filter options.
-      // An unknown zone name falls back to UTC instead of failing the query.
       const { rows: facetRows } = await client.query(
         'SELECT h.status::text AS status, ' + CONTACT_LEVEL + ' AS contact,' +
-          " to_char(h.created_at AT TIME ZONE COALESCE((SELECT name FROM pg_timezone_names WHERE name = $1), 'UTC'), 'YYYY-MM') AS month," +
+          " to_char(h.created_at AT TIME ZONE $1::text, 'YYYY-MM') AS month," +
           ' COUNT(*)::int AS n FROM hospitals h GROUP BY 1, 2, 3',
-        [query.tz ?? 'UTC'],
+        [await databaseTimeZone(query.tz ?? 'UTC')],
       );
       const facets: HospitalFacetCounts = { status: {}, contact: {}, added: {} };
       let overall = 0;

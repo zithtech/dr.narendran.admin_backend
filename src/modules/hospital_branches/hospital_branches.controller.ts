@@ -7,14 +7,21 @@ import {
   sendBadRequest,
   sendCreated,
   sendNotFound,
+  sendPagedList,
   sendSuccess,
+  wantsPagedList,
 } from '@/shared/index.js';
 
+import { branchListSpec } from './hospital_branches.list.js';
 import { branchSchema } from './hospital_branches.schema.js';
 import { hospitalBranchesService } from './hospital_branches.service.js';
 
 export const HospitalBranchesController = {
   async getAll(req: Request, res: Response) {
+    if (wantsPagedList(req)) {
+      await sendPagedList(req, res, branchListSpec);
+      return;
+    }
     try {
       const hospitalId = (req.query['hospital_id'] as string) || (req.query['hospitalId'] as string);
       const branches = await hospitalBranchesService.getAllBranches(hospitalId);

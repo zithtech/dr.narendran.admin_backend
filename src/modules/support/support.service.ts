@@ -2,6 +2,7 @@ import { pool } from '@/db/pool.js';
 import { ForbiddenError, NotFoundError, ValidationError } from '@/http/errors.js';
 import { logger } from '@/lib/logger.js';
 import { notificationService } from '@/modules/notifications/notification.service.js';
+import { rbacService } from '@/modules/rbac/rbac.service.js';
 
 import { supportAIService } from './support.ai.service.js';
 import { supportRepository } from './support.repository.js';
@@ -15,6 +16,74 @@ import type {
   TicketPriority,
   TicketStatus,
 } from './support.types.js';
+
+/** Modules whose tickets an agent works; `SUPPORT` stands for both, as on the routes. */
+const SUPPORT_MODULES = ['PATIENT_SUPPORT', 'DOCTOR_SUPPORT'] as const;
+
+/**
+ * A support agent is a staff user account whose role may update support tickets
+ * (Roles & Permissions), the same check the assign and reply routes make.
+ */
+async function roleWorksSupport(role: string): Promise<boolean> {
+  for (const slug of SUPPORT_MODULES) {
+    if (await rbacService.hasPermission(role, slug, 'update', ['SUPPORT'])) return true;
+  }
+  return false;
+}
+
+async function supportAgents(accounts: SupportAgent[]): Promise<SupportAgent[]> {
+  const byRole = new Map<string, Promise<boolean>>();
+  const allowed = await Promise.all(
+    accounts.map((a) => {
+      const role = (a.role ?? '').trim();
+      if (!byRole.has(role)) byRole.set(role, role ? roleWorksSupport(role) : Promise.resolve(false));
+      return byRole.get(role)!;
+    }),
+  );
+  return accounts.filter((_, i) => allowed[i]);
+}
+
+/** The agent a ticket may be given to, or a ValidationError saying why not. */
+async function assignableAgent(agentId: string): Promise<SupportAgent> {
+  const agent = await supportRepository.findStaffAccountById(agentId);
+  if (!agent) {
+    throw new ValidationError('Selected support agent does not exist.');
+  }
+  if (agent.status !== 'ACTIVE') {
+    throw new ValidationError('Cannot assign ticket to an inactive agent account.');
+  }
+  if (!(await roleWorksSupport(agent.role))) {
+    throw new ValidationError('The selected user\'s role cannot work support tickets.');
+  }
+  return agent;
+}
+
+/** Tells the newly assigned agent, unless they assigned the ticket to themselves. */
+function notifyAssignee(ticket: SupportTicket, assignedTo: string | null | undefined, actorId: string): void {
+  if (!assignedTo || assignedTo === ticket.assigned_to || assignedTo === actorId) return;
+  const isDoctor = ticket.user_type?.toUpperCase() === 'DOCTOR';
+  void Promise.resolve(
+    notificationService?.sendToUser(
+      assignedTo,
+      {
+        type: 'SUPPORT_TICKET_ASSIGNED',
+        title: `Ticket ${ticket.ticket_number} assigned to you`,
+        body: `${isDoctor ? 'Doctor' : 'Patient'} support: "${ticket.subject.slice(0, 80)}"`,
+        entityType: 'SUPPORT_TICKET',
+        entityId: ticket.id,
+        route: 'SupportTicket',
+        data: {
+          ticketId: ticket.id,
+          ticketNumber: ticket.ticket_number,
+          userType: isDoctor ? 'DOCTOR' : 'PATIENT',
+        },
+      },
+      { saveInApp: true },
+    ),
+  ).catch((err: unknown) =>
+    logger.warn({ err, ticketId: ticket.id }, 'Failed to notify the assigned support agent'),
+  );
+}
 
 export interface FAQItem {
   id: string;
@@ -660,7 +729,7 @@ export class SupportService {
   }
 
   async getActiveAgents(): Promise<SupportAgent[]> {
-    return supportRepository.listActiveSupportAgents();
+    return supportAgents(await supportRepository.listActiveStaffAccounts());
   }
 
   async getAdminTickets(filters: {
@@ -730,10 +799,7 @@ export class SupportService {
 
     // Validate assignedTo if provided
     if (updates.assignedTo !== undefined && updates.assignedTo !== null) {
-      const agent = await supportRepository.findAdminUserById(updates.assignedTo);
-      if (agent?.status !== 'ACTIVE') {
-        throw new ValidationError('Selected support agent does not exist or is inactive.');
-      }
+      await assignableAgent(updates.assignedTo);
     }
 
     const resolvedAt = updates.status === 'RESOLVED' ? new Date() : (updates.status ? null : undefined);
@@ -768,6 +834,8 @@ export class SupportService {
       },
     });
 
+    notifyAssignee(existing, updates.assignedTo, adminId);
+
     // Notify doctor or patient if resolved or closed
     if (updates.status === 'RESOLVED' && existing.status !== 'RESOLVED') {
       const isDoctor = existing.user_type?.toUpperCase() === 'DOCTOR';
@@ -801,13 +869,7 @@ export class SupportService {
 
     let agentName = 'Unassigned';
     if (assignedTo) {
-      const agent = await supportRepository.findAdminUserById(assignedTo);
-      if (!agent) {
-        throw new ValidationError('Selected support agent does not exist.');
-      }
-      if (agent.status !== 'ACTIVE') {
-        throw new ValidationError('Cannot assign ticket to an inactive agent account.');
-      }
+      const agent = await assignableAgent(assignedTo);
       agentName = agent.name || agent.username;
     }
 
@@ -830,6 +892,8 @@ export class SupportService {
       oldValue: { assigned_to: ticket.assigned_to },
       newValue: { assigned_to: assignedTo, agent_name: agentName },
     });
+
+    notifyAssignee(ticket, assignedTo, adminId);
 
     return updated!;
   }

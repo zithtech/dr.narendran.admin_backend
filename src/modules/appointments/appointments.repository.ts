@@ -51,8 +51,8 @@ export function getKolkataDateAndTime(dateInput: string | Date): { dateStr: stri
 import crypto from 'crypto';
 
 import { pool } from '@/db/pool.js';
-import { toStoredPhone } from '@/lib/phone.js';
 import { BadRequestError, ConflictError, NotFoundError } from '@/http/errors.js';
+import { toStoredPhone } from '@/lib/phone.js';
 import {
   blockCoversTimeSql,
   blockedDateExpr,
@@ -62,6 +62,7 @@ import { lockDoctorSchedule } from '@/modules/doctor_availability/scheduleLock.j
 import { isActiveDoctorStatus } from '@/modules/doctors/doctorStatus.js';
 
 import { formatAppointmentDateTime } from './appointments.formatter.js';
+import { ADMIN_APPOINTMENT_SELECT } from './appointments.list.js';
 import type {
   AdminAppointmentFilter,
   AdminAppointmentItem,
@@ -1181,83 +1182,51 @@ export async function getAllAppointments(filters?: AdminAppointmentFilter): Prom
 
   const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
 
-  const query = `
-    SELECT 
-      a.id,
-      a.patient_id AS "patientId",
-      COALESCE(CASE WHEN p.patient_id IS NOT NULL AND p.patient_id != '' THEN p.name || ' (' || p.patient_id || ')' ELSE p.name END, a.patient_name, 'Patient') AS "patientName",
-      COALESCE(p.phone, a.patient_phone, '') AS "patientPhone",
-      p.email AS "patientEmail",
-      p.gender AS "patientGender",
-      p.date_of_birth AS "patientDob",
-      a.doctor_id AS "doctorId",
-      COALESCE(d.name, 'Doctor') AS "doctorName",
-      d.specialization AS "doctorSpecialty",
-      d.phone AS "doctorPhone",
-      d.email AS "doctorEmail",
-      hb.name AS "branchName",
-      h.name AS "hospitalName",
-      a.slot_id AS "slotId",
-      a.scheduled_start AS "scheduledStart",
-      a.scheduled_end AS "scheduledEnd",
-      a.token_number AS "tokenNumber",
-      a.purpose,
-      a.patient_note AS "patientNote",
-      a.status,
-      a.reschedule_reason AS "rescheduleReason",
-      a.cancellation_reason AS "cancellationReason",
-      a.cancelled_by AS "cancelledBy",
-      a.created_at AS "createdAt",
-      a.updated_at AS "updatedAt"
-    FROM appointments a
-    LEFT JOIN doctors d ON (a.doctor_id = d.user_account_id OR a.doctor_id = d.id)
-    LEFT JOIN patients p ON (a.patient_id = p.user_account_id OR a.patient_id = p.id)
-    -- One branch/hospital per appointment: the doctor's, else the patient's.
-    -- An OR join here returned the appointment twice when they differed.
-    LEFT JOIN hospital_branches hb ON hb.id = COALESCE(d.branch_id, p.branch_id)
-    LEFT JOIN hospitals h ON h.id = COALESCE(d.hospital_id, p.hospital_id)
+  const query = `${ADMIN_APPOINTMENT_SELECT}
     ${whereClause}
     ORDER BY a.scheduled_start DESC
   `;
 
   const { rows } = await pool.query<any>(query, values);
+  return rows.map(formatAdminAppointment);
+}
 
-  return rows.map((r) => {
-    const { dateStr, timeStr } = formatAppointmentDateTime(r.scheduledStart);
-    const rawToken = r.tokenNumber ? String(r.tokenNumber).trim() : '01';
-    const tokenDisplay = rawToken.startsWith('#') ? rawToken : `#${rawToken}`;
+/** A row of ADMIN_APPOINTMENT_SELECT the way the admin app shows it. */
+export function formatAdminAppointment(r: any): AdminAppointmentItem {
+  const { dateStr, timeStr } = formatAppointmentDateTime(r.scheduledStart);
+  const rawToken = r.tokenNumber ? String(r.tokenNumber).trim() : '01';
+  const tokenDisplay = rawToken.startsWith('#') ? rawToken : `#${rawToken}`;
 
-    return {
-      id: r.id,
-      patientId: r.patientId || '',
-      patientName: r.patientName,
-      patientPhone: r.patientPhone || '',
-      patientEmail: r.patientEmail ?? undefined,
-      patientGender: r.patientGender ?? undefined,
-      patientDob: r.patientDob ? String(r.patientDob).split('T')[0] : undefined,
-      doctorId: r.doctorId,
-      doctorName: r.doctorName.startsWith('Dr.') ? r.doctorName : `Dr. ${r.doctorName}`,
-      doctorSpecialty: r.doctorSpecialty ?? undefined,
-      doctorPhone: r.doctorPhone ?? undefined,
-      doctorEmail: r.doctorEmail ?? undefined,
-      branchName: r.branchName ?? undefined,
-      hospitalName: r.hospitalName ?? undefined,
-      slotId: r.slotId ?? undefined,
-      scheduledStart: new Date(r.scheduledStart).toISOString(),
-      scheduledEnd: new Date(r.scheduledEnd).toISOString(),
-      date: dateStr,
-      time: timeStr,
-      tokenNumber: tokenDisplay,
-      purpose: r.purpose || 'Consultation',
-      patientNote: r.patientNote ?? undefined,
-      status: r.status,
-      rescheduleReason: r.rescheduleReason ?? undefined,
-      cancellationReason: r.cancellationReason ?? undefined,
-      cancelledBy: r.cancelledBy ?? undefined,
-      createdAt: new Date(r.createdAt).toISOString(),
-      updatedAt: new Date(r.updatedAt).toISOString(),
-    };
-  });
+  return {
+    id: r.id,
+    patientId: r.patientId || '',
+    patientName: r.patientName,
+    patientPhone: r.patientPhone || '',
+    patientEmail: r.patientEmail ?? undefined,
+    patientGender: r.patientGender ?? undefined,
+    patientDob: r.patientDob ? String(r.patientDob).split('T')[0] : undefined,
+    doctorId: r.doctorId,
+    doctorName: r.doctorName.startsWith('Dr.') ? r.doctorName : `Dr. ${r.doctorName}`,
+    doctorSpecialty: r.doctorSpecialty ?? undefined,
+    doctorPhone: r.doctorPhone ?? undefined,
+    doctorEmail: r.doctorEmail ?? undefined,
+    branchName: r.branchName ?? undefined,
+    hospitalName: r.hospitalName ?? undefined,
+    slotId: r.slotId ?? undefined,
+    scheduledStart: new Date(r.scheduledStart).toISOString(),
+    scheduledEnd: new Date(r.scheduledEnd).toISOString(),
+    date: dateStr,
+    time: timeStr,
+    tokenNumber: tokenDisplay,
+    purpose: r.purpose || 'Consultation',
+    patientNote: r.patientNote ?? undefined,
+    status: r.status,
+    rescheduleReason: r.rescheduleReason ?? undefined,
+    cancellationReason: r.cancellationReason ?? undefined,
+    cancelledBy: r.cancelledBy ?? undefined,
+    createdAt: new Date(r.createdAt).toISOString(),
+    updatedAt: new Date(r.updatedAt).toISOString(),
+  };
 }
 
 export async function getDoctorDailySchedules(params?: {

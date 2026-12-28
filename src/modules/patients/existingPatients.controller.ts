@@ -1,5 +1,9 @@
 import type { Request, Response } from 'express';
+
+import { sendPagedList, wantsPagedList } from '@/shared/index.js';
+
 import { existingPatientsService } from './existingPatients.service.js';
+import { existingPatientListSpec } from './patients.list.js';
 
 function getParam(param: string | string[] | undefined): string {
   if (Array.isArray(param)) return param[0] || '';
@@ -14,6 +18,11 @@ export const ExistingPatientsController = {
     const page = Number(req.query['page']) || 1;
     const limit = Number(req.query['limit']) || 20;
     const tenantId = (req as any).user?.tenant_id || undefined;
+
+    if (wantsPagedList(req)) {
+      await sendPagedList(req, res, existingPatientListSpec(tenantId ?? null));
+      return;
+    }
 
     const result = await existingPatientsService.listExistingPatients({
       search,

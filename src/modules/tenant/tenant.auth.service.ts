@@ -13,6 +13,12 @@ import {
 } from '@/templates/passwordResetEmail.js';
 import { settingsService } from '@/modules/settings/settings.service.js';
 import { type PortalUrlContext, resolveEmailLinkBaseUrl } from '@/utils/portalUrl.js';
+import {
+  ADMIN_RESET_PATH,
+  CLIENT_RESET_ACCOUNT_TABLES,
+  isClientResetAccountTable,
+  WRONG_PORTAL_FOR_ADMIN_MESSAGE,
+} from '@/utils/passwordResetPortal.js';
 
 export function validatePasswordStrength(password: string): { isValid: boolean; errors: string[] } {
   const errors: string[] = [];
@@ -557,10 +563,13 @@ export class TenantAuthService {
       if (matchedUser) {
         const email = matchedUser.email;
 
-        // Invalidate existing active reset tokens for this email
+        // Invalidate existing active Admin Portal reset tokens for this email
+        // (Client Portal tokens belong to the separate client-portals/auth flow).
         await client.query(
-          `UPDATE password_reset_tokens SET used = true WHERE lower(email) = $1 AND used = false`,
-          [email.toLowerCase()],
+          `UPDATE password_reset_tokens SET used = true
+            WHERE lower(email) = $1 AND used = false
+              AND (account_table IS NULL OR NOT (account_table = ANY($2::text[])))`,
+          [email.toLowerCase(), [...CLIENT_RESET_ACCOUNT_TABLES]],
         );
 
         // Generate a unique, securely generated, time-limited token
@@ -576,7 +585,7 @@ export class TenantAuthService {
         // Only a server-configured origin: the request's Origin when it is on the
         // allowlist, else the configured app URL (see resolveEmailLinkBaseUrl).
         const cleanOrigin = resolveEmailLinkBaseUrl(urlContext).replace(/\/+$/, '');
-        const resetUrl = `${cleanOrigin}/reset-password?token=${token}`;
+        const resetUrl = `${cleanOrigin}${ADMIN_RESET_PATH}?token=${token}`;
 
         // Retrieve hospital branding settings (Hospital Name and Logo)
         let hospitalName = 'Dr. Narendran HMS';
@@ -666,6 +675,9 @@ export class TenantAuthService {
       }
 
       const row = rows[0];
+      if (isClientResetAccountTable(row.account_table)) {
+        return { valid: false, error: WRONG_PORTAL_FOR_ADMIN_MESSAGE };
+      }
       if (row.used) {
         return { valid: false, error: 'This password reset link has already been used.' };
       }
@@ -703,6 +715,9 @@ export class TenantAuthService {
         [cleanToken],
       );
 
+      if (rows.length > 0 && isClientResetAccountTable(rows[0].account_table)) {
+        throw new BadRequestError(WRONG_PORTAL_FOR_ADMIN_MESSAGE);
+      }
       if (rows.length === 0 || rows[0].used || new Date(rows[0].expires_at) <= new Date()) {
         throw new BadRequestError('This password reset link is invalid, expired, or has already been used.');
       }
@@ -765,10 +780,12 @@ export class TenantAuthService {
         [tokenRecord.id],
       );
 
-      // Invalidate any other active reset tokens for this email as well
+      // Invalidate any other active Admin Portal reset tokens for this email as well
       await client.query(
-        `UPDATE password_reset_tokens SET used = true WHERE lower(email) = lower($1) AND used = false`,
-        [email],
+        `UPDATE password_reset_tokens SET used = true
+          WHERE lower(email) = lower($1) AND used = false
+            AND (account_table IS NULL OR NOT (account_table = ANY($2::text[])))`,
+        [email, [...CLIENT_RESET_ACCOUNT_TABLES]],
       );
 
       return true;

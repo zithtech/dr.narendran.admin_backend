@@ -12,6 +12,7 @@ import { NotificationType } from '../notifications/notification.types.js';
 import { PrescriptionTemplatesService } from '../prescription_templates/prescription_templates.service.js';
 import { s3Service } from '../s3/s3.service.js';
 import { medicineScheduleService } from './medicineSchedule.service.js';
+import { PRESCRIPTION_LIST_SELECT } from './prescriptions.list.js';
 
 export interface PrescriptionDoctorSummary {
   id: string;
@@ -390,69 +391,7 @@ export class PrescriptionsService {
       const offset = filters?.offset && filters.offset >= 0 ? filters.offset : 0;
 
       const query = `
-        SELECT 
-          p.id,
-          p.prescription_number,
-          COALESCE(pat.id, pat_appt.id, p.patient_id) as patient_id,
-          p.appointment_id,
-          p.prescription_date,
-          p.status,
-          p.additional_notes,
-          p.created_at,
-          p.image_url,
-          p.prescription_type,
-          p.prescription_url,
-          p.follow_up_days,
-          p.follow_up_date,
-          p.follow_up_status,
-          COALESCE(
-            CASE 
-              WHEN NULLIF(pat.patient_id, '') IS NOT NULL AND NULLIF(pat.name, '') IS NOT NULL 
-                THEN pat.name || ' (' || pat.patient_id || ')'
-              WHEN NULLIF(pat.name, '') IS NOT NULL 
-                THEN pat.name
-              WHEN NULLIF(pat_appt.patient_id, '') IS NOT NULL AND NULLIF(pat_appt.name, '') IS NOT NULL 
-                THEN pat_appt.name || ' (' || pat_appt.patient_id || ')'
-              WHEN NULLIF(pat_appt.name, '') IS NOT NULL 
-                THEN pat_appt.name
-              WHEN appt.patient_name IS NOT NULL 
-                THEN appt.patient_name
-              ELSE 'Patient'
-            END
-          ) as patient_name,
-          COALESCE(pat.patient_id, pat_appt.patient_id) as patient_code,
-          COALESCE(NULLIF(pat.phone, ''), NULLIF(pat_appt.phone, ''), appt.patient_phone) as patient_phone,
-          COALESCE(pat.gender, pat_appt.gender) as patient_gender,
-          COALESCE(pat.date_of_birth, pat_appt.date_of_birth) as patient_dob,
-          COALESCE(pat.blood_group, pat_appt.blood_group) as patient_blood_group,
-          COALESCE(pat.height_cm, pat_appt.height_cm) as patient_height_cm,
-          COALESCE(pat.weight_kg, pat_appt.weight_kg) as patient_weight_kg,
-          COALESCE(pat.blood_pressure, pat_appt.blood_pressure) as patient_blood_pressure,
-          COALESCE(pat.blood_sugar, pat_appt.blood_sugar) as patient_blood_sugar,
-          COALESCE(pat.body_temperature, pat_appt.body_temperature) as patient_body_temperature,
-          COALESCE(pat.custom_vitals, pat_appt.custom_vitals) as patient_custom_vitals,
-          d.id as doctor_id,
-          d.name as doctor_name,
-          COALESCE(NULLIF(d.specialization, ''), 'General Medicine') as doctor_specialty,
-          h.name as hospital_name,
-          b.name as branch_name
-        FROM prescriptions p
-        LEFT JOIN patients pat ON (
-          p.patient_id = pat.id 
-          OR p.patient_id = pat.user_account_id 
-          OR p.patient_id = pat.user_id
-        )
-        LEFT JOIN appointments appt ON p.appointment_id = appt.id
-        LEFT JOIN patients pat_appt ON (
-          pat.id IS NULL AND (
-            appt.patient_id = pat_appt.id 
-            OR appt.patient_id = pat_appt.user_account_id 
-            OR appt.patient_id = pat_appt.user_id
-          )
-        )
-        LEFT JOIN doctors d ON p.doctor_id = d.id
-        LEFT JOIN hospitals h ON d.hospital_id = h.id
-        LEFT JOIN hospital_branches b ON d.branch_id = b.id
+        ${PRESCRIPTION_LIST_SELECT}
         ${whereClause}
         ORDER BY p.prescription_date DESC, p.created_at DESC, p.id
         LIMIT $${paramIdx} OFFSET $${paramIdx + 1}
@@ -460,171 +399,179 @@ export class PrescriptionsService {
       params.push(limit, offset);
 
       const { rows } = await client.query(query, params);
-      if (rows.length === 0) return [];
-
-      const rxIds = rows.map((r: any) => r.id);
-
-      const medRes = await client.query(`
-        SELECT pm.*, 
-               m.generic_name, 
-               m.dosage_form, 
-               m.manufacturer, 
-               m.therapeutic_category, 
-               m.mrp, 
-               m.final_price
-        FROM prescription_medicines pm
-        LEFT JOIN medicines m ON pm.medicine_id = m.id
-        WHERE pm.prescription_id = ANY($1::uuid[])
-        ORDER BY pm.created_at ASC
-      `, [rxIds]);
-
-      const medMap = new Map<string, PrescriptionMedicineItem[]>();
-      for (const m of medRes.rows) {
-        if (!medMap.has(m.prescription_id)) {
-          medMap.set(m.prescription_id, []);
-        }
-        medMap.get(m.prescription_id)!.push({
-          id: m.id,
-          prescription_id: m.prescription_id,
-          medicine_id: m.medicine_id || undefined,
-          medicine_name: m.medicine_name,
-          strength: m.strength || undefined,
-          dosage: m.dosage || undefined,
-          frequency: m.frequency || undefined,
-          duration: m.duration || undefined,
-          food_instruction: m.food_instruction || undefined,
-          instructions: m.instructions || undefined,
-          prescribed_quantity: parseInt(m.prescribed_quantity, 10) || 1,
-          generic_name: m.generic_name || undefined,
-          dosage_form: m.dosage_form || undefined,
-          manufacturer: m.manufacturer || undefined,
-          therapeutic_category: m.therapeutic_category || undefined,
-          mrp: m.mrp != null ? Number(m.mrp) : null,
-          final_price: m.final_price != null ? Number(m.final_price) : null,
-        });
-      }
-
-      const labRes = await client.query(`
-        SELECT 
-          plt.id,
-          plt.prescription_id,
-          plt.lab_test_id,
-          plt.test_name,
-          plt.instructions,
-          plt.lab_id,
-          plt.created_at,
-          lt.test_type,
-          lt.description as test_description,
-          lt.price as test_price,
-          l.id as lab_id_val,
-          l.name as lab_name,
-          l.phone as lab_phone,
-          l.email as lab_email,
-          l.address_line_1,
-          l.address_line_2,
-          l.city as lab_city,
-          l.state,
-          l.pincode,
-          l.map_link as lab_map_link,
-          l.start_time,
-          l.end_time,
-          l.contact_visibility,
-          CONCAT_WS(', ', NULLIF(l.address_line_1, ''), NULLIF(l.address_line_2, ''), NULLIF(l.city, '')) as lab_address
-        FROM prescription_lab_tests plt
-        LEFT JOIN lab_tests lt ON plt.lab_test_id = lt.id
-        LEFT JOIN labs l ON plt.lab_id = l.id
-        WHERE plt.prescription_id = ANY($1::uuid[])
-        ORDER BY plt.created_at ASC
-      `, [rxIds]);
-
-      const labMap = new Map<string, PrescribedLabTestItem[]>();
-      for (const row of labRes.rows) {
-        if (!labMap.has(row.prescription_id)) {
-          labMap.set(row.prescription_id, []);
-        }
-        const labItem: PrescribedLabTestItem = {
-          id: row.id,
-          prescription_id: row.prescription_id,
-          lab_test_id: row.lab_test_id || undefined,
-          test_name: row.test_name,
-          instructions: row.instructions || undefined,
-          test_type: row.test_type || undefined,
-          description: row.test_description || undefined,
-          price: row.test_price != null ? Number(row.test_price) : undefined,
-          lab_id: row.lab_id || undefined,
-          lab_name: row.lab_name || undefined,
-          lab_city: row.lab_city || undefined,
-          lab_address: row.lab_address || undefined,
-          lab_phone: row.contact_visibility !== false ? (row.lab_phone || undefined) : undefined,
-          lab_map_link: row.lab_map_link || undefined,
-        };
-        if (row.lab_id && row.lab_name) {
-          labItem.lab = {
-            id: row.lab_id_val || row.lab_id,
-            name: row.lab_name,
-            phone: row.contact_visibility !== false ? (row.lab_phone || undefined) : undefined,
-            email: row.lab_email || undefined,
-            address_line_1: row.address_line_1 || undefined,
-            address_line_2: row.address_line_2 || undefined,
-            city: row.lab_city || undefined,
-            state: row.state || undefined,
-            pincode: row.pincode || undefined,
-            map_link: row.lab_map_link || undefined,
-            start_time: row.start_time || undefined,
-            end_time: row.end_time || undefined,
-            contact_visibility: row.contact_visibility,
-          };
-        }
-        labMap.get(row.prescription_id)!.push(labItem);
-      }
-
-      const result: FormattedPrescription[] = [];
-      for (const r of rows) {
-        const meds = medMap.get(r.id) || [];
-        const labs = labMap.get(r.id) || [];
-        const dateStr = typeof r.prescription_date === "string"
-          ? r.prescription_date.split("T")[0]
-          : (r.prescription_date ? r.prescription_date.toISOString().split("T")[0] : new Date().toISOString().split("T")[0]);
-        const signedImageUrl = await signPrescriptionImageUrl(r.image_url);
-        const signedPrescriptionUrl = await signPrescriptionImageUrl(r.prescription_url);
-        result.push({
-          id: r.id,
-          prescription_number: r.prescription_number || this.deriveFallbackPrescriptionNumber(r.id, r.hospital_name, r.branch_name),
-          patient_id: r.patient_id || undefined,
-          patient_code: r.patient_code || undefined,
-          patient_name: r.patient_name || undefined,
-          patient_phone: r.patient_phone || undefined,
-          patient_gender: r.patient_gender || undefined,
-          patient_dob: r.patient_dob ? new Date(r.patient_dob).toISOString().split('T')[0] : undefined,
-          appointment_id: r.appointment_id ?? null,
-          prescription_date: dateStr,
-          status: (r.status || "active").toLowerCase() as any,
-          additional_notes: r.additional_notes || undefined,
-          diagnosis: r.additional_notes || undefined,
-          doctor: {
-            id: r.doctor_id || "dr-default",
-            name: r.doctor_name ? `Dr. ${r.doctor_name.replace(/^Dr\.\s*/i, "")}` : "Dr. Narendran",
-            specialization: r.doctor_specialty || "General Medicine",
-            specialty: r.doctor_specialty || "General Medicine",
-          },
-          medicines_count: meds.length,
-          medicines: meds,
-          lab_tests_count: labs.length,
-          lab_tests: labs,
-          created_at: r.created_at ? r.created_at.toISOString() : new Date().toISOString(),
-          image_url: signedImageUrl,
-          prescription_image_url: signedImageUrl,
-          prescription_url: signedPrescriptionUrl || undefined,
-          prescription_type: r.prescription_type || undefined,
-          follow_up_days: r.follow_up_days != null ? Number(r.follow_up_days) : null,
-          follow_up_date: r.follow_up_date ? (typeof r.follow_up_date === 'string' ? r.follow_up_date.split('T')[0] : new Date(r.follow_up_date).toISOString().split('T')[0]) : null,
-          follow_up_status: r.follow_up_status || null,
-        });
-      }
-      return result;
+      return await this.completePrescriptions(client, rows);
     } finally {
       client.release();
     }
+  }
+
+  /** Adds medicines, lab tests and signed file links to rows of PRESCRIPTION_LIST_SELECT. */
+  async completePrescriptions(
+    client: Pick<typeof pool, 'query'>,
+    rows: any[],
+  ): Promise<FormattedPrescription[]> {
+    if (rows.length === 0) return [];
+
+    const rxIds = rows.map((r: any) => r.id);
+
+    const medRes = await client.query(`
+      SELECT pm.*, 
+             m.generic_name, 
+             m.dosage_form, 
+             m.manufacturer, 
+             m.therapeutic_category, 
+             m.mrp, 
+             m.final_price
+      FROM prescription_medicines pm
+      LEFT JOIN medicines m ON pm.medicine_id = m.id
+      WHERE pm.prescription_id = ANY($1::uuid[])
+      ORDER BY pm.created_at ASC
+    `, [rxIds]);
+
+    const medMap = new Map<string, PrescriptionMedicineItem[]>();
+    for (const m of medRes.rows) {
+      if (!medMap.has(m.prescription_id)) {
+        medMap.set(m.prescription_id, []);
+      }
+      medMap.get(m.prescription_id)!.push({
+        id: m.id,
+        prescription_id: m.prescription_id,
+        medicine_id: m.medicine_id || undefined,
+        medicine_name: m.medicine_name,
+        strength: m.strength || undefined,
+        dosage: m.dosage || undefined,
+        frequency: m.frequency || undefined,
+        duration: m.duration || undefined,
+        food_instruction: m.food_instruction || undefined,
+        instructions: m.instructions || undefined,
+        prescribed_quantity: parseInt(m.prescribed_quantity, 10) || 1,
+        generic_name: m.generic_name || undefined,
+        dosage_form: m.dosage_form || undefined,
+        manufacturer: m.manufacturer || undefined,
+        therapeutic_category: m.therapeutic_category || undefined,
+        mrp: m.mrp != null ? Number(m.mrp) : null,
+        final_price: m.final_price != null ? Number(m.final_price) : null,
+      });
+    }
+
+    const labRes = await client.query(`
+      SELECT 
+        plt.id,
+        plt.prescription_id,
+        plt.lab_test_id,
+        plt.test_name,
+        plt.instructions,
+        plt.lab_id,
+        plt.created_at,
+        lt.test_type,
+        lt.description as test_description,
+        lt.price as test_price,
+        l.id as lab_id_val,
+        l.name as lab_name,
+        l.phone as lab_phone,
+        l.email as lab_email,
+        l.address_line_1,
+        l.address_line_2,
+        l.city as lab_city,
+        l.state,
+        l.pincode,
+        l.map_link as lab_map_link,
+        l.start_time,
+        l.end_time,
+        l.contact_visibility,
+        CONCAT_WS(', ', NULLIF(l.address_line_1, ''), NULLIF(l.address_line_2, ''), NULLIF(l.city, '')) as lab_address
+      FROM prescription_lab_tests plt
+      LEFT JOIN lab_tests lt ON plt.lab_test_id = lt.id
+      LEFT JOIN labs l ON plt.lab_id = l.id
+      WHERE plt.prescription_id = ANY($1::uuid[])
+      ORDER BY plt.created_at ASC
+    `, [rxIds]);
+
+    const labMap = new Map<string, PrescribedLabTestItem[]>();
+    for (const row of labRes.rows) {
+      if (!labMap.has(row.prescription_id)) {
+        labMap.set(row.prescription_id, []);
+      }
+      const labItem: PrescribedLabTestItem = {
+        id: row.id,
+        prescription_id: row.prescription_id,
+        lab_test_id: row.lab_test_id || undefined,
+        test_name: row.test_name,
+        instructions: row.instructions || undefined,
+        test_type: row.test_type || undefined,
+        description: row.test_description || undefined,
+        price: row.test_price != null ? Number(row.test_price) : undefined,
+        lab_id: row.lab_id || undefined,
+        lab_name: row.lab_name || undefined,
+        lab_city: row.lab_city || undefined,
+        lab_address: row.lab_address || undefined,
+        lab_phone: row.contact_visibility !== false ? (row.lab_phone || undefined) : undefined,
+        lab_map_link: row.lab_map_link || undefined,
+      };
+      if (row.lab_id && row.lab_name) {
+        labItem.lab = {
+          id: row.lab_id_val || row.lab_id,
+          name: row.lab_name,
+          phone: row.contact_visibility !== false ? (row.lab_phone || undefined) : undefined,
+          email: row.lab_email || undefined,
+          address_line_1: row.address_line_1 || undefined,
+          address_line_2: row.address_line_2 || undefined,
+          city: row.lab_city || undefined,
+          state: row.state || undefined,
+          pincode: row.pincode || undefined,
+          map_link: row.lab_map_link || undefined,
+          start_time: row.start_time || undefined,
+          end_time: row.end_time || undefined,
+          contact_visibility: row.contact_visibility,
+        };
+      }
+      labMap.get(row.prescription_id)!.push(labItem);
+    }
+
+    const result: FormattedPrescription[] = [];
+    for (const r of rows) {
+      const meds = medMap.get(r.id) || [];
+      const labs = labMap.get(r.id) || [];
+      const dateStr = typeof r.prescription_date === "string"
+        ? r.prescription_date.split("T")[0]
+        : (r.prescription_date ? r.prescription_date.toISOString().split("T")[0] : new Date().toISOString().split("T")[0]);
+      const signedImageUrl = await signPrescriptionImageUrl(r.image_url);
+      const signedPrescriptionUrl = await signPrescriptionImageUrl(r.prescription_url);
+      result.push({
+        id: r.id,
+        prescription_number: r.prescription_number || this.deriveFallbackPrescriptionNumber(r.id, r.hospital_name, r.branch_name),
+        patient_id: r.patient_id || undefined,
+        patient_code: r.patient_code || undefined,
+        patient_name: r.patient_name || undefined,
+        patient_phone: r.patient_phone || undefined,
+        patient_gender: r.patient_gender || undefined,
+        patient_dob: r.patient_dob ? new Date(r.patient_dob).toISOString().split('T')[0] : undefined,
+        appointment_id: r.appointment_id ?? null,
+        prescription_date: dateStr,
+        status: (r.status || "active").toLowerCase() as any,
+        additional_notes: r.additional_notes || undefined,
+        diagnosis: r.additional_notes || undefined,
+        doctor: {
+          id: r.doctor_id || "dr-default",
+          name: r.doctor_name ? `Dr. ${r.doctor_name.replace(/^Dr\.\s*/i, "")}` : "Dr. Narendran",
+          specialization: r.doctor_specialty || "General Medicine",
+          specialty: r.doctor_specialty || "General Medicine",
+        },
+        medicines_count: meds.length,
+        medicines: meds,
+        lab_tests_count: labs.length,
+        lab_tests: labs,
+        created_at: r.created_at ? r.created_at.toISOString() : new Date().toISOString(),
+        image_url: signedImageUrl,
+        prescription_image_url: signedImageUrl,
+        prescription_url: signedPrescriptionUrl || undefined,
+        prescription_type: r.prescription_type || undefined,
+        follow_up_days: r.follow_up_days != null ? Number(r.follow_up_days) : null,
+        follow_up_date: r.follow_up_date ? (typeof r.follow_up_date === 'string' ? r.follow_up_date.split('T')[0] : new Date(r.follow_up_date).toISOString().split('T')[0]) : null,
+        follow_up_status: r.follow_up_status || null,
+      });
+    }
+    return result;
   }
 
   async getPrescriptionById(id: string): Promise<FormattedPrescription | null> {

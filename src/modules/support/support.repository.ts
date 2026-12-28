@@ -22,6 +22,10 @@ function safeUuid(val?: string | null): string | null {
  * doctors and other logins live in other tables, so for them it is left empty
  * instead of failing the save.
  */
+/** A user account's first and last name, or NULL when neither is set. */
+const AGENT_NAME = (alias: string) =>
+  `NULLIF(TRIM(CONCAT_WS(' ', ${alias}.first_name, ${alias}.last_name)), '')`;
+
 const adminUserIdOrNull = (param: string) => `(SELECT id FROM admin_users WHERE id = ${param})`;
 
 export class SupportRepository {
@@ -117,14 +121,15 @@ export class SupportRepository {
         d.qualification AS doctor_qualification,
         h.name AS doctor_hospital_name,
         b.name AS doctor_branch_name,
-        au.name AS assigned_agent_name,
-        au.username AS assigned_agent_username
+        COALESCE(${AGENT_NAME('ag')}, ag.username, au.name) AS assigned_agent_name,
+        COALESCE(ag.username, au.username) AS assigned_agent_username
       FROM support_tickets t
       LEFT JOIN users u ON u.id = t.user_id
       LEFT JOIN patients p ON p.id = t.user_id OR p.user_account_id = t.user_id
       LEFT JOIN doctors d ON d.id = t.user_id OR d.user_account_id = t.user_id
       LEFT JOIN hospitals h ON h.id = d.hospital_id
       LEFT JOIN hospital_branches b ON b.id = d.branch_id
+      LEFT JOIN user_accounts ag ON ag.id = t.assigned_to
       LEFT JOIN admin_users au ON au.id = t.assigned_to
       WHERE t.id = $1 ${userConstraint}
       LIMIT 1`,
@@ -207,8 +212,8 @@ export class SupportRepository {
         d.qualification AS doctor_qualification,
         h.name AS doctor_hospital_name,
         b.name AS doctor_branch_name,
-        au.name AS assigned_agent_name,
-        au.username AS assigned_agent_username,
+        COALESCE(${AGENT_NAME('ag')}, ag.username, au.name) AS assigned_agent_name,
+        COALESCE(ag.username, au.username) AS assigned_agent_username,
         (
           SELECT message FROM support_ticket_messages m 
           WHERE m.ticket_id = t.id 
@@ -225,6 +230,7 @@ export class SupportRepository {
       LEFT JOIN doctors d ON d.id = t.user_id OR d.user_account_id = t.user_id
       LEFT JOIN hospitals h ON h.id = d.hospital_id
       LEFT JOIN hospital_branches b ON b.id = d.branch_id
+      LEFT JOIN user_accounts ag ON ag.id = t.assigned_to
       LEFT JOIN admin_users au ON au.id = t.assigned_to
       WHERE ${whereClause}
       ORDER BY t.created_at DESC
@@ -385,19 +391,25 @@ export class SupportRepository {
     };
   }
 
-  async listActiveSupportAgents(): Promise<SupportAgent[]> {
+  /**
+   * Active staff user accounts (never patients). Whether each may work support
+   * tickets is decided by its role's permissions, in the service.
+   */
+  async listActiveStaffAccounts(): Promise<SupportAgent[]> {
     const { rows } = await pool.query<SupportAgent>(`
-      SELECT id, name, username, role, status
-      FROM admin_users
-      WHERE status = 'ACTIVE'
-      ORDER BY name ASC
+      SELECT id, COALESCE(${AGENT_NAME('ua')}, username) AS name, username, role, status
+      FROM user_accounts ua
+      WHERE status = 'ACTIVE' AND LOWER(TRIM(COALESCE(role, ''))) <> 'patient'
+      ORDER BY LOWER(COALESCE(${AGENT_NAME('ua')}, username)) ASC
     `);
     return rows;
   }
 
-  async findAdminUserById(id: string): Promise<SupportAgent | null> {
+  async findStaffAccountById(id: string): Promise<SupportAgent | null> {
     const { rows } = await pool.query<SupportAgent>(
-      `SELECT id, name, username, role, status FROM admin_users WHERE id = $1`,
+      `SELECT id, COALESCE(${AGENT_NAME('ua')}, username) AS name, username, role, status
+       FROM user_accounts ua
+       WHERE id::text = $1 AND LOWER(TRIM(COALESCE(role, ''))) <> 'patient'`,
       [id],
     );
     return rows[0] || null;

@@ -346,6 +346,42 @@ export async function getMedicineById(id: string) {
   }
 }
 
+/** Medicines with their strength variants. */
+export const MEDICINE_LIST_SELECT = `
+      SELECT m.*,
+        COALESCE(
+          (
+            SELECT json_agg(
+              json_build_object(
+                'id', ms.id,
+                'strength', ms.strength,
+                'strength_unit', ms.strength_unit,
+                'dosage_form', ms.dosage_form,
+                'strip_count', ms.strip_count,
+                'tablets_per_strip', ms.tablets_per_strip,
+                'total_tablets', ms.total_tablets,
+                'available_quantity', ms.available_quantity,
+                'mrp', ms.mrp,
+                'discount_type', ms.discount_type,
+                'discount_value', ms.discount_value,
+                'final_price', ms.final_price,
+                'purchase_price', ms.purchase_price,
+                'reorder_level', ms.reorder_level,
+                'variant_code', ms.variant_code,
+                'barcode', ms.barcode,
+                'status', ms.status,
+                'notes', ms.notes,
+                'created_at', ms.created_at,
+                'updated_at', ms.updated_at
+              ) ORDER BY ms.created_at ASC
+            )
+            FROM medicine_strength ms
+            WHERE ms.medicine_id = m.id
+          ),
+          '[]'::json
+        ) AS variants
+      FROM medicines m`;
+
 export async function listMedicines(params: ListMedicinesQuery) {
   const client = await pool.connect();
   try {
@@ -384,39 +420,7 @@ export async function listMedicines(params: ListMedicinesQuery) {
     const countValues = [...values];
 
     const sql = `
-      SELECT m.*,
-        COALESCE(
-          (
-            SELECT json_agg(
-              json_build_object(
-                'id', ms.id,
-                'strength', ms.strength,
-                'strength_unit', ms.strength_unit,
-                'dosage_form', ms.dosage_form,
-                'strip_count', ms.strip_count,
-                'tablets_per_strip', ms.tablets_per_strip,
-                'total_tablets', ms.total_tablets,
-                'available_quantity', ms.available_quantity,
-                'mrp', ms.mrp,
-                'discount_type', ms.discount_type,
-                'discount_value', ms.discount_value,
-                'final_price', ms.final_price,
-                'purchase_price', ms.purchase_price,
-                'reorder_level', ms.reorder_level,
-                'variant_code', ms.variant_code,
-                'barcode', ms.barcode,
-                'status', ms.status,
-                'notes', ms.notes,
-                'created_at', ms.created_at,
-                'updated_at', ms.updated_at
-              ) ORDER BY ms.created_at ASC
-            )
-            FROM medicine_strength ms
-            WHERE ms.medicine_id = m.id
-          ),
-          '[]'::json
-        ) AS variants
-      FROM medicines m
+${MEDICINE_LIST_SELECT}
       ${whereClause}
       ORDER BY m.medicine_name ASC
       LIMIT $${index} OFFSET $${index + 1}
@@ -969,10 +973,9 @@ export async function bulkImportMedicines(input: BulkImportInput) {
   });
 }
 
-
-export async function listPackages(doctorId?: string | null) {
-  const { rows } = await pool.query(
-    `SELECT p.id, p.name, p.description, p.doctor_id, p.created_at, p.updated_at,
+/** Medicine packages with their doctor and medicines. */
+export const PACKAGE_LIST_SELECT = `
+     SELECT p.id, p.name, p.description, p.doctor_id, p.created_at, p.updated_at,
        d.name as doctor_name,
        COALESCE((SELECT json_agg(json_build_object(
          'id', m.id,
@@ -999,7 +1002,11 @@ export async function listPackages(doctorId?: string | null) {
        JOIN medicines m ON i.medicine_id = m.id
        WHERE i.package_id = p.id), '[]'::json) as medicines
      FROM medicine_packages p
-     LEFT JOIN doctors d ON p.doctor_id = d.id
+     LEFT JOIN doctors d ON p.doctor_id = d.id`;
+
+export async function listPackages(doctorId?: string | null) {
+  const { rows } = await pool.query(
+    `${PACKAGE_LIST_SELECT}
      ${doctorId ? 'WHERE (p.doctor_id = $1 OR p.doctor_id IS NULL)' : ''}
      ORDER BY p.created_at DESC`,
     doctorId ? [doctorId] : []

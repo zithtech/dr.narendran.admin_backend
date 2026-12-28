@@ -12,6 +12,7 @@ import { NotificationType } from '@/modules/notifications/notification.types.js'
 
 import {
   type AdminReviewsFilterParams,
+  PATIENT_ACCOUNT_ID,
   reviewsRepository,
 } from './reviews.repository.js';
 import type {
@@ -54,9 +55,16 @@ export const reviewsService = {
   async submitReview(patientUserId: string, input: SubmitReviewInput): Promise<DoctorReview> {
     // 1. Fetch appointment
     const apptRes = await pool.query(
-      `SELECT a.*, d.name AS doctor_name
+      // The appointment stores the doctor record id or the doctor's account id; the review
+      // is filed under the record id, so that the doctor's figures find it either way.
+      `SELECT a.*, d.name AS doctor_name, COALESCE(d.id, a.doctor_id) AS review_doctor_id
        FROM appointments a
-       JOIN doctors d ON a.doctor_id = d.id
+       LEFT JOIN LATERAL (
+         SELECT dx.id, dx.name FROM doctors dx
+         WHERE dx.id = a.doctor_id OR dx.user_account_id = a.doctor_id
+         ORDER BY (dx.id = a.doctor_id) DESC
+         LIMIT 1
+       ) d ON true
        WHERE a.id = $1`,
       [input.appointment_id],
     );
@@ -90,13 +98,18 @@ export const reviewsService = {
       throw new ConflictError('A review has already been submitted for this appointment.');
     }
 
-    // 5. Insert review into database
+    // 5. Insert review into database. doctor_reviews.patient_id is a user account, while the
+    // appointment may store the patient record id: file it under the patient's account.
+    const reviewPatientId = await this.reviewPatientAccountId(appointment.patient_id, patientUserId);
+    if (!reviewPatientId) {
+      throw new ValidationError('Reviews need a patient login account linked to this visit.');
+    }
     let createdReview: DoctorReview;
     try {
       createdReview = await reviewsRepository.createReview({
         appointmentId: appointment.id,
-        patientId: appointment.patient_id, // Authenticated patient ID from appointment
-        doctorId: appointment.doctor_id,   // Verified doctor ID from appointment
+        patientId: reviewPatientId,
+        doctorId: appointment.review_doctor_id, // The doctor record behind the appointment
         rating: input.rating,
         reviewComment: input.review_comment,
         communicationRating: input.communication_rating,
@@ -116,7 +129,7 @@ export const reviewsService = {
     // 6. Asynchronously trigger notification without blocking review response
     void (async () => {
       try {
-        await notificationService.sendToUser(appointment.patient_id, {
+        await notificationService.sendToUser(reviewPatientId, {
           type: 'APPOINTMENT_REVIEW_SUBMITTED',
           title: 'Feedback Received',
           body: `Thank you for reviewing Dr. ${appointment.doctor_name || 'Narendran'}. Your feedback helps improve care quality.`,
@@ -155,8 +168,8 @@ export const reviewsService = {
    */
   async getPatientReviews(
     patientUserId: string,
-    page: number = 1,
-    limit: number = 20,
+    page = 1,
+    limit = 20,
   ): Promise<{ reviews: PatientReviewHistoryItem[]; totalCount: number; totalPages: number }> {
     const result = await reviewsRepository.getPatientReviews(patientUserId, page, limit);
 
@@ -349,12 +362,29 @@ export const reviewsService = {
   },
 
   /**
+   * The user account a review is filed under: the signed-in patient's account, else the
+   * account linked to the appointment's patient record. Null when the visit has no account.
+   */
+  async reviewPatientAccountId(apptPatientId: string, userId: string): Promise<string | null> {
+    const { rows } = await pool.query<{ id: string }>(
+      `SELECT ua.id FROM user_accounts ua
+       WHERE ua.id = $2::uuid OR ua.id = $1::uuid
+          OR ua.id IN (SELECT ${PATIENT_ACCOUNT_ID} FROM patients px WHERE px.id = $1::uuid)
+       ORDER BY (ua.id = $2::uuid) DESC
+       LIMIT 1`,
+      [apptPatientId, userId],
+    );
+    return rows[0]?.id ?? null;
+  },
+
+  /**
    * Helper to verify if an appointment's patient_id maps to the user
    */
   async checkPatientOwnership(apptPatientId: string, userId: string): Promise<boolean> {
     if (apptPatientId === userId) return true;
     const { rows } = await pool.query(
-      `SELECT 1 FROM patients WHERE (id = $1 AND user_account_id = $2) OR (user_account_id = $1 AND id = $2)`,
+      `SELECT 1 FROM patients px
+       WHERE (px.id = $1 AND ${PATIENT_ACCOUNT_ID} = $2) OR (${PATIENT_ACCOUNT_ID} = $1 AND px.id = $2)`,
       [apptPatientId, userId],
     );
     return rows.length > 0;

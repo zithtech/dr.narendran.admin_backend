@@ -54,7 +54,20 @@ export interface PatientAppointmentListItem extends Appointment {
   branchName?: string | undefined;
   prescriptionId?: string | undefined;
   prescriptionNumber?: string | undefined;
+  /** The patient's review of this visit, when there is one. */
+  review?: PatientAppointmentReview | undefined;
 }
+
+export interface PatientAppointmentReview {
+  id: string;
+  rating: number;
+  status: string;
+  /** Still active and within the 30 days a review may be edited. */
+  canEdit: boolean;
+}
+
+/** Same window as the reviews module (REVIEW_EDIT_WINDOW_MS). */
+const REVIEW_EDIT_DAYS = 30;
 
 function getTodayIstDateKey(): string {
   return new Date().toLocaleDateString('en-CA', { timeZone: 'Asia/Kolkata' });
@@ -443,7 +456,12 @@ export const patientPortalService = {
          h.name AS "clinicName",
          hb.name AS "branchName",
          rx."prescriptionId",
-         rx."prescriptionNumber"
+         rx."prescriptionNumber",
+         rv.id AS "reviewId",
+         rv.rating AS "reviewRating",
+         rv.status AS "reviewStatus",
+         (rv.status = 'ACTIVE'
+           AND rv.created_at > NOW() - INTERVAL '${REVIEW_EDIT_DAYS} days') AS "reviewCanEdit"
        FROM appointments a
        LEFT JOIN doctors d ON (a.doctor_id = d.user_account_id OR a.doctor_id = d.id)
        LEFT JOIN hospitals h ON d.hospital_id = h.id
@@ -456,6 +474,8 @@ export const patientPortalService = {
          ORDER BY pr.created_at DESC
          LIMIT 1
        ) rx ON true
+       -- At most one review per appointment (unique index).
+       LEFT JOIN doctor_reviews rv ON rv.appointment_id = a.id
        WHERE a.patient_id = ANY($1::uuid[])
          AND ${
            isUpcoming
@@ -498,6 +518,14 @@ export const patientPortalService = {
         branchName: r.branchName ?? undefined,
         prescriptionId: r.prescriptionId ?? undefined,
         prescriptionNumber: r.prescriptionNumber ?? undefined,
+        review: r.reviewId
+          ? {
+              id: r.reviewId,
+              rating: Number(r.reviewRating),
+              status: r.reviewStatus,
+              canEdit: r.reviewCanEdit === true,
+            }
+          : undefined,
         doctor: {
           userId: r.doctorId,
           fullName: docName,

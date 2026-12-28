@@ -1,5 +1,7 @@
 import { z } from 'zod';
 
+import { timeZoneSchema } from '@/shared/services/timeZone.js';
+
 import { isShortMapLink } from './mapLink.js';
 
 export const hospitalSchema = z.object({
@@ -197,23 +199,7 @@ export const hospitalListQuerySchema = z.object({
     z.enum(['asc', 'desc'], { message: 'sortOrder must be asc or desc' }).default('desc'),
   ),
   /** IANA time zone the `added` facet counts months in (the viewer's own). */
-  tz: z.preprocess(
-    blankToUndefined,
-    z
-      .string()
-      .max(64)
-      .refine(isTimeZone, { message: 'tz must be an IANA time zone such as Asia/Kolkata' })
-      .default('UTC'),
-  ),
+  tz: timeZoneSchema,
 });
-
-function isTimeZone(tz: string): boolean {
-  try {
-    new Intl.DateTimeFormat('en-US', { timeZone: tz });
-    return /^[A-Za-z][A-Za-z0-9_+\-/]*$/.test(tz);
-  } catch {
-    return false;
-  }
-}
 
 export type HospitalListQuery = z.infer<typeof hospitalListQuerySchema>;

@@ -63,7 +63,7 @@ supportRouter.get('/tickets/:id', requireAuth, getPatientTicketDetails);
 supportRouter.post('/tickets/:id/messages', requireAuth, createPatientTicketMessage);
 supportRouter.post('/tickets/:id/reopen', requireAuth, reopenTicket);
 
-// Eligible support agents listing (admin_users)
+// Support agents: staff user accounts whose role may work support tickets
 supportRouter.get('/agents', requireAuth, getActiveAgents);
 
 // ── Admin Endpoints (Mounted under /api/admin/support AND /api/support/admin) ──

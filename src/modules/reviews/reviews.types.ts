@@ -39,12 +39,31 @@ export interface ReviewRatingDistribution {
   star1: number;
 }
 
+/**
+ * A review as anyone may see it on a doctor's public profile: the patient's
+ * name masked, and no patient, appointment or moderation identifiers.
+ */
+export interface PublicDoctorReview {
+  id: string;
+  rating: number;
+  review_comment: string | null;
+  communication_rating: number | null;
+  experience_rating: number | null;
+  professionalism_rating: number | null;
+  waiting_time_rating: number | null;
+  satisfaction_rating: number | null;
+  patient_name: string;
+  status: 'ACTIVE';
+  created_at: string;
+  updated_at: string;
+}
+
 export interface DoctorReviewsSummary {
   doctorId: string;
   averageRating: number;
   totalReviews: number;
   distribution: ReviewRatingDistribution;
-  reviews: DoctorReview[];
+  reviews: PublicDoctorReview[];
   pagination: {
     page: number;
     limit: number;

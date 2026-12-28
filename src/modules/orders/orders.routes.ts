@@ -47,6 +47,7 @@ ordersRouter.get(
     "/",
     requireAuth,
     requirePermission("ORDERS", "read"),
+    OrdersController.getPagedOrders,
     validate({ query: listOrdersQuerySchema }),
     OrdersController.getOrders,
 );

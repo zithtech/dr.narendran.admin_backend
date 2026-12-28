@@ -1,4 +1,8 @@
 import type { Request, Response } from 'express';
+
+import { sendPagedList, wantsPagedList } from '@/shared/index.js';
+
+import { dispenseListSpec } from './dispenses.list.js';
 import * as service from './inventory.service.js';
 import type {
   AdjustStockInput,
@@ -126,9 +130,13 @@ export async function batchDispense(
 
 export async function getAllDispenseHistory(
   input: { query: QueryAllHistoryInput },
-  _req: Request,
+  req: Request,
   res: Response
 ): Promise<void> {
+  if (wantsPagedList(req)) {
+    await sendPagedList(req, res, dispenseListSpec);
+    return;
+  }
   const result = await service.getAllDispenseHistory(input.query);
   res.json({ success: true, ...result });
 }

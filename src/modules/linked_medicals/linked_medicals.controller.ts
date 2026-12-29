@@ -1,7 +1,12 @@
 import type { Request, Response } from 'express';
 import { z } from 'zod';
 
-import { sendPagedList, wantsPagedList } from '@/shared/index.js';
+import {
+  pagedListAfterDelete,
+  pagedRowAfterEdit,
+  sendPagedList,
+  wantsPagedList,
+} from '@/shared/index.js';
 
 import { linkedMedicalListSpec } from './linked_medicals.list.js';
 import { linkedMedicalSchema } from './linked_medicals.schema.js';
@@ -66,7 +71,9 @@ export const linkedMedicalsController = {
         res.status(404).json({ error: 'Linked medical not found' });
         return;
       }
-      res.json(result);
+      // The table's row and figures, so it need not load its page again.
+      const list = await pagedRowAfterEdit(req, linkedMedicalListSpec, id);
+      res.json(list ? { ...result, list } : result);
     } catch (err: any) {
       if (err instanceof z.ZodError) {
         res.status(400).json({ error: err.issues[0]?.message || 'Validation error' });
@@ -83,6 +90,12 @@ export const linkedMedicalsController = {
       res.status(404).json({ error: 'Linked medical not found' });
       return;
     }
-    res.json({ status: 'success', message: 'Linked medical deleted successfully', id });
+    const list = await pagedListAfterDelete(req, linkedMedicalListSpec);
+    res.json({
+      status: 'success',
+      message: 'Linked medical deleted successfully',
+      id,
+      ...(list ? { list } : {}),
+    });
   }
 };

@@ -69,6 +69,12 @@ chatRouter.get(
   canReadChat,
   chatController.getConversations,
 );
+chatRouter.get(
+  '/unread-count',
+  requireAuth,
+  canReadChat,
+  chatController.getUnreadCount,
+);
 chatRouter.post(
   '/conversations',
   requireAuth,

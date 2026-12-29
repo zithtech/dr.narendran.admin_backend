@@ -192,6 +192,8 @@ export const updateMedicineStrengthSchema = z.object({
 
 export const queryMedicineStrengthsSchema = z.object({
   medicineId: z.string().uuid().optional(),
+  /** Only this variant, if it matches the other filters. */
+  id: z.string().uuid().optional(),
   search: z.string().optional(),
   dosage_form: z.string().optional(),
   status: z.preprocess((val) => {

@@ -99,6 +99,21 @@ export async function listVariants(query: QueryMedicineStrengthsInput) {
   };
 }
 
+/**
+ * After an edit of one variant, what the inventory table on screen needs instead of loading
+ * its page again: the variant as listed (null when it no longer matches `view`) and the
+ * number of variants matching `view`.
+ */
+export async function viewAfterChange(view: QueryMedicineStrengthsInput, id: string) {
+  const { id: _single, ...wholeView } = view;
+  const [one, matching] = await Promise.all([
+    repository.listVariants({ ...wholeView, id, page: 1, limit: 1 }),
+    repository.listVariants({ ...wholeView, page: 1, limit: 1 }),
+  ]);
+  const row = one.items[0];
+  return { row: row ? formatVariant(row) : null, total: matching.total };
+}
+
 export async function createVariant(input: CreateMedicineStrengthInput) {
   const normDiscountType = normalizeDiscountType(input.discount_type);
   if (normDiscountType === 'PERCENTAGE' && input.discount_value !== undefined && input.discount_value !== null && input.discount_value > 100) {

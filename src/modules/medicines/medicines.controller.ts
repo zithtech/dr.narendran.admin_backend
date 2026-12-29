@@ -1,6 +1,11 @@
 import type { Request, Response } from 'express';
 import { NotFoundError } from '@/http/errors.js';
-import { sendPagedList, wantsPagedList } from '@/shared/index.js';
+import {
+  pagedListQuerySchema,
+  runPagedRowChange,
+  sendPagedList,
+  wantsPagedList,
+} from '@/shared/index.js';
 import { doctorsService } from '../doctors/doctors.service.js';
 
 import * as aiService from './medicines.ai.service.js';
@@ -27,13 +32,34 @@ export async function createMedicine(
   res.status(201).json(medicine);
 }
 
+/**
+ * Updates a medicine and answers with it. When the Pharmacy table sends its view along
+ * (`paged=true` and the same filters, search and sort as its list request), the answer also
+ * holds `list`: the row as the table shows it (null when it left the view) and the table's
+ * figures, so the table needs no second request. Other callers get the medicine as before.
+ */
 export async function updateMedicine(
   input: { params: { id: string }; body: UpdateMedicineInput },
-  _req: Request,
+  req: Request,
   res: Response
 ) {
   const medicine = await service.updateMedicine(input.params.id, input.body);
-  res.status(200).json(medicine);
+  if (!wantsPagedList(req)) {
+    res.status(200).json(medicine);
+    return;
+  }
+  try {
+    const view = pagedListQuerySchema.parse(req.query);
+    const list = await runPagedRowChange(
+      medicineListSpec(MEDICINE_LIST_SELECT),
+      view,
+      input.params.id
+    );
+    res.status(200).json({ ...medicine, list });
+  } catch {
+    // The update is saved; without `list` the table loads its page itself.
+    res.status(200).json(medicine);
+  }
 }
 
 export async function getMedicineById(

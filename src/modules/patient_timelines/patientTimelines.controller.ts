@@ -4,10 +4,24 @@ import { UnauthorizedError } from '@/http/errors.js';
 import {
   adminPatientListQuerySchema,
   adminPatientTimelineQuerySchema,
+  patientCountsQuerySchema,
 } from './patientTimelines.schema.js';
 import { patientTimelinesService } from './patientTimelines.service.js';
 
 export const patientTimelinesController = {
+  /**
+   * Admin: every figure above the patients list in one request
+   * GET /api/admin/patient-timelines/counts
+   */
+  async getCounts(req: Request, res: Response): Promise<void> {
+    const parsed = patientCountsQuerySchema.safeParse(req.query);
+    if (!parsed.success) {
+      res.status(400).json({ status: 'error', message: 'Invalid query parameters' });
+      return;
+    }
+    res.status(200).json(await patientTimelinesService.countPatients(parsed.data));
+  },
+
   /**
    * Admin: List registered patients with search, filters & pagination
    * GET /api/admin/patient-timelines/patients

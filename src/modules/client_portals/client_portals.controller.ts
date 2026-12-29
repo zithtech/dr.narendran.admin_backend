@@ -3,7 +3,12 @@ import { z } from 'zod';
 
 import { AppError, NotFoundError } from '@/http/errors.js';
 import { toAppError } from '@/http/toAppError.js';
-import { sendPagedList, wantsPagedList } from '@/shared/index.js';
+import {
+  pagedListAfterDelete,
+  pagedRowAfterEdit,
+  sendPagedList,
+  wantsPagedList,
+} from '@/shared/index.js';
 import { buildClientPortalLoginUrl, extractRequestOrigin } from '@/utils/portalUrl.js';
 
 import { clientPortalListSpec } from './client_portals.list.js';
@@ -46,12 +51,14 @@ function getPortalId(param: string | string[] | undefined): string {
   return id;
 }
 
+/** The portal login link the Client Portals table shows on each row. */
+const loginUrlOf = (req: Request) =>
+  buildClientPortalLoginUrl(undefined, { requestOrigin: extractRequestOrigin(req) });
+
 export const clientPortalsController = {
   async getAll(req: Request, res: Response) {
     if (wantsPagedList(req)) {
-      const login_url = buildClientPortalLoginUrl(undefined, {
-        requestOrigin: extractRequestOrigin(req),
-      });
+      const login_url = loginUrlOf(req);
       await sendPagedList(req, res, clientPortalListSpec, (rows) =>
         rows.map((row) => ({ ...row, login_url })),
       );
@@ -112,7 +119,13 @@ export const clientPortalsController = {
           portalBaseUrl: data.portalBaseUrl,
         },
       );
-      res.json(user);
+      // The table's row and figures, so it need not load its page again.
+      const list = await pagedRowAfterEdit(req, clientPortalListSpec, id);
+      res.json(
+        list
+          ? { ...user, list: { ...list, row: list.row && { ...list.row, login_url: loginUrlOf(req) } } }
+          : user,
+      );
     } catch (err) {
       throw toAppError(err, 'Failed to update client portal account');
     }
@@ -122,7 +135,14 @@ export const clientPortalsController = {
     try {
       const id = getPortalId(req.params['id']);
       await clientPortalsService.delete(id);
-      res.status(204).send();
+      // With the table's view: the page it shows now, so it need not load it again.
+      const list = await pagedListAfterDelete(req, clientPortalListSpec);
+      if (!list) {
+        res.status(204).send();
+        return;
+      }
+      const login_url = loginUrlOf(req);
+      res.status(200).json({ list: { ...list, data: list.data.map((row) => ({ ...row, login_url })) } });
     } catch (err) {
       throw toAppError(err, 'Failed to delete client portal account');
     }

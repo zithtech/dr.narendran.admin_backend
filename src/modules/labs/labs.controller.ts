@@ -3,7 +3,12 @@ import { z } from 'zod';
 
 import { toAppError } from '@/http/toAppError.js';
 
-import { sendPagedList, wantsPagedList } from '@/shared/index.js';
+import {
+  pagedListAfterDelete,
+  pagedRowAfterEdit,
+  sendPagedList,
+  wantsPagedList,
+} from '@/shared/index.js';
 
 import { labListSpec } from './labs.list.js';
 import { labSchema } from './labs.schema.js';
@@ -112,7 +117,9 @@ export const LabsController = {
         res.status(404).json({ error: 'Lab not found' });
         return;
       }
-      res.json(lab);
+      // The table's row and figures, so it need not load its page again.
+      const list = await pagedRowAfterEdit(req, labListSpec, id);
+      res.json(list ? { ...lab, list } : lab);
     } catch (err: unknown) {
       if (err instanceof z.ZodError) {
         res.status(400).json({ error: (err as any).issues[0].message });
@@ -134,7 +141,8 @@ export const LabsController = {
         res.status(404).json({ error: 'Lab not found' });
         return;
       }
-      res.json({ status: 'success', message: 'Lab deleted successfully', id });
+      const list = await pagedListAfterDelete(req, labListSpec);
+      res.json({ status: 'success', message: 'Lab deleted successfully', id, ...(list ? { list } : {}) });
     } catch (err: unknown) {
       res.status(500).json({ error: 'Failed to delete lab' });
     }

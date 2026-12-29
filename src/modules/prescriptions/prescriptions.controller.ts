@@ -10,7 +10,12 @@ import {toAppError} from '@/http/toAppError.js';
 import {scopedDoctorId} from '@/modules/appointments/appointmentAccess.js';
 import {patientPortalService} from '@/modules/patient_portal/patient_portal.service.js';
 import {patientTimelinesService} from '@/modules/patient_timelines/patientTimelines.service.js';
-import {sendPagedList, wantsPagedList} from '@/shared/index.js';
+import {
+  pagedListQuerySchema,
+  runPagedRowChange,
+  sendPagedList,
+  wantsPagedList,
+} from '@/shared/index.js';
 
 import {prescriptionListSpec} from './prescriptions.list.js';
 import {prescriptionsService} from './prescriptions.service.js';
@@ -64,6 +69,51 @@ async function assertCanViewPrescription(
   }
 }
 
+const queryText = (req: Request, name: string): string | undefined =>
+  typeof req.query[name] === 'string' ? req.query[name] : undefined;
+
+/**
+ * The Prescriptions table a staff member sees for `GET /prescriptions?paged=true`:
+ * narrowed by the patient and appointment asked for, and to `doctorId`, the doctor
+ * the caller may see (a doctor only ever sees their own).
+ */
+function staffListSpec(req: Request, doctorId: string | undefined) {
+  return prescriptionListSpec({
+    // A blank parameter narrows nothing, as in the unpaged list.
+    doctorId: doctorId || null,
+    patientId:
+      queryText(req, 'patient_id')?.trim() || queryText(req, 'user_id')?.trim() || null,
+    appointmentId: queryText(req, 'appointment_id')?.trim() || null,
+  });
+}
+
+/**
+ * After an edit from the Prescriptions table, what the table needs instead of loading
+ * its page again: the prescription as its row shows it (null when it left the view)
+ * and the view's figures. Null when no view was sent, for a patient, or on failure:
+ * the table then loads its page itself.
+ */
+async function listAfterEdit(req: Request, id: string) {
+  if (!wantsPagedList(req)) return null;
+  try {
+    const user = (req as any).user;
+    if (await ownPatientIds(user)) return null;
+    const requested = queryText(req, 'doctor_id');
+    const doctorId = user ? await scopedDoctorId(user, requested) : requested;
+    const change = await runPagedRowChange(
+      staffListSpec(req, doctorId),
+      pagedListQuerySchema.parse(req.query),
+      id,
+    );
+    const [row = null] = change.row
+      ? await prescriptionsService.completePrescriptions(pool, [change.row])
+      : [];
+    return {row, meta: change.meta};
+  } catch {
+    return null;
+  }
+}
+
 export const PrescriptionsController = {
   async getAll(req: Request, res: Response) {
     try {
@@ -114,13 +164,7 @@ export const PrescriptionsController = {
 
       // Patients keep the list below, which finds all of their records.
       if (wantsPagedList(req) && !ownIds) {
-        const spec = prescriptionListSpec({
-          // A blank parameter narrows nothing, as in the unpaged list.
-          doctorId: doctor_id || null,
-          patientId: effectivePatientId?.trim() || effectiveUserId?.trim() || null,
-          appointmentId: appointment_id?.trim() || null,
-        });
-        await sendPagedList(req, res, spec, (rows) =>
+        await sendPagedList(req, res, staffListSpec(req, doctor_id), (rows) =>
           prescriptionsService.completePrescriptions(pool, rows),
         );
         return;
@@ -290,7 +334,8 @@ export const PrescriptionsController = {
         id,
         req.body,
       );
-      res.json({status: 'success', data: updated});
+      const list = await listAfterEdit(req, id);
+      res.json({status: 'success', data: updated, ...(list ? {list} : {})});
     } catch (err) {
       if (err instanceof ValidationError) {
         res.status(400).json(prescriptionErrorBody(err));

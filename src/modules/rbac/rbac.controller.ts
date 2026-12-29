@@ -2,6 +2,8 @@ import type { Request, Response } from 'express';
 import { z } from 'zod';
 
 import {
+  arrayPageAfterDelete,
+  arrayRowAfterEdit,
   getParamId,
   handleControllerError,
   sendBadRequest,
@@ -47,6 +49,28 @@ const roleSchema = z.object({
     .default([]),
 });
 
+/** The Roles table's rows: identified by name, which they also carry as `id`. */
+async function roleRows() {
+  return (await rbacService.getRoles()).map((role) => ({ ...role, id: role.name }));
+}
+
+/**
+ * After an edit or a delete from the Roles table (it sends its view, `paged=true`): the row
+ * or the page it shows now, so it need not load the page again. Null when no view was sent
+ * or on failure (the change is saved): the table then reloads.
+ */
+async function rolesAfterChange(req: Request, editedName: string | null) {
+  if (!wantsPagedList(req)) return null;
+  try {
+    const rows = await roleRows();
+    return editedName === null
+      ? arrayPageAfterDelete(req, rows, roleListSpec)
+      : arrayRowAfterEdit(req, rows, roleListSpec, (r) => r.name, editedName);
+  } catch {
+    return null;
+  }
+}
+
 export const rbacController = {
   async getModules(req: Request, res: Response) {
     try {
@@ -59,7 +83,7 @@ export const rbacController = {
 
   async getRoles(req: Request, res: Response) {
     if (wantsPagedList(req)) {
-      await sendPagedArray(req, res, () => rbacService.getRoles(), roleListSpec);
+      await sendPagedArray(req, res, roleRows, roleListSpec);
       return;
     }
     try {
@@ -103,7 +127,10 @@ export const rbacController = {
       }
       const data = roleSchema.parse(req.body);
       const role = await rbacService.updateRole(name, data);
-      sendSuccess(res, role);
+      // The row is found under its name now (a rename changes it); the table replaces the old one.
+      const savedName = (role as { name?: unknown } | null)?.name;
+      const list = await rolesAfterChange(req, typeof savedName === 'string' ? savedName : data.name.trim());
+      sendSuccess(res, list ? { ...role, list } : role);
     } catch (err: unknown) {
       handleControllerError(res, err, 'Failed to update role');
     }
@@ -117,7 +144,9 @@ export const rbacController = {
         return;
       }
       await rbacService.deleteRole(name);
-      res.status(204).send();
+      const list = await rolesAfterChange(req, null);
+      if (list) sendSuccess(res, { list });
+      else res.status(204).send();
     } catch (err: unknown) {
       handleControllerError(res, err, 'Failed to delete role');
     }

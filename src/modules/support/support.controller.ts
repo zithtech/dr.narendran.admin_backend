@@ -454,19 +454,40 @@ export const getAdminMetrics = async (req: Request, res: Response) => {
   }
 };
 
+/** The admin ticket list's filters, as the queue sends them. */
+const ticketFiltersOf = (req: Request) => ({
+  userType: req.query['userType'] as string | undefined,
+  status: req.query['status'] as string | undefined,
+  category: req.query['category'] as string | undefined,
+  priority: req.query['priority'] as string | undefined,
+  assignedTo: req.query['assignedTo'] as string | undefined,
+  search: (req.query['search'] || req.query['q']) as string | undefined,
+  page: req.query['page'] ? parseInt(req.query['page'] as string, 10) : undefined,
+  limit: req.query['limit'] ? parseInt(req.query['limit'] as string, 10) : undefined,
+});
+
+/**
+ * After a ticket is changed from the queue (it asks with `with=queue` and its list filters):
+ * what it would otherwise load again: the ticket with its messages and history, the queue's
+ * page, and the figures of its cards. A part that cannot be read is null; the queue then
+ * loads it itself. Nothing is added without `with=queue`.
+ */
+async function queueAfterChange(req: Request, id: string) {
+  if (req.query['with'] !== 'queue') return {};
+  const filters = ticketFiltersOf(req);
+  const { userType } = filters;
+  const [details, page, metrics, all] = await Promise.all([
+    supportService.getAdminTicketDetails(id).catch(() => null),
+    supportService.getAdminTickets(filters).catch(() => null),
+    supportService.getAdminMetrics(userType).catch(() => null),
+    supportService.getAdminTickets({ userType, page: 1, limit: 1 }).catch(() => null),
+  ]);
+  return { queue: { details, page, metrics, total: all?.total ?? null } };
+}
+
 export const getAdminTickets = async (req: Request, res: Response) => {
   try {
-    const filters = {
-      userType: req.query['userType'] as string | undefined,
-      status: req.query['status'] as string | undefined,
-      category: req.query['category'] as string | undefined,
-      priority: req.query['priority'] as string | undefined,
-      assignedTo: req.query['assignedTo'] as string | undefined,
-      search: (req.query['search'] || req.query['q']) as string | undefined,
-      page: req.query['page'] ? parseInt(req.query['page'] as string, 10) : undefined,
-      limit: req.query['limit'] ? parseInt(req.query['limit'] as string, 10) : undefined,
-    };
-    const result = await supportService.getAdminTickets(filters);
+    const result = await supportService.getAdminTickets(ticketFiltersOf(req));
     res.json(result);
   } catch (error) {
     res.status(500).json({ error: 'Failed to fetch admin tickets' });
@@ -487,7 +508,7 @@ export const updateTicketProperties = async (req: Request, res: Response) => {
     const adminId = req.user?.id || 'admin';
     const parsed = updateTicketSchema.parse(req.body);
     const updated = await supportService.updateTicketProperties(paramId(req), adminId, parsed);
-    res.json(updated);
+    res.json({ ...updated, ...(await queueAfterChange(req, paramId(req))) });
   } catch (error) {
     throw toAppError(error, 'Failed to update ticket');
   }
@@ -499,7 +520,7 @@ export const assignTicket = async (req: Request, res: Response) => {
     const parsed = assignTicketSchema.parse(req.body);
     const targetAgentId = parsed.assignedTo !== undefined ? parsed.assignedTo : parsed.agentId || null;
     const updated = await supportService.assignTicket(paramId(req), adminId, targetAgentId);
-    res.json(updated);
+    res.json({ ...updated, ...(await queueAfterChange(req, paramId(req))) });
   } catch (error) {
     throw toAppError(error, 'Failed to assign ticket');
   }
@@ -517,7 +538,7 @@ export const addAdminReply = async (req: Request, res: Response) => {
       parsed.message,
       parsed.statusChange,
     );
-    res.status(201).json(msg);
+    res.status(201).json({ ...msg, ...(await queueAfterChange(req, paramId(req))) });
   } catch (error) {
     throw toAppError(error, 'Failed to send admin reply');
   }
@@ -530,7 +551,7 @@ export const addInternalNote = async (req: Request, res: Response) => {
     const parsed = createInternalNoteSchema.parse(req.body);
     const noteContent = parsed.note || parsed.message || '';
     const note = await supportService.addInternalNote(paramId(req), adminId, adminName, noteContent);
-    res.status(201).json(note);
+    res.status(201).json({ ...note, ...(await queueAfterChange(req, paramId(req))) });
   } catch (error) {
     throw toAppError(error, 'Failed to add internal note');
   }

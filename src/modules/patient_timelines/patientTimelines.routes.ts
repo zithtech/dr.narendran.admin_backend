@@ -15,6 +15,13 @@ patientTimelinesRouter.get(
   patientTimelinesController.getPatients
 );
 
+// The figures above the patients list, in one request
+patientTimelinesRouter.get(
+  '/counts',
+  requirePermission('PATIENT_TIMELINES', 'read'),
+  patientTimelinesController.getCounts
+);
+
 // Patient Medical Timeline & PDF
 patientTimelinesRouter.get(
   '/:patientId/pdf',

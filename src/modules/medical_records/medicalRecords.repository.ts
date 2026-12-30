@@ -1,6 +1,7 @@
 import { pool } from '@/db/pool.js';
 import type {
   ListMedicalRecordsQuery,
+  RecordCountsQuery,
   UpdateMedicalRecordBody,
 } from './medicalRecords.schema.js';
 import type {
@@ -22,7 +23,43 @@ function formatDateOnlyOrNull(val: string | Date | null | undefined): string | n
   return str.split('T')[0] ?? null;
 }
 
+/** The figures of the Medical Records page, each as the list counts it with that filter. */
+export interface MedicalRecordCounts {
+  total: number;
+  prescribed: number;
+  admin: number;
+  doctor: number;
+  lab: number;
+  patient: number;
+  month: number;
+  lastMonth: number;
+}
+
 export class MedicalRecordsRepository {
+  /**
+   * Every figure of the page in one query, each with the same condition as listRecords uses
+   * for that filter (uploader, record type, report date range).
+   */
+  async countRecords(days: RecordCountsQuery): Promise<MedicalRecordCounts> {
+    const { rows } = await pool.query(
+      `SELECT
+         COUNT(*)::int AS total,
+         (COUNT(*) FILTER (WHERE lr.is_external = false))::int AS prescribed,
+         (COUNT(*) FILTER (WHERE lr.uploaded_by::text = 'ADMIN' OR au.id IS NOT NULL))::int AS admin,
+         (COUNT(*) FILTER (WHERE lr.uploaded_by::text = 'DOCTOR' OR u.role = 'doctor'))::int AS doctor,
+         (COUNT(*) FILTER (WHERE lr.uploaded_by::text = 'LAB'))::int AS lab,
+         (COUNT(*) FILTER (WHERE lr.uploaded_by::text = 'PATIENT'))::int AS patient,
+         (COUNT(*) FILTER (WHERE lr.report_date >= $1::date AND lr.report_date <= $2::date))::int AS month,
+         (COUNT(*) FILTER (WHERE lr.report_date >= $3::date AND lr.report_date <= $4::date))::int AS "lastMonth"
+       FROM lab_test_reports lr
+       JOIN patients pt ON pt.id = lr.patient_id
+       LEFT JOIN users u ON u.id = lr.uploaded_by_id
+       LEFT JOIN admin_users au ON au.id = lr.uploaded_by_id`,
+      [days.monthFrom, days.monthTo, days.lastFrom, days.lastTo],
+    );
+    return rows[0] as MedicalRecordCounts;
+  }
+
   async listRecords(options: ListMedicalRecordsQuery): Promise<{
     records: MedicalRecord[];
     total: number;

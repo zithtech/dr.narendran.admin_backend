@@ -4,6 +4,7 @@ import { ValidationError } from '@/http/errors.js';
 import { logger } from '@/lib/logger.js';
 import {
   listMedicalRecordsQuerySchema,
+  recordCountsQuerySchema,
   updateMedicalRecordBodySchema,
   uploadMedicalRecordBodySchema,
 } from './medicalRecords.schema.js';
@@ -14,6 +15,31 @@ export class MedicalRecordsController {
     const query = listMedicalRecordsQuerySchema.parse(req.query);
     const result = await medicalRecordsService.listRecords(query);
     res.json(result);
+  }
+
+  /** GET /medical-records/counts: every figure of the page in one request. */
+  async countRecords(req: Request, res: Response): Promise<void> {
+    const days = recordCountsQuerySchema.parse(req.query);
+    res.json(await medicalRecordsService.countRecords(days));
+  }
+
+  /**
+   * After an upload, edit or delete from the list (it sends `with=list`, its view and the days
+   * of its figures): the page it shows now and its figures, so it need not load them again.
+   * Empty when not asked for or on failure: the list then loads them itself.
+   */
+  private async listAfterChange(req: Request) {
+    if (req.query['with'] !== 'list') return {};
+    try {
+      const [list, counts] = await Promise.all([
+        medicalRecordsService.listRecords(listMedicalRecordsQuerySchema.parse(req.query)),
+        medicalRecordsService.countRecords(recordCountsQuerySchema.parse(req.query)),
+      ]);
+      return { list, counts };
+    } catch (err: unknown) {
+      logger.warn({ err }, 'Medical records list after a change could not be read');
+      return {};
+    }
   }
 
   async getRecordById(req: Request, res: Response): Promise<void> {
@@ -63,7 +89,7 @@ export class MedicalRecordsController {
       uploaderRole,
     });
 
-    res.status(201).json(record);
+    res.status(201).json({ ...record, ...(await this.listAfterChange(req)) });
   }
 
   async updateMedicalRecord(req: Request, res: Response): Promise<void> {
@@ -74,7 +100,7 @@ export class MedicalRecordsController {
     }
     const updates = updateMedicalRecordBodySchema.parse(req.body);
     const record = await medicalRecordsService.updateMedicalRecord(id, updates);
-    res.json(record);
+    res.json({ ...record, ...(await this.listAfterChange(req)) });
   }
 
   async deleteMedicalRecord(req: Request, res: Response): Promise<void> {
@@ -84,7 +110,11 @@ export class MedicalRecordsController {
       throw new ValidationError('Record ID is required');
     }
     await medicalRecordsService.deleteMedicalRecord(id);
-    res.json({ success: true, message: 'Medical record deleted successfully' });
+    res.json({
+      success: true,
+      message: 'Medical record deleted successfully',
+      ...(await this.listAfterChange(req)),
+    });
   }
 
   async downloadRecord(req: Request, res: Response): Promise<void> {

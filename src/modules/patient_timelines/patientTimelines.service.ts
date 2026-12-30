@@ -11,6 +11,7 @@ import { MedicalHistoryPdfService } from '../patients/pdf/index.js';
 import type {
   AdminPatientListQuery,
   AdminPatientTimelineQuery,
+  PatientCountsQuery,
 } from './patientTimelines.schema.js';
 
 async function signProfileUrl(url?: string | null): Promise<string | null> {
@@ -51,7 +52,39 @@ export interface AdminPatientListResult {
   };
 }
 
+/** The figures above the Patient Timelines list, each as the list counts it with that filter. */
+export interface PatientCounts {
+  total: number;
+  active: number;
+  male: number;
+  female: number;
+  other: number;
+  month: number;
+  lastMonth: number;
+  week: number;
+}
+
 export class PatientTimelinesService {
+  /** Every figure in one query, with the conditions getPatients uses for each filter. */
+  async countPatients(days: PatientCountsQuery): Promise<PatientCounts> {
+    const { rows } = await pool.query(
+      `SELECT
+         COUNT(*)::int AS total,
+         (COUNT(*) FILTER (WHERE UPPER(p.status) = 'ACTIVE'))::int AS active,
+         (COUNT(*) FILTER (WHERE UPPER(p.gender) = 'MALE'))::int AS male,
+         (COUNT(*) FILTER (WHERE UPPER(p.gender) = 'FEMALE'))::int AS female,
+         (COUNT(*) FILTER (WHERE UPPER(p.gender) = 'OTHER'))::int AS other,
+         (COUNT(*) FILTER (WHERE p.created_at >= $1::timestamptz))::int AS month,
+         (COUNT(*) FILTER (
+           WHERE p.created_at >= $2::timestamptz AND p.created_at <= $3::timestamptz
+         ))::int AS "lastMonth",
+         (COUNT(*) FILTER (WHERE p.created_at >= $4::timestamptz))::int AS week
+       FROM patients p`,
+      [days.monthFrom, days.lastFrom, days.lastTo, days.weekFrom],
+    );
+    return rows[0] as PatientCounts;
+  }
+
   /**
    * Fetch paginated list of registered patients with search and filtering
    */

@@ -4,14 +4,56 @@ import type { Request, Response } from 'express';
 import { pool } from '@/db/pool.js';
 import { BadRequestError } from '@/http/errors.js';
 import { toAppError } from '@/http/toAppError.js';
-import { sendPagedList, wantsPagedList } from '@/shared/index.js';
+import {
+  pagedListAfterDelete,
+  pagedRowAfterEdit,
+  sendPagedList,
+  wantsPagedList,
+} from '@/shared/index.js';
 
+import { listOnboardingStatuses } from '../onboarding/onboardingEmail.service.js';
 import { withOnboardingSort } from '../onboarding/onboardingSort.js';
 import { doctorListSpec, doctorLocationListSpec } from './doctors.list.js';
 import { doctorSchema, doctorSettingsUpdateSchema } from './doctors.schema.js';
 import { doctorsService, signProfileUrl } from './doctors.service.js';
 
 export const CURRENT_TERMS_VERSION = 'v1.0';
+
+/**
+ * After an edit from the Doctors table (it sends its view, `paged=true`): the row as the table
+ * shows it (null when it left the view), the view's figures and the row's onboarding email
+ * status, so the table loads neither again. Each is left out on failure: the table then loads it.
+ */
+async function doctorTableAfterEdit(req: Request, id: string) {
+  if (!wantsPagedList(req)) return {};
+  const [list, onboarding] = await Promise.all([
+    withOnboardingSort(req, doctorListSpec, 'doctors')
+      .then((spec) => pagedRowAfterEdit(req, spec, id))
+      .then(async (change) => {
+        if (!change?.row) return change;
+        const [row] = await doctorsService.completeDoctors(pool, [change.row]);
+        return { ...change, row: row ?? null };
+      })
+      .catch(() => null),
+    listOnboardingStatuses('doctors', id).then(
+      (items) => items[0] ?? null,
+      () => null,
+    ),
+  ]);
+  return { ...(list ? { list } : {}), ...(onboarding ? { onboarding } : {}) };
+}
+
+/** The Doctors table's page after a delete, its rows completed as the list sends them. */
+async function doctorPageAfterDelete(req: Request) {
+  try {
+    const spec = await withOnboardingSort(req, doctorListSpec, 'doctors');
+    const page = await pagedListAfterDelete(req, spec);
+    if (!page) return null;
+    return { ...page, data: await doctorsService.completeDoctors(pool, page.data) };
+  } catch {
+    return null;
+  }
+}
 
 export const DoctorsController = {
   async getMe(req: Request, res: Response) {
@@ -911,7 +953,7 @@ export const DoctorsController = {
         res.status(404).json({ error: 'Doctor not found' });
         return;
       }
-      res.json({ status: 'success', data: doctor });
+      res.json({ status: 'success', data: doctor, ...(await doctorTableAfterEdit(req, id)) });
     } catch (err) {
       if ((err as { code?: string })?.code === '23505') {
         throw new BadRequestError('User account or doctor code already exists', { cause: err });
@@ -932,7 +974,13 @@ export const DoctorsController = {
         res.status(404).json({ error: 'Doctor not found' });
         return;
       }
-      res.status(204).send();
+      // With the table's view (paged=true): the page it shows now, instead of a second request.
+      const list = wantsPagedList(req) ? await doctorPageAfterDelete(req) : null;
+      if (!list) {
+        res.status(204).send();
+        return;
+      }
+      res.status(200).json({ list });
     } catch (err: unknown) {
       res.status(500).json({ error: 'Failed to delete doctor' });
     }

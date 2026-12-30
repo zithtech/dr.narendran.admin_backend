@@ -157,6 +157,16 @@ export class ChatController {
     }
   }
 
+  /** The number on the chat badge, without loading the conversations. */
+  async getUnreadCount(req: Request, res: Response, next: NextFunction) {
+    try {
+      const count = await chatService.getUnreadCount(req.user!.id, req.user!.role);
+      res.status(200).json({ success: true, data: { count } });
+    } catch (error) {
+      next(error);
+    }
+  }
+
   async getConversations(req: Request, res: Response, next: NextFunction) {
     try {
       const userId = req.user!.id;

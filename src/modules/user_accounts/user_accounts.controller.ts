@@ -2,8 +2,15 @@ import type {Request, Response} from 'express';
 import {z} from 'zod';
 
 import {ValidationError} from '@/http/errors.js';
-import {sendPagedList, wantsPagedList} from '@/shared/index.js';
+import {
+  pagedListAfterDelete,
+  type PagedListSpec,
+  pagedRowAfterEdit,
+  sendPagedList,
+  wantsPagedList,
+} from '@/shared/index.js';
 
+import {listOnboardingStatuses, type OnboardingStatusItem} from '../onboarding/onboardingEmail.service.js';
 import {withOnboardingSort} from '../onboarding/onboardingSort.js';
 import {userAccountListSpec} from './user_accounts.list.js';
 import {
@@ -12,6 +19,27 @@ import {
   userAccountParamIdSchema,
 } from './user_accounts.schema.js';
 import {userAccountsService} from './user_accounts.service.js';
+
+/**
+ * The account's onboarding email status after an edit (a new username can make it
+ * sendable, or not): sent with the table's row so the table need not reload the statuses.
+ */
+async function onboardingAfterEdit(id: string): Promise<OnboardingStatusItem | null> {
+  try {
+    return (await listOnboardingStatuses('user_accounts', id))[0] ?? null;
+  } catch {
+    return null;
+  }
+}
+
+/** The table's list, sorted by email status when it asks; null on failure (the change is saved). */
+async function listSpecOrNull(req: Request): Promise<PagedListSpec | null> {
+  try {
+    return await withOnboardingSort(req, userAccountListSpec, 'user_accounts');
+  } catch {
+    return null;
+  }
+}
 
 export const UserAccountsController = {
   async getAll(req: Request, res: Response) {
@@ -67,7 +95,17 @@ export const UserAccountsController = {
         res.status(404).json({error: 'User account not found'});
         return;
       }
-      res.json(userAccount);
+      // With the table's view (paged=true): its row and figures, and the row's email status.
+      if (!wantsPagedList(req)) {
+        res.json(userAccount);
+        return;
+      }
+      const spec = await listSpecOrNull(req);
+      const [list, onboarding] = await Promise.all([
+        spec ? pagedRowAfterEdit(req, spec, paramResult.data.id) : null,
+        onboardingAfterEdit(paramResult.data.id),
+      ]);
+      res.json({...userAccount, ...(list ? {list} : {}), ...(onboarding ? {onboarding} : {})});
     } catch (err: unknown) {
       if (err instanceof z.ZodError) {
         res.status(400).json({error: (err as any).issues[0].message, errors: err.issues});
@@ -97,7 +135,14 @@ export const UserAccountsController = {
         res.status(404).json({error: 'User account not found'});
         return;
       }
-      res.status(204).send();
+      // With the table's view (paged=true): the page it shows now, instead of a second request.
+      const spec = wantsPagedList(req) ? await listSpecOrNull(req) : null;
+      const list = spec ? await pagedListAfterDelete(req, spec) : null;
+      if (!list) {
+        res.status(204).send();
+        return;
+      }
+      res.status(200).json({list});
     } catch (err: unknown) {
       res.status(500).json({error: 'Failed to delete user account'});
     }

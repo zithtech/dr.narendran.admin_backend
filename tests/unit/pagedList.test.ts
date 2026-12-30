@@ -11,6 +11,7 @@ import {
   type PagedListSpec,
   pageOfArray,
   runPagedList,
+  runPagedRowChange,
   textSort,
 } from '../../src/shared/index.js';
 
@@ -116,6 +117,42 @@ describe('runPagedList', () => {
     const { rows, meta } = await runPagedList(spec, ask());
     expect(rows).toEqual([{ id: 1 }]);
     expect(meta).toMatchObject({ total: 26, totalPages: 2, overall: 40, stats: { open: 26 } });
+  });
+});
+
+describe('runPagedRowChange', () => {
+  const answer = (row: Record<string, unknown> | undefined) => (text: string, values: unknown[]) =>
+    Promise.resolve({
+      rows: text.includes('AS overall')
+        ? [{ overall: 40, total: 25, facets: { status: { OPEN: 25 } }, stats: { open: 25 }, values }]
+        : row
+          ? [row]
+          : [],
+    });
+
+  it('returns the changed row by its id, and the figures of the whole view', async () => {
+    query.mockImplementation(answer({ id: 'a1', name: 'Changed', _rank: 1 }));
+    const view = ask({ filters: '{"status":["OPEN"]}', search: 'cha', page: '2' });
+    const { row, meta } = await runPagedRowChange(spec, view, 'a1');
+
+    expect(row).toEqual({ id: 'a1', name: 'Changed' });
+    expect(meta).toMatchObject({ total: 25, overall: 40, page: 2, stats: { open: 25 } });
+    const rowSql = query.mock.calls[0] as [string, unknown[]];
+    const summarySql = query.mock.calls[1] as [string, unknown[]];
+    // The row: only that id, still under the view's filters and search, from the first row on.
+    expect(rowSql[0]).toContain('(r.id)::text = ');
+    expect(rowSql[0]).toContain('ILIKE');
+    expect(rowSql[1]).toEqual(expect.arrayContaining(['a1', ['OPEN'], 1, 0]));
+    // The figures: the view without the id, so the total counts every matching row.
+    expect(summarySql[0]).not.toContain('(r.id)::text');
+    expect(summarySql[1]).not.toContain('a1');
+  });
+
+  it('returns no row when the change took it out of the view', async () => {
+    query.mockImplementation(answer(undefined));
+    const { row, meta } = await runPagedRowChange(spec, ask({ filters: '{"status":["OPEN"]}' }), 'a1');
+    expect(row).toBeNull();
+    expect(meta.total).toBe(25);
   });
 });
 

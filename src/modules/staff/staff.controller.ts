@@ -5,9 +5,14 @@ import { setFileResponseHeaders } from '@/http/fileResponse.js';
 import { rbacService } from '@/modules/rbac/rbac.service.js';
 import { shiftTodayLabel } from '@/modules/shifts/shifts.list.js';
 import { listPeople } from '@/modules/shifts/shifts.service.js';
-import { sendPagedList, wantsPagedList } from '@/shared/index.js';
+import {
+  pagedListAfterDelete,
+  pagedRowAfterEdit,
+  sendPagedList,
+  wantsPagedList,
+} from '@/shared/index.js';
 
-import { type StaffShiftToday, staffListSpec } from './staff.list.js';
+import { staffListSpec, type StaffShiftToday } from './staff.list.js';
 import * as service from './staff.service.js';
 import type { StaffFilterParams, StaffStatus } from './staff.types.js';
 
@@ -26,6 +31,39 @@ async function shiftsToday(role: string): Promise<StaffShiftToday[] | null> {
         ]
       : [],
   );
+}
+
+/** The table's list for this caller: with today's shifts when they may see them. */
+async function listSpecFor(req: Request) {
+  return staffListSpec(req.user ? await shiftsToday(req.user.role) : null);
+}
+
+/**
+ * After an edit from the table (it sends its view, `paged=true`): the changed row as the
+ * table shows it and the view's figures, so it need not load the page again. Null when no
+ * view was sent or on failure (the edit itself is saved): the table then reloads.
+ */
+async function listAfterEdit(req: Request, id: string) {
+  if (!wantsPagedList(req)) return null;
+  try {
+    const change = await pagedRowAfterEdit(req, await listSpecFor(req), id);
+    if (!change) return null;
+    const [row = null] = change.row ? await service.completeStaff([change.row]) : [];
+    return { row, meta: change.meta };
+  } catch {
+    return null;
+  }
+}
+
+/** After a delete from the table: the page it shows now. Null as for listAfterEdit. */
+async function listAfterDelete(req: Request) {
+  if (!wantsPagedList(req)) return null;
+  try {
+    const page = await pagedListAfterDelete(req, await listSpecFor(req));
+    return page ? { data: await service.completeStaff(page.data), meta: page.meta } : null;
+  } catch {
+    return null;
+  }
 }
 
 export async function getAllStaff(req: Request, res: Response): Promise<void> {
@@ -182,7 +220,8 @@ export async function updateStaff(req: Request, res: Response): Promise<void> {
   }
 
   const staff = await service.updateStaff(id, req.body);
-  res.status(200).json({ status: 'success', data: staff });
+  const list = await listAfterEdit(req, id);
+  res.status(200).json({ status: 'success', data: staff, ...(list ? { list } : {}) });
 }
 
 export async function updateStaffStatus(req: Request, res: Response): Promise<void> {
@@ -198,7 +237,8 @@ export async function updateStaffStatus(req: Request, res: Response): Promise<vo
   }
 
   const staff = await service.updateStaffStatus(id, status);
-  res.status(200).json({ status: 'success', data: staff });
+  const list = await listAfterEdit(req, id);
+  res.status(200).json({ status: 'success', data: staff, ...(list ? { list } : {}) });
 }
 
 export async function deleteStaff(req: Request, res: Response): Promise<void> {
@@ -208,7 +248,12 @@ export async function deleteStaff(req: Request, res: Response): Promise<void> {
 
   const { id } = req.params as { id: string };
   await service.deleteStaff(id);
-  res.status(200).json({ status: 'success', message: 'Staff member deleted successfully.' });
+  const list = await listAfterDelete(req);
+  res.status(200).json({
+    status: 'success',
+    message: 'Staff member deleted successfully.',
+    ...(list ? { list } : {}),
+  });
 }
 
 export async function uploadStaffDocument(req: Request, res: Response): Promise<void> {

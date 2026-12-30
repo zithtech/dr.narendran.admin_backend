@@ -32,6 +32,13 @@ medicalRecordsRouter.get(
   medicalRecordsController.listRecords.bind(medicalRecordsController)
 );
 
+// The page's figures in one request
+medicalRecordsRouter.get(
+  '/counts',
+  requirePermission('MEDICAL_RECORDS', 'read'),
+  medicalRecordsController.countRecords.bind(medicalRecordsController)
+);
+
 // Upload a new record (prescribed lab report or external medical document)
 medicalRecordsRouter.post(
   '/upload',

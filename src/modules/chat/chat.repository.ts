@@ -979,6 +979,50 @@ export async function deleteMessage(
   }
 }
 
+/**
+ * Conversations of these ids, the same set getAllConversationsForUser lists. `$1` is the
+ * array of ids.
+ */
+const CONVERSATIONS_OF_USER = `c.patient_id = ANY($1::uuid[])
+          OR c.doctor_id = ANY($1::uuid[])
+          OR c.patient_id IN (
+            SELECT p.id FROM patients p
+            WHERE p.user_account_id = ANY($1::uuid[]) OR p.id = ANY($1::uuid[]) OR (p.user_id IS NOT NULL AND p.user_id = ANY($1::uuid[]))
+          )
+          OR c.patient_id IN (
+            SELECT pp.user_id FROM patient_profiles pp WHERE pp.user_id = ANY($1::uuid[])
+          )
+          OR c.doctor_id IN (
+            SELECT d.id FROM doctors d
+            WHERE d.user_account_id = ANY($1::uuid[]) OR d.id = ANY($1::uuid[])
+          )
+          OR c.doctor_id IN (
+            SELECT dp.user_id FROM doctor_profiles dp WHERE dp.user_id = ANY($1::uuid[])
+          )`;
+
+/** Messages `unread_m` the viewer (`$2`) has not deleted for themselves. */
+const UNREAD_NOT_DELETED_FOR_VIEWER = notDeletedFor('unread_m', 2);
+
+/**
+ * Messages waiting for these ids across all their conversations: the sum of the
+ * `unread_count` of getAllConversationsForUser, counted without loading the conversations.
+ */
+export async function countUnreadForUser(userIds: string[], viewerId: string): Promise<number> {
+  const { rows } = await pool.query<{ count: number }>(
+    `SELECT COUNT(*)::int AS count
+       FROM chat_messages unread_m
+      WHERE unread_m.conversation_id IN (
+              SELECT c.id FROM chat_conversations c WHERE ${CONVERSATIONS_OF_USER}
+            )
+        AND unread_m.sender_id != ALL($1::uuid[])
+        AND unread_m.status != 'READ'
+        AND unread_m.is_deleted IS NOT TRUE
+        AND ${UNREAD_NOT_DELETED_FOR_VIEWER}`,
+    [userIds, viewerId],
+  );
+  return Number(rows[0]?.count ?? 0);
+}
+
 export async function getAllConversationsForUser(
   userIds: string[],
   viewerId: string,

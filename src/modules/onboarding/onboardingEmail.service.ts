@@ -425,10 +425,12 @@ function baseStatusItem(row: repository.OnboardingStatusRow): OnboardingStatusIt
   }
 }
 
+/** Every row's status in a table, or one row's when `entityId` is given. */
 export async function listOnboardingStatuses(
   scope: repository.OnboardingScope,
+  entityId: string | null = null,
 ): Promise<OnboardingStatusItem[]> {
-  const rows = await repository.listStatuses(scope);
+  const rows = await repository.listStatuses(scope, entityId);
   return rows.map(toStatusItem);
 }
 

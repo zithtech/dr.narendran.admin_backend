@@ -3,7 +3,13 @@ import type { ZodType } from 'zod';
 
 import { UnauthorizedError, ValidationError } from '@/http/errors.js';
 import { DEFAULT_TENANT_ID } from '@/modules/attendance/attendance.repository.js';
-import { sendPagedArray, sendPagedList, wantsPagedList } from '@/shared/index.js';
+import {
+  arrayPageAfterDelete,
+  arrayRowAfterEdit,
+  sendPagedArray,
+  sendPagedList,
+  wantsPagedList,
+} from '@/shared/index.js';
 
 import { assignmentListSpec, peopleListSpec, shiftListSpec, toAssignmentRecords } from './shifts.list.js';
 import {
@@ -43,25 +49,47 @@ export async function getShift(req: Request, res: Response): Promise<void> {
   res.json({ status: 'success', data: await service.getShift(idParam(req)) });
 }
 
+/**
+ * After a shift is changed from the Shifts table (it sends its view, `paged=true`): the row or
+ * page the table shows now and the reference data (roles and departments come from the shifts
+ * too), so the page need not load either again. `change`: the edited shift's id, 'deleted', or
+ * 'created' (only the meta: the page loads a new shift's place itself). Nothing when no view
+ * was sent; a part that cannot be read is left out, and the page then loads it itself.
+ */
+async function afterShiftChange(req: Request, change: string) {
+  if (!wantsPagedList(req)) return {};
+  const [all, shiftMeta] = await Promise.all([
+    change === 'created' ? null : service.listShifts().catch(() => null),
+    service.getMeta().catch(() => null),
+  ]);
+  const list = !all
+    ? null
+    : change === 'deleted'
+      ? arrayPageAfterDelete(req, all, shiftListSpec)
+      : arrayRowAfterEdit(req, all, shiftListSpec, (s) => s.id, change);
+  return { ...(list ? { list } : {}), ...(shiftMeta ? { shiftMeta } : {}) };
+}
+
 export async function createShift(req: Request, res: Response): Promise<void> {
   const shift = await service.createShift(parse(shiftInputSchema, req.body), actor(req));
-  res.status(201).json({ status: 'success', data: shift });
+  res.status(201).json({ status: 'success', data: shift, ...(await afterShiftChange(req, 'created')) });
 }
 
 export async function updateShift(req: Request, res: Response): Promise<void> {
   const shift = await service.updateShift(idParam(req), parse(shiftInputSchema, req.body), actor(req));
-  res.json({ status: 'success', data: shift });
+  res.json({ status: 'success', data: shift, ...(await afterShiftChange(req, idParam(req))) });
 }
 
 export async function setShiftStatus(req: Request, res: Response): Promise<void> {
   const active = (req.body as { isActive?: unknown } | undefined)?.isActive;
   if (typeof active !== 'boolean') throw new ValidationError('isActive must be true or false.');
-  res.json({ status: 'success', data: await service.setShiftStatus(idParam(req), active, actor(req)) });
+  const shift = await service.setShiftStatus(idParam(req), active, actor(req));
+  res.json({ status: 'success', data: shift, ...(await afterShiftChange(req, idParam(req))) });
 }
 
 export async function deleteShift(req: Request, res: Response): Promise<void> {
   await service.deleteShift(idParam(req));
-  res.json({ status: 'success' });
+  res.json({ status: 'success', ...(await afterShiftChange(req, 'deleted')) });
 }
 
 // Reference data, people, calendar

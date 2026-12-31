@@ -3,12 +3,25 @@ import type {Request, Response} from 'express';
 import { BadRequestError } from '@/http/errors.js';
 import { toAppError } from '@/http/toAppError.js';
 import { wardDeleteBlockedMessage } from '@/modules/rooms/wardAccess.js';
-import { sendPagedList, wantsPagedList } from '@/shared/index.js';
+import { pagedListAfterDelete, sendPagedList, wantsPagedList } from '@/shared/index.js';
 
 import { withOnboardingSort } from '../onboarding/onboardingSort.js';
 import { patientListSpec } from './patients.list.js';
 import {patientSchema, patientSettingsUpdateSchema} from './patients.schema.js';
 import {patientsService} from './patients.service.js';
+
+/** The patients table's page after a delete, its rows completed as the list sends them. */
+async function patientPageAfterDelete(req: Request) {
+  try {
+    const spec = await withOnboardingSort(req, patientListSpec, 'patients');
+    const page = await pagedListAfterDelete(req, spec);
+    if (!page) return null;
+    const data = await Promise.all(page.data.map((row) => patientsService.completePatient(row)));
+    return { ...page, data };
+  } catch {
+    return null;
+  }
+}
 
 export const PatientsController = {
   async checkPhone(req: Request, res: Response) {
@@ -183,7 +196,13 @@ export const PatientsController = {
         res.status(404).json({error: 'Patient not found'});
         return;
       }
-      res.status(204).send();
+      // With the table's view (paged=true): the page it shows now, instead of a second request.
+      const list = wantsPagedList(req) ? await patientPageAfterDelete(req) : null;
+      if (!list) {
+        res.status(204).send();
+        return;
+      }
+      res.status(200).json({ list });
     } catch (err: unknown) {
       const blocked = wardDeleteBlockedMessage(err);
       if (blocked) {

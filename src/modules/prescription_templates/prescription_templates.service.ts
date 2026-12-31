@@ -1934,6 +1934,40 @@ export class PrescriptionTemplatesService {
       `.trim();
     }
 
+    // Referrals (the patient sent on to another doctor or specialist)
+    let referralsHtml = "";
+    if (Array.isArray(rx.referrals) && rx.referrals.length > 0) {
+      const urgencyLabel: Record<string, string> = { ROUTINE: "Routine", SOON: "Soon", URGENT: "Urgent" };
+      const rows = rx.referrals
+        .map((r: any, index: number) => {
+          const sub = [r.specialty, r.place].filter(Boolean).map((v: string) => escapeHtml(v)).join(" · ");
+          return `
+          <tr>
+            <td style="width: 28px; text-align: center;">${index + 1}</td>
+            <td><strong>${escapeHtml(r.name || "")}</strong>${sub ? `<br/><span style="font-size: 11px; color: #64748b;">${sub}</span>` : ""}</td>
+            <td>${escapeHtml(r.reason || "-")}</td>
+            <td>${escapeHtml(urgencyLabel[r.urgency] || r.urgency || "Routine")}</td>
+          </tr>
+        `.trim();
+        })
+        .join("\n");
+      referralsHtml = `
+        <table class="rx-lab-table rx-referral-table">
+          <thead>
+            <tr>
+              <th style="width: 28px; text-align: center;">#</th>
+              <th>Referred To</th>
+              <th>Reason</th>
+              <th>Urgency</th>
+            </tr>
+          </thead>
+          <tbody>
+            ${rows}
+          </tbody>
+        </table>
+      `.trim();
+    }
+
     const cleanPrescriptionId = String(rx.prescription_id || rx.id || "PRS-2026-00123").replace(/^#/, "");
     const cleanAppointmentId = PrescriptionTemplatesService.formatAppointmentRef(rx.appointment_id);
 
@@ -2012,6 +2046,8 @@ export class PrescriptionTemplatesService {
 
       medicines_table: medicinesTableHtml,
       lab_tests: labTestsHtml,
+      referrals: referralsHtml,
+      REFERRALS: referralsHtml,
 
       // Uppercase backwards-compatibility aliases
       PATIENT_NAME: pat.name || "BHARATHI M",
@@ -2084,6 +2120,24 @@ export class PrescriptionTemplatesService {
           /(<table[^>]*class=["'][^"']*rx-patient-table[^"']*["'][^>]*>[\s\S]*?<\/table>)/i,
           `$1\n${vitalsHtml}`
         );
+      }
+    }
+
+    // Templates saved before referrals existed have no {{referrals}}: put the section
+    // after the lab tests, else after the medicines, else at the end of the page.
+    if (referralsHtml && !rendered.includes("rx-referral-table")) {
+      const block = `<div class="rx-sec-title">Referrals:</div>\n<div class="rx-sec-content">\n${referralsHtml}\n</div>`;
+      const anchors = [
+        /(<table[^>]*class=["'][^"']*rx-lab-table[^"']*["'][^>]*>[\s\S]*?<\/table>\s*(?:<\/div>)?)/i,
+        /(<table[^>]*class=["'][^"']*rx-medicine-table[^"']*["'][^>]*>[\s\S]*?<\/table>)/i,
+      ];
+      const anchor = anchors.find((re) => re.test(rendered));
+      if (anchor) {
+        rendered = rendered.replace(anchor, (m) => `${m}\n${block}`);
+      } else if (/<\/body>/i.test(rendered)) {
+        rendered = rendered.replace(/<\/body>/i, `${block}\n</body>`);
+      } else {
+        rendered += `\n${block}`;
       }
     }
 

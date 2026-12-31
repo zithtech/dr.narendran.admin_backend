@@ -4,9 +4,10 @@ import { logger } from '@/lib/logger.js';
 import { ConflictError, NotFoundError, ServiceUnavailableError, ValidationError } from '@/http/errors.js';
 import { notifyLabReportUpdated } from '@/modules/notifications/labReportNotifications.js';
 import { s3Service } from '@/modules/s3/s3.service.js';
-import { medicalRecordsRepository } from './medicalRecords.repository.js';
+import { type MedicalRecordCounts, medicalRecordsRepository } from './medicalRecords.repository.js';
 import type {
   ListMedicalRecordsQuery,
+  RecordCountsQuery,
   UpdateMedicalRecordBody,
 } from './medicalRecords.schema.js';
 import type {
@@ -140,6 +141,11 @@ export class MedicalRecordsService {
         totalPages,
       },
     };
+  }
+
+  /** The page's figures, in one query. */
+  countRecords(days: RecordCountsQuery): Promise<MedicalRecordCounts> {
+    return medicalRecordsRepository.countRecords(days);
   }
 
   async getRecordById(id: string): Promise<MedicalRecord> {

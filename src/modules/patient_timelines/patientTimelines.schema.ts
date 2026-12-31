@@ -2,6 +2,16 @@ import { z } from 'zod';
 
 const DATE_REGEX = /^\d{4}-\d{2}-\d{2}$/;
 
+/** The starts of this month, last month and the last week as the viewer's clock has them. */
+export const patientCountsQuerySchema = z.object({
+  monthFrom: z.string().trim().datetime(),
+  lastFrom: z.string().trim().datetime(),
+  lastTo: z.string().trim().datetime(),
+  weekFrom: z.string().trim().datetime(),
+});
+
+export type PatientCountsQuery = z.infer<typeof patientCountsQuerySchema>;
+
 export const adminPatientListQuerySchema = z.object({
   search: z.string().trim().optional(),
   gender: z

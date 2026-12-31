@@ -26,6 +26,8 @@ export interface StockHistoryRow {
 }
 
 export interface InventorySummaryStats {
+  /** Every variant, active or not. */
+  total_variants: number;
   total_active_variants: number;
   in_stock_count: number;
   low_stock_count: number;
@@ -401,17 +403,18 @@ export async function getAllHistory(
 export async function getSummaryStats(): Promise<InventorySummaryStats> {
   const result = await pool.query(`
     SELECT 
-      COUNT(*) AS total_active_variants,
-      COUNT(CASE WHEN available_quantity > reorder_level THEN 1 END) AS in_stock_count,
-      COUNT(CASE WHEN available_quantity > 0 AND available_quantity <= reorder_level THEN 1 END) AS low_stock_count,
-      COUNT(CASE WHEN available_quantity = 0 THEN 1 END) AS out_of_stock_count,
-      COALESCE(SUM(available_quantity * COALESCE(purchase_price, final_price, mrp, 0)), 0) AS total_valuation
+      COUNT(*) AS total_variants,
+      COUNT(*) FILTER (WHERE status = 'ACTIVE') AS total_active_variants,
+      COUNT(*) FILTER (WHERE status = 'ACTIVE' AND available_quantity > reorder_level) AS in_stock_count,
+      COUNT(*) FILTER (WHERE status = 'ACTIVE' AND available_quantity > 0 AND available_quantity <= reorder_level) AS low_stock_count,
+      COUNT(*) FILTER (WHERE status = 'ACTIVE' AND available_quantity = 0) AS out_of_stock_count,
+      COALESCE(SUM(available_quantity * COALESCE(purchase_price, final_price, mrp, 0)) FILTER (WHERE status = 'ACTIVE'), 0) AS total_valuation
     FROM medicine_strength
-    WHERE status = 'ACTIVE'
   `);
 
   const row = result.rows[0];
   return {
+    total_variants: parseInt(row?.total_variants ?? '0', 10),
     total_active_variants: parseInt(row?.total_active_variants ?? '0', 10),
     in_stock_count: parseInt(row?.in_stock_count ?? '0', 10),
     low_stock_count: parseInt(row?.low_stock_count ?? '0', 10),

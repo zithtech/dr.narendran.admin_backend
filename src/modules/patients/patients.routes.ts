@@ -4,6 +4,7 @@ import {requireAuth, requireMediaAuth} from '@/http/middleware/authenticate.js';
 import {requireAnyPermission, requirePermission} from '@/http/middleware/rbac.middleware.js';
 import { uploadSingle } from '@/http/middleware/uploadSingle.js';
 import { PATIENT_DOCUMENT_FILE_TYPES } from '@/modules/chat/fileValidation.js';
+import {PatientReferralsController} from '@/modules/patient_referrals/patientReferrals.controller.js';
 import {proxyImage} from '@/modules/proxy/proxy.controller.js';
 import {linkableUserAccountsHandler} from '@/modules/user_accounts/userAccountLink.js';
 
@@ -101,6 +102,33 @@ patientsRouter.delete(
   '/:patientId/medical-histories/:historyId',
   requirePermission('PATIENTS', 'delete'),
   PatientMedicalHistoryController.delete,
+);
+
+// Onward referrals: the patient sent to another doctor or specialist (Step 6 of the patient workflow)
+patientsRouter.get(
+  '/:patientId/referral-targets',
+  requirePermission('PATIENTS', 'read', ['PRESCRIPTIONS']),
+  PatientReferralsController.targets,
+);
+patientsRouter.get(
+  '/:patientId/referrals',
+  requirePermission('PATIENTS', 'read', ['APPOINTMENTS', 'TODAYS_SCHEDULE', 'PRESCRIPTIONS']),
+  PatientReferralsController.list,
+);
+patientsRouter.post(
+  '/:patientId/referrals',
+  requirePermission('PATIENTS', 'create', ['PRESCRIPTIONS']),
+  PatientReferralsController.create,
+);
+patientsRouter.put(
+  '/:patientId/referrals/:referralId',
+  requirePermission('PATIENTS', 'update', ['PRESCRIPTIONS']),
+  PatientReferralsController.update,
+);
+patientsRouter.delete(
+  '/:patientId/referrals/:referralId',
+  requirePermission('PATIENTS', 'delete'),
+  PatientReferralsController.remove,
 );
 
 // Patient Medical Documents Endpoints

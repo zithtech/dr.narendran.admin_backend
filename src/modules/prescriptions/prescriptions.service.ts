@@ -9,6 +9,7 @@ import { signStoredUrl } from '@/modules/s3/signStoredUrl.js';
 import * as repo from '../appointments/appointments.repository.js';
 import { notificationService } from '../notifications/notification.service.js';
 import { NotificationType } from '../notifications/notification.types.js';
+import { type PatientReferral, patientReferralsRepository } from '../patient_referrals/patientReferrals.repository.js';
 import { PrescriptionTemplatesService } from '../prescription_templates/prescription_templates.service.js';
 import { s3Service } from '../s3/s3.service.js';
 import { medicineScheduleService } from './medicineSchedule.service.js';
@@ -96,6 +97,8 @@ export interface FormattedPrescription {
   medicines: PrescriptionMedicineItem[];
   lab_tests_count?: number;
   lab_tests?: PrescribedLabTestItem[];
+  /** Referrals printed on this prescription (cancelled ones left out). */
+  referrals?: PatientReferral[];
   created_at: string;
   prescription_type?: string | undefined;
   image_url?: string | undefined;
@@ -753,6 +756,8 @@ export class PrescriptionsService {
         return labItem;
       });
 
+      const referrals = await patientReferralsRepository.listByPrescription(client, r.id);
+
       const dateStr = typeof r.prescription_date === "string"
         ? r.prescription_date.split("T")[0]
         : (r.prescription_date ? r.prescription_date.toISOString().split("T")[0] : new Date().toISOString().split("T")[0]);
@@ -784,6 +789,7 @@ export class PrescriptionsService {
         medicines: meds,
         lab_tests_count: labs.length,
         lab_tests: labs,
+        referrals,
         created_at: r.created_at ? r.created_at.toISOString() : new Date().toISOString(),
         image_url: signedImageUrl,
         prescription_image_url: signedImageUrl,
@@ -1438,6 +1444,13 @@ export class PrescriptionsService {
             lab_address: l.lab_address,
             lab_city: l.lab_city,
             lab_map_link: l.lab_map_link,
+          })),
+          referrals: (rx.referrals ?? []).map((ref) => ({
+            name: ref.target_name,
+            specialty: ref.specialty,
+            place: ref.target_place,
+            reason: ref.reason,
+            urgency: ref.urgency,
           })),
         },
       };

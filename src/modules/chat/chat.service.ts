@@ -820,12 +820,10 @@ export class ChatService {
     }
   }
 
-  async getConversations(
-    userId: string,
-    role: string,
-  ): Promise<ChatConversation[]> {
+  /** Every id the user takes part in chats as (account, doctor, patient records). */
+  private async callerIdsOf(userId: string, role: string): Promise<string[]> {
     const identity = await this.resolveUserIdentity(userId, role);
-    const callerIds = Array.from(
+    return Array.from(
       new Set(
         [
           userId,
@@ -837,6 +835,18 @@ export class ChatService {
         ].filter(Boolean) as string[],
       ),
     );
+  }
+
+  /** Messages waiting for the user across all conversations, for the chat badge. */
+  async getUnreadCount(userId: string, role: string): Promise<number> {
+    return chatRepo.countUnreadForUser(await this.callerIdsOf(userId, role), userId);
+  }
+
+  async getConversations(
+    userId: string,
+    role: string,
+  ): Promise<ChatConversation[]> {
+    const callerIds = await this.callerIdsOf(userId, role);
 
     const convs = await chatRepo.getAllConversationsForUser(callerIds, userId);
 

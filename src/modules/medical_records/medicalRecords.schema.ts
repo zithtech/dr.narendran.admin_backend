@@ -15,6 +15,16 @@ export const listMedicalRecordsQuerySchema = z.object({
 
 export type ListMedicalRecordsQuery = z.infer<typeof listMedicalRecordsQuerySchema>;
 
+/** The days of this month and the last, as the viewer's calendar has them, for the figures. */
+export const recordCountsQuerySchema = z.object({
+  monthFrom: z.string().trim().regex(DATE_REGEX, 'Invalid monthFrom format (YYYY-MM-DD)'),
+  monthTo: z.string().trim().regex(DATE_REGEX, 'Invalid monthTo format (YYYY-MM-DD)'),
+  lastFrom: z.string().trim().regex(DATE_REGEX, 'Invalid lastFrom format (YYYY-MM-DD)'),
+  lastTo: z.string().trim().regex(DATE_REGEX, 'Invalid lastTo format (YYYY-MM-DD)'),
+});
+
+export type RecordCountsQuery = z.infer<typeof recordCountsQuerySchema>;
+
 export const uploadMedicalRecordBodySchema = z.object({
   patientId: z.string().uuid('Invalid patient ID'),
   testName: z.string().trim().min(1, 'Test/Document name is required').max(255),

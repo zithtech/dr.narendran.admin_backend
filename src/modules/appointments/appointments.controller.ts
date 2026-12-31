@@ -12,7 +12,7 @@ import { medicineScheduleService } from '@/modules/prescriptions/medicineSchedul
 import { s3Service } from '@/modules/s3/s3.service.js';
 import { notificationService } from '@/modules/notifications/notification.service.js';
 import { NotificationType } from '@/modules/notifications/notification.types.js';
-import { sendPagedList, wantsPagedList } from '@/shared/index.js';
+import { pagedRowAfterEdit, sendPagedList, wantsPagedList } from '@/shared/index.js';
 
 import { scopedDoctorId } from './appointmentAccess.js';
 import { appointmentListSpec } from './appointments.list.js';
@@ -1195,6 +1195,33 @@ export async function getAllAppointments(req: Request, res: Response): Promise<v
   res.status(200).json({ status: 'success', data: appointments });
 }
 
+/**
+ * After an edit from the Appointments table (it sends its view, `paged=true`): the row as the
+ * table shows it, or null when it left the view, and the view's figures, so the table need not
+ * load its page again. Null when no view was sent or on failure: the table then loads itself.
+ */
+async function listAfterEdit(req: Request, id: string) {
+  if (!req.user || !wantsPagedList(req)) return null;
+  try {
+    const { doctorId: requested, patientId } = req.query as Record<string, string | undefined>;
+    const doctorId = await scopedDoctorId(req.user, requested);
+    const list = await pagedRowAfterEdit(
+      req,
+      appointmentListSpec(doctorId ?? null, patientId ?? null),
+      id,
+    );
+    return list && { ...list, row: list.row ? repo.formatAdminAppointment(list.row) : null };
+  } catch {
+    return null;
+  }
+}
+
+/** The answer of an edit, with the table's row and figures when it sent its view. */
+async function sendEdited(req: Request, res: Response, id: string, appointment: unknown) {
+  const list = await listAfterEdit(req, id);
+  res.status(200).json({ status: 'success', data: appointment, ...(list ? { list } : {}) });
+}
+
 export async function getDoctorDailySchedules(req: Request, res: Response): Promise<void> {
   if (!req.user) {
     throw new UnauthorizedError('Authentication required.');
@@ -1375,7 +1402,7 @@ export async function rescheduleAppointment(
     input.body,
     req.user.role,
   );
-  res.status(200).json({ status: 'success', data: appointment });
+  await sendEdited(req, res, idStr, appointment);
 }
 
 export async function updateAppointment(
@@ -1393,7 +1420,7 @@ export async function updateAppointment(
     input.body,
     req.user.role,
   );
-  res.status(200).json({ status: 'success', data: appointment });
+  await sendEdited(req, res, idStr, appointment);
 }
 
 export async function createRescheduleRequest(
@@ -1504,7 +1531,7 @@ export async function cancelAppointment(
     reason,
     req.user.role,
   );
-  res.status(200).json({ status: 'success', data: appointment });
+  await sendEdited(req, res, idStr, appointment);
 }
 
 

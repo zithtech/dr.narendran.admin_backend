@@ -8,10 +8,13 @@ import {
   textSort,
 } from '@/shared/index.js';
 
-/** Labs with the services they offer and their client portal account. */
+/**
+ * Labs with the services they offer and their client portal account. The services come in
+ * a fixed order, so a lab reads the same in every answer (its row sent after an edit too).
+ */
 export const LAB_SELECT = `
   SELECT l.*,
-         COALESCE(json_agg(s.*) FILTER (WHERE s.id IS NOT NULL), '[]') AS services,
+         COALESCE(json_agg(s.* ORDER BY s.name, s.id) FILTER (WHERE s.id IS NOT NULL), '[]') AS services,
          CASE WHEN lpu.id IS NOT NULL THEN
            json_build_object(
              'id', lpu.id,

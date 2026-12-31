@@ -81,6 +81,11 @@ export async function listVariants(
     conditions.push(`ms.medicine_id = $${params.length}`);
   }
 
+  if (query.id) {
+    params.push(query.id);
+    conditions.push(`ms.id = $${params.length}`);
+  }
+
   if (query.status && query.status !== 'ALL') {
     params.push(query.status);
     conditions.push(`(UPPER(COALESCE(ms.status, 'ACTIVE')) = UPPER($${params.length}))`);

@@ -288,6 +288,33 @@ export function buildPagedList(
   return { rows, summary };
 }
 
+/** Rows as sent: columns starting with "_" are left out. */
+const sentRow = <Row>(row: Record<string, unknown>) =>
+  Object.fromEntries(Object.entries(row).filter(([name]) => !name.startsWith('_'))) as Row;
+
+/** The one row of a `summary` query. */
+interface SummaryRow {
+  total?: number | string | null;
+  overall?: number | string | null;
+  facets?: PagedListMeta['facets'] | null;
+  stats?: PagedListMeta['stats'] | null;
+  texts?: Record<string, string | null> | null;
+}
+
+function metaOf(spec: PagedListSpec, query: PagedListQuery, summary: SummaryRow): PagedListMeta {
+  const total = Number(summary.total ?? 0);
+  return {
+    total,
+    page: query.page,
+    limit: query.limit,
+    totalPages: Math.max(1, Math.ceil(total / query.limit)),
+    overall: Number(summary.overall ?? 0),
+    facets: summary.facets ?? {},
+    stats: summary.stats ?? {},
+    ...(spec.texts ? { texts: summary.texts ?? {} } : {}),
+  };
+}
+
 export async function runPagedList<Row extends Record<string, any> = Record<string, any>>(
   spec: PagedListSpec,
   query: PagedListQuery,
@@ -297,24 +324,73 @@ export async function runPagedList<Row extends Record<string, any> = Record<stri
     pool.query(sql.rows.text, sql.rows.values),
     pool.query(sql.summary.text, sql.summary.values),
   ]);
-  const summary = summaryResult.rows[0] ?? {};
-  const total = Number(summary.total ?? 0);
   return {
-    rows: rowsResult.rows.map(
-      (row: Record<string, unknown>) =>
-        Object.fromEntries(Object.entries(row).filter(([name]) => !name.startsWith('_'))) as Row,
-    ),
-    meta: {
-      total,
-      page: query.page,
-      limit: query.limit,
-      totalPages: Math.max(1, Math.ceil(total / query.limit)),
-      overall: Number(summary.overall ?? 0),
-      facets: summary.facets ?? {},
-      stats: summary.stats ?? {},
-      ...(spec.texts ? { texts: summary.texts ?? {} } : {}),
-    },
+    rows: rowsResult.rows.map((row: Record<string, unknown>) => sentRow<Row>(row)),
+    meta: metaOf(spec, query, summaryResult.rows[0] ?? {}),
   };
+}
+
+/**
+ * After a change to one row, what a list on screen needs instead of loading its page again:
+ * that row as the list shows it, or null when it no longer matches the view (its filters,
+ * search or tab), and the totals, filter counts and figures of that view.
+ */
+export async function runPagedRowChange<Row extends Record<string, any> = Record<string, any>>(
+  spec: PagedListSpec,
+  query: PagedListQuery,
+  id: string,
+): Promise<{ row: Row | null; meta: PagedListMeta }> {
+  const tz = await databaseTimeZone(query.tz);
+  const view = buildPagedList(spec, { ...query, tz, id: undefined });
+  const one = buildPagedList(spec, { ...query, tz, id, page: 1, limit: 1 });
+  const [rowResult, summaryResult] = await Promise.all([
+    pool.query(one.rows.text, one.rows.values),
+    pool.query(view.summary.text, view.summary.values),
+  ]);
+  const row = rowResult.rows[0] as Record<string, unknown> | undefined;
+  return {
+    row: row ? sentRow<Row>(row) : null,
+    meta: metaOf(spec, query, summaryResult.rows[0] ?? {}),
+  };
+}
+
+/**
+ * After an edit from a table, what it needs instead of loading its page again (see
+ * runPagedRowChange), for the view the table sent (`paged=true`). Null when no view was
+ * sent or on failure: the table then loads its page itself.
+ */
+export async function pagedRowAfterEdit(
+  req: Request,
+  spec: PagedListSpec,
+  id: string,
+): Promise<{ row: Record<string, unknown> | null; meta: PagedListMeta } | null> {
+  if (!wantsPagedList(req)) return null;
+  try {
+    return await runPagedRowChange(spec, pagedListQuerySchema.parse(req.query), id);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * After a delete from a table, the page that table shows now, in the answer of the delete
+ * instead of a second request: its rows (one from the next page fills the gap) and figures.
+ * Null when no view was sent (`paged=true`), when the page is past the end now (the table
+ * then moves back itself) or on failure: the table then loads its page itself.
+ */
+export async function pagedListAfterDelete(
+  req: Request,
+  spec: PagedListSpec,
+): Promise<{ data: Record<string, unknown>[]; meta: PagedListMeta } | null> {
+  if (!wantsPagedList(req)) return null;
+  try {
+    const query = pagedListQuerySchema.parse(req.query);
+    const { rows, meta } = await runPagedList(spec, query);
+    if (rows.length === 0 && query.page > 1) return null;
+    return { data: rows, meta };
+  } catch {
+    return null;
+  }
 }
 
 /* ── Lists worked out in code ────────────────────────────── */
@@ -448,6 +524,45 @@ export async function sendPagedArray<T>(
     sendSuccess(res, { data, meta });
   } catch (err: unknown) {
     handleControllerError(res, err, LOAD_FAILED);
+  }
+}
+
+/**
+ * pagedRowAfterEdit for rows worked out in code: `all` as they are after the edit. The row
+ * is null when it no longer matches the view's search and filters (it left the view).
+ */
+export function arrayRowAfterEdit<T>(
+  req: Request,
+  all: T[],
+  spec: PagedArraySpec<T>,
+  idOf: (row: T) => string,
+  id: string,
+): { row: T | null; meta: PagedListMeta } | null {
+  if (!wantsPagedList(req)) return null;
+  try {
+    const query = pagedListQuerySchema.parse(req.query);
+    const changed = all.filter((row) => idOf(row) === id);
+    const [row = null] = pageOfArray(changed, spec, { ...query, page: 1, limit: 1 }).rows;
+    return { row, meta: pageOfArray(all, spec, query).meta };
+  } catch {
+    return null;
+  }
+}
+
+/** pagedListAfterDelete for rows worked out in code: `all` as they are after the delete. */
+export function arrayPageAfterDelete<T>(
+  req: Request,
+  all: T[],
+  spec: PagedArraySpec<T>,
+): { data: T[]; meta: PagedListMeta } | null {
+  if (!wantsPagedList(req)) return null;
+  try {
+    const query = pagedListQuerySchema.parse(req.query);
+    const { rows, meta } = pageOfArray(all, spec, query);
+    if (rows.length === 0 && query.page > 1) return null;
+    return { data: rows, meta };
+  } catch {
+    return null;
   }
 }
 
